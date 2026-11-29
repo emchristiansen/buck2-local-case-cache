@@ -1054,9 +1054,31 @@ def _rust_test_remote_boundary(ctx: AnalysisContext, toolchain_info: RustToolcha
     if toolchain_info.trial_nix_manifest == None:
         fail("{}: a remote rust_test needs the toolchain's declared runtime manifest{}".format(ctx.label, disable))
 
+# What marks a test as bound to this host's live state, wherever it runs: the
+# environment the secret read route sets, and the label of a live effect that is not
+# qualified. Such a test's result depends on state no action input declares.
+_HOST_BOUND_ENV = ["MUNINN_SECRET_READ_ROUTE", "OP_CONNECT_HOST"]
+_HOST_BOUND_LABEL = "unqualified-live-effect"
+
+def _refuse_cached_host_bound_test(ctx: AnalysisContext, supports_test_execution_caching: bool):
+    """Refuse a cacheable test that is bound to this host, local or remote.
+
+    Reuse is the default, so such a test would otherwise be cached silently. It must
+    opt out itself, with its reason, where its BUCK file shows it."""
+    if not supports_test_execution_caching:
+        return
+    opt_out = "; set supports_test_execution_caching = False with a test_execution_caching_opt_out_reason"
+    if _HOST_BOUND_LABEL in ctx.attrs.labels:
+        fail("{}: a test with the {} label depends on live state and may not be cached{}".format(ctx.label, _HOST_BOUND_LABEL, opt_out))
+    environment = ctx.attrs.env | ctx.attrs.run_env
+    for name in _HOST_BOUND_ENV:
+        if name in environment:
+            fail("{}: a test that declares host-route environment {} depends on live state and may not be cached{}".format(ctx.label, name, opt_out))
+
 def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
     # Checked first, so a Miri-interpreted test meets it too: an opt-out needs its reason.
     supports_test_execution_caching = checked_test_execution_caching(ctx)
+    _refuse_cached_host_bound_test(ctx, supports_test_execution_caching)
     compile_ctx = compile_context(ctx, binary = True)
     toolchain_info = compile_ctx.toolchain_info
 
