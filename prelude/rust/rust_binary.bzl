@@ -85,6 +85,7 @@ load(
 load("@prelude//rust:link_info.bzl", "RustProcMacroPlugin")
 load("@prelude//rust/rust-analyzer:provider.bzl", "rust_analyzer_provider")
 load("@prelude//test:inject_test_run_info.bzl", "inject_test_run_info")
+load("@prelude//tests:test_execution_caching.bzl", "checked_test_execution_caching", "test_execution_caching_attrs")
 load(
     "@prelude//tests:re_utils.bzl",
     "get_re_executors_from_props",
@@ -212,6 +213,7 @@ def _native_test_info(
     ctx: AnalysisContext,
     args: cmd_args,
     re_executors,
+    supports_test_execution_caching: bool,
     runtime_env: dict[str, typing.Any] = {},
 ) -> list[Provider]:
     """Default (native) test execution for a test rule."""
@@ -227,7 +229,7 @@ def _native_test_info(
             executor_overrides = re_executors.executor_overrides,
             run_from_project_root = True,
             use_project_relative_paths = True,
-            supports_test_execution_caching = ctx.attrs.supports_test_execution_caching,
+            supports_test_execution_caching = supports_test_execution_caching,
         ),
     )
 
@@ -235,6 +237,7 @@ def _miri_test_info(
     ctx: AnalysisContext,
     miri_direct_cmd: cmd_args,
     re_executors,
+    supports_test_execution_caching: bool,
 ) -> ExternalRunnerTestInfo:
     """Miri test execution for the `[miri]` sub-target, or the target itself when `miri_interpreted`."""
     # Compile-time env rides inside the wrapped command (`--env`/`--path-env`),
@@ -252,6 +255,7 @@ def _miri_test_info(
         executor_overrides = re_executors.executor_overrides,
         run_from_project_root = True,
         use_project_relative_paths = True,
+        supports_test_execution_caching = supports_test_execution_caching,
     )
 
 def _miri_direct_command(
@@ -316,7 +320,7 @@ def _miri_test_sub_targets(
     if toolchain_info.panic_runtime == PanicRuntime("abort"):
         launcher_cmd = cmd_args(miri_direct_cmd, "-Zunstable-options")
     return _miri_launcher(ctx, compile_ctx, launcher_cmd) + [
-        _miri_test_info(ctx, miri_direct_cmd, re_executors),
+        _miri_test_info(ctx, miri_direct_cmd, re_executors, checked_test_execution_caching(ctx)),
     ]
 
 # Native link outputs shared by the binary and test impls.
@@ -1051,6 +1055,8 @@ def _rust_test_remote_boundary(ctx: AnalysisContext, toolchain_info: RustToolcha
         fail("{}: a remote rust_test needs the toolchain's declared runtime manifest{}".format(ctx.label, disable))
 
 def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
+    # Checked first, so a Miri-interpreted test meets it too: an opt-out needs its reason.
+    supports_test_execution_caching = checked_test_execution_caching(ctx)
     compile_ctx = compile_context(ctx, binary = True)
     toolchain_info = compile_ctx.toolchain_info
 
@@ -1114,18 +1120,21 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
     test_command = cmd_args(test_command, runtime_runner_args)
 
     # Set the host's secret read route for the test, outside the per-test runner so
-    # that every test process it starts inherits the route. The prefix reads a host
-    # file that is no action input, so a cacheable test, whose result could be
-    # reused after that file changes, gets none. A remote test gets the prefix as
-    # well, and the route reads that file where the test runs.
-    if toolchain_info.test_secret_read_route != None and not ctx.attrs.supports_test_execution_caching:
+    # that every test process it starts inherits the route. The toolchain sets the
+    # route only in a run that opts into live effects, and every Rust test of that
+    # run gets it, whatever its caching flag. The prefix reads a host file that is no
+    # action input, so no result of such a run is reused: the run, not the target,
+    # turns caching off, and needs no per-target opt-out. A remote test gets the
+    # prefix as well, and the route reads that file where the test runs.
+    if toolchain_info.test_secret_read_route != None:
         test_command = cmd_args(toolchain_info.test_secret_read_route, test_command)
+        supports_test_execution_caching = False
 
     # The target's own test arguments follow the binary, so a runner passes them
     # to libtest unchanged.
     test_command = cmd_args(test_command, ctx.attrs.args)
 
-    return _native_test_info(ctx, test_command, re_executors, runtime_env) + native.providers + [native.default_info]
+    return _native_test_info(ctx, test_command, re_executors, supports_test_execution_caching, runtime_env) + native.providers + [native.default_info]
 
 rust_binary = prelude_rule(
     name = "rust_binary",
@@ -1281,14 +1290,13 @@ rust_test = prelude_rule(
                 same command-line parameters and produce the same output as the test framework.
             """,
             ),
-            # Muninn: test results are reused only for targets that opt in, so a
-            # host-bound test (secret read route, live effect) is never cached.
-            "supports_test_execution_caching": attrs.bool(default = False),
             "args": attrs.list(attrs.string(), default = [], doc = """
                 Arguments appended to the test command after the binary, and
                 after any test process runner's own arguments.
             """),
         }
+        # Muninn: a test result is reused by default; an opt-out needs its reason.
+        | test_execution_caching_attrs()
         | cargo_test_runtime_attrs()
         | miri_interpreted_attr()
         | re_test_common.test_args()
