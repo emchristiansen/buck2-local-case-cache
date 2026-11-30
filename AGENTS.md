@@ -1,0 +1,3 @@
+**No new Python** (Eric, 2026-11-29, recorded in Blackboard's `docs/decisions.toml`: "Please stop making Python. Please add a rule to your agents.md that you're not permitted to create any new Python programs without my explicit consent."). Do not create a new Python program without his explicit consent, recorded with his words in `docs/permitted-python.md`: no new `.py` file, and no Python embedded in another file (a heredoc in a script, a string in a Nix or Starlark file). Existing Python is not extended: when you touch it, port it to Rust or Nushell. Every Python program in the repository has a row in `docs/permitted-python.md`.
+
+The tracker is `docs/permitted-python.md`.
