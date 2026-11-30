@@ -92,6 +92,17 @@ rust_toolchain_attrs = {
     "rustc_env": provider_field(dict[str, typing.Any], default = {}),
     # Hidden source required by the maintained workstation NativeLink worker.
     "trial_nix_manifest": provider_field(Artifact | None, default = None),
+    # Whether a compile takes as inputs the sources of the library crates it depends on, as
+    # upstream always does (sources.bzl). They are there for rust-lang/rust#153898: rustc lowers
+    # a format string differently depending on whether it can read the string back from its
+    # file, and a dependency's `macro_rules!` expands to strings in that dependency's files, so
+    # the crate hash of a compile that can read them differs from one that cannot. Upstream makes
+    # every compile able to read them, so that a local compile (which sees the checkout and
+    # buck-out) and a remote one agree. A toolchain whose compiles all run on remote workers,
+    # which hold nothing but an action's inputs, may instead turn this off: then no compile can
+    # read them, every compile of a crate still sees the same files, and an action no longer
+    # stages the whole source tree of every crate below it.
+    "dependency_sources_are_compile_inputs": provider_field(bool, default = True),
     # Prefix for libtest test commands that runs each test in its own process.
     "test_process_runner": provider_field(RunInfo | None, default = None),
     # Prefix for a Rust test command that sets the host's secret read route.
