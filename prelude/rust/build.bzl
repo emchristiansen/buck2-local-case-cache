@@ -396,7 +396,7 @@ def generate_rustdoc_test(
     transitive_srcs = ctx.actions.tset(
         RustSourcesTSet,
         value = compile_ctx.symlinked_srcs,
-        children = [d.dep[RustSources].tset for d in resolve_deps(ctx, doc_dep_ctx) if RustSources in d.dep],
+        children = [d.dep[RustSources].tset for d in resolve_deps(ctx, doc_dep_ctx) if RustSources in d.dep] if toolchain_info.dependency_sources_are_compile_inputs else [],
     )
 
     resources = create_resource_db(
@@ -1591,7 +1591,7 @@ def _compute_common_args(
                 dep_metadata_kind = dep_metadata_kind,
                 is_rustdoc_test = is_rustdoc_test,
             )
-            dep_args.add(cmd_args(hidden = compile_ctx.transitive_srcs.project_as_args("artifacts")))
+            dep_args.add(cmd_args(hidden = _compile_sources(compile_ctx)))
             dep_args.add(dep_argsfiles)
             if crate_type == CrateType("proc-macro"):
                 dep_args.add("--extern=proc_macro")
@@ -1613,7 +1613,7 @@ def _compute_common_args(
                     is_rustdoc_test = is_rustdoc_test,
                     arch = arch,
                 )
-                arch_dep_args.add(cmd_args(hidden = compile_ctx.transitive_srcs.project_as_args("artifacts")), arch_dep_argsfiles)
+                arch_dep_args.add(cmd_args(hidden = _compile_sources(compile_ctx)), arch_dep_argsfiles)
                 if crate_type == CrateType("proc-macro"):
                     arch_dep_args.add("--extern=proc_macro")
                 if crate_map != None and crate_map != arch_crate_map:
@@ -2160,6 +2160,13 @@ def _strip_dwo_members_args(compile_ctx: CompileContext, emit: Emit, crate_type:
         ["--archiver-deterministic"] if linker_info.type == LinkerType("gnu") else [],
     )
 
+def _compile_sources(compile_ctx: CompileContext) -> cmd_args:
+    """The sources a compile takes as inputs: the crate's own, and those of the library crates it
+    depends on unless the toolchain turns that off (`dependency_sources_are_compile_inputs`)."""
+    if compile_ctx.toolchain_info.dependency_sources_are_compile_inputs:
+        return cmd_args(compile_ctx.transitive_srcs.project_as_args("artifacts"))
+    return cmd_args(compile_ctx.symlinked_srcs)
+
 # Invoke rustc and capture outputs
 def _rustc_invoke(
     ctx: AnalysisContext,
@@ -2200,6 +2207,10 @@ def _rustc_invoke(
 
     # A compile that bakes a checkout path runs here and is never cached.
     local_compile = getattr(ctx.attrs, "local_only_compile", False)
+    if local_compile and not toolchain_info.dependency_sources_are_compile_inputs:
+        # A local compile can read whatever lies in the checkout and buck-out, so it would see
+        # dependency sources that the remote compiles of the same toolchain do not.
+        fail("{}: local_only_compile needs a toolchain with dependency_sources_are_compile_inputs".format(ctx.label))
 
     # Save diagnostic outputs
     diag = "clippy" if is_clippy else "diag"
@@ -2214,7 +2225,7 @@ def _rustc_invoke(
         "--buck-target={}".format(ctx.label.raw_target()),
         ["--local-compile"] if local_compile else [],
         "--closed-nix-env" if toolchain_info.trial_nix_manifest != None else [],
-        hidden = [compile_ctx.transitive_srcs.project_as_args("artifacts")] + ([rustc_bin] if arch_programs == None else []),
+        hidden = [_compile_sources(compile_ctx)] + ([rustc_bin] if arch_programs == None else []),
     )
 
     compile_cmd.add(crate_map_args)
