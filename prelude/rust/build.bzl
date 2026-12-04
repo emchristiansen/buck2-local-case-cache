@@ -224,7 +224,21 @@ def generate_rustdoc(
     if document_private_items:
         rustdoc_args.add("--document-private-items")
     if json:
-        rustdoc_args.add("-Zunstable-options", "--output-format=json", "--document-hidden-items")
+        # JSON readers use repository-relative source spans, as Rust compilation does.
+        # The source mount and the remote executor's working directory vary between actions.
+        rustdoc_args.add(
+            "-Zunstable-options",
+            "--output-format=json",
+            "--document-hidden-items",
+            cmd_args(
+                "--remap-path-prefix=",
+                compile_ctx.symlinked_srcs,
+                compile_ctx.path_sep,
+                "=",
+                delimiter = "",
+            ),
+            "-Zremap-cwd-prefix=.",
+        )
 
     rustdoc_common = cmd_args(
         [cmd_args("--env=", k, "=", v, delimiter = "") for k, v in plain_env.items()],
