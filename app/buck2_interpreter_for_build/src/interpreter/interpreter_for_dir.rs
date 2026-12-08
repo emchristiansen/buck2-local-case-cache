@@ -17,8 +17,6 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use allocative::Allocative;
-use buck2_common::legacy_configs::configs::LegacyBuckConfig;
-use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_common::package_listing::listing::PackageListing;
 use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::bxl::BxlFilePath;
@@ -39,7 +37,6 @@ use buck2_interpreter::file_loader::LoadResolver;
 use buck2_interpreter::file_loader::LoadedModules;
 use buck2_interpreter::file_type::StarlarkFileType;
 use buck2_interpreter::import_paths::ImplicitImportPaths;
-use buck2_interpreter::package_imports::ImplicitImport;
 use buck2_interpreter::parse_import::RelativeImports;
 use buck2_interpreter::parse_import::parse_import;
 use buck2_interpreter::paths::module::OwnedStarlarkModulePath;
@@ -125,10 +122,6 @@ impl ParseData {
             loads.push((Some(x.span), path));
         }
         Ok(Self(ast, Arc::new(loads)))
-    }
-
-    pub fn ast(&self) -> &AstModule {
-        &self.0
     }
 
     pub fn imports(&self) -> &Arc<Vec<(Option<FileSpan>, OwnedStarlarkModulePath)>> {
@@ -258,7 +251,11 @@ impl LoadResolver for InterpreterLoadResolver {
                 }
             }
         }
-        let import_path = ImportPath::new_with_build_file_cells(path, self.build_file_cell)?;
+        let import_path = ImportPath::new_for_load(
+            path,
+            self.build_file_cell,
+            self.config.global_state.bzl_eval_cell,
+        )?;
         Ok(match import_path.path().path().extension() {
             Some("json") => OwnedStarlarkModulePath::JsonFile(import_path),
             Some("toml") => OwnedStarlarkModulePath::TomlFile(import_path),
@@ -356,8 +353,7 @@ impl InterpreterForDir {
     // The environment for evaluating a build file contains additional information
     // to support the extra things available in that context. For example, rule
     // functions can be invoked when evaluating a build file, the package (cell
-    // + path) is available. It also includes the implicit root include and
-    // implicit package include.
+    // + path) is available. It also includes the implicit root include.
     fn create_build_env<'v>(
         &self,
         env: BuckStarlarkModule<'v>,
@@ -372,7 +368,6 @@ impl InterpreterForDir {
             package_listing.dupe(),
             super_package,
             loaded_modules,
-            self.package_import(build_file),
             self.current_dir_with_allowed_relative_dirs
                 .as_ref()
                 .to_owned(),
@@ -402,12 +397,6 @@ impl InterpreterForDir {
             loader_file_type: current_file_path.file_type(),
             build_file_cell: current_file_path.build_file_cell(),
         }
-    }
-
-    fn package_import(&self, build_file_import: &BuildFilePath) -> Option<&Arc<ImplicitImport>> {
-        self.implicit_import_paths
-            .package_imports
-            .get(build_file_import.package())
     }
 
     fn root_import(&self) -> Option<ImportPath> {
@@ -472,10 +461,7 @@ impl InterpreterForDir {
         if let Some(i) = self.prelude_import(import) {
             implicit_imports.push(OwnedStarlarkModulePath::LoadFile(i.import_path().clone()));
         }
-        if let StarlarkPath::BuildFile(build_file) = import {
-            if let Some(i) = self.package_import(build_file) {
-                implicit_imports.push(OwnedStarlarkModulePath::LoadFile(i.import().clone()));
-            }
+        if let StarlarkPath::BuildFile(_) = import {
             if let Some(i) = self.root_import() {
                 implicit_imports.push(OwnedStarlarkModulePath::LoadFile(i));
             }
@@ -701,18 +687,6 @@ impl InterpreterForDir {
         BuckStarlarkModule::with_profiling(|env| {
             let (env, internals) =
                 self.create_build_env(env, build_file, &listing, super_package, &loaded_modules)?;
-            let buckconfig_key = BuckconfigKeyRef {
-                section: "buck2",
-                property: "check_starlark_peak_memory",
-            };
-            let starlark_peak_mem_config_enabled = LegacyBuckConfig::parse_value(
-                buckconfig_key,
-                buckconfigs
-                    .read_root_cell_config(buckconfig_key)?
-                    .as_deref(),
-            )?
-            .unwrap_or(false);
-
             let (finished_eval, eval_result) = self.eval(
                 &env,
                 ast,
@@ -726,8 +700,7 @@ impl InterpreterForDir {
 
             let internals = eval_result.additional.into_build()?;
             let starlark_peak_allocated_bytes = env.heap().peak_allocated_bytes() as u64;
-            let starlark_peak_mem_check_enabled =
-                !eval_result.is_profiling_enabled && starlark_peak_mem_config_enabled;
+            let starlark_peak_mem_check_enabled = !eval_result.is_profiling_enabled;
             let starlark_mem_limit = eval_result
                 .starlark_peak_allocated_byte_limit
                 .get()

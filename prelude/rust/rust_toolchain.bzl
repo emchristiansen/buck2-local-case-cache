@@ -6,6 +6,8 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
+
 # Typically, rustc has access to a "sysroot," which is a directory tree with a known layout that
 # contains a number of pre-compiled rlibs that are available by default. This includes, for example,
 # the standard library. If explicit sysroot deps are passed on the toolchain, the sysroot is not
@@ -32,7 +34,7 @@ RustExplicitSysrootDeps = record(
 
 RustSysrootInfo = provider(fields = {"sysroot_deps": RustExplicitSysrootDeps | None})
 
-PanicRuntime = enum("unwind", "abort", "none")
+PanicRuntime = enum("unwind", "abort", "immediate-abort", "none")
 
 RustSanitizer = enum("address", "cfi", "hwaddress", "kcfi", "leak", "memory", "memtag", "safestack", "shadow-call-stack", "thread")
 
@@ -73,11 +75,23 @@ def require_rust_arch_variants(arch_variants: dict[str, typing.Any], owner: typi
         fail("{} must provide exactly Rust arch variants {}; missing {}, extra {}".format(owner, RUST_ARCH_VARIANTS, missing, extra))
     return arch_variants
 
-def get_rust_arch_toolchain_info(toolchain: Dependency, owner: typing.Any) -> RustArchToolchainInfo | None:
-    arch_info = toolchain.get(RustArchToolchainInfo)
-    if arch_info != None:
-        require_rust_arch_variants(arch_info.arch_variants, owner)
+def get_rust_arch_toolchain_info(multi_arch_toolchain: Dependency | None, owner: typing.Any) -> RustArchToolchainInfo | None:
+    if multi_arch_toolchain == None:
+        return None
+    arch_info = multi_arch_toolchain[RustArchToolchainInfo]
+    require_rust_arch_variants(arch_info.arch_variants, owner)
     return arch_info
+
+def multi_arch_toolchain_attr() -> Attr:
+    # The dual-arch toolchain is in Meta's repository. Unconfigured queries
+    # follow every branch of a `select`, so elsewhere they would fail on it.
+    default = None
+    if is_full_meta_repo():
+        default = select({
+            "DEFAULT": None,
+            "prelude//rust/tools:dual-arch-qualification[enabled]": "prelude//rust/tools:dual-arch-stage2-toolchain",
+        })
+    return attrs.option(attrs.dep(providers = [RustArchToolchainInfo]), default = default)
 
 # FIXME(JakobDegen): These all have default values for historical reasons. Some of them certainly
 # should, but some of them probably shouldn't?
@@ -202,6 +216,10 @@ rust_toolchain_attrs = {
     #  - Otherwise can typically be safely defaulted to `"unwind"`. It is,
     #    however, still the preferred way of configuring `-Cpanic=abort`, since
     #    it makes sure that the flag is consistent across the crate graph.
+    #  - `"immediate-abort"` passes the unstable `-Cpanic=immediate-abort`: a
+    #    panic aborts before any panic hook runs, and no panic runtime is linked.
+    #    rustc requires every crate in the graph, the standard library included,
+    #    to be built with it, and the toolchain to set `nightly_features`.
     #
     # It's worth pointing out that the way that rustc handles this is a bit
     # weird. It requires the panic runtime to be a nostd crate, despite the fact
@@ -233,13 +251,6 @@ rust_toolchain_attrs = {
     "measureme_crox": provider_field(RunInfo | None, default = None),
     # Constructs an upload command for the given chrome trace
     "make_trace_upload": provider_field(typing.Callable[[Artifact], RunInfo] | None, default = None),
-    # Suffix to append onto all -Cmetadata arguments to differentiate the same
-    # crate in different configurations
-    "configuration_hash": provider_field(str | None, default = None),
-    # Optional configuration hash used only for proc-macro crates. Toolchains
-    # may remove execution-only constraints here without weakening identity for
-    # ordinary target crates.
-    "proc_macro_configuration_hash": provider_field(str | None, default = None),
     # Error handler used to categorize rust errors encountered by users
     "rust_error_handler": provider_field(typing.Any, default = None),
     # LLVM remarks filter (e.g., "all", "inline") - used with -Cremark flag

@@ -43,6 +43,47 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     return hasClassEntry(pkgPath, name) || hasKotlinTopLevelName(pkgPath, name)
   }
 
+  /**
+   * The binary names (`a/b/proto$Event`) of the classpath classes whose qualified name is
+   * [qualifiedName] (`a.b.proto.Event`), read from every class entry of every jar (skip-listed jars
+   * included), with `/` and `$` both read as name separators. A qualified name does not tell its
+   * package from its outer classes; a binary name does, so this answers what a written name can
+   * denote whatever the letter case of its segments.
+   */
+  fun binaryNamesOf(qualifiedName: String): Set<String> =
+      qualifiedNameIndex[qualifiedName].orEmpty()
+
+  /** True when a class entry of the classpath lies in package [pkgPath] (`a/b`) or below it. */
+  fun hasPackage(pkgPath: String): Boolean = pkgPath in packageIndex
+
+  private val packageIndex: Set<String> by lazy {
+    val packages = mutableSetOf<String>()
+    for (jar in classpath) {
+      for (entry in entriesOf(jar)) {
+        if (!entry.endsWith(".class") || entry.startsWith("META-INF/")) continue
+        var dir = entry.substringBeforeLast('/', "")
+        while (dir.isNotEmpty() && packages.add(dir)) {
+          dir = dir.substringBeforeLast('/', "")
+        }
+      }
+    }
+    packages
+  }
+
+  private val qualifiedNameIndex: Map<String, Set<String>> by lazy {
+    val index = mutableMapOf<String, MutableSet<String>>()
+    for (jar in classpath) {
+      for (entry in entriesOf(jar)) {
+        if (!entry.endsWith(".class") || entry.startsWith("META-INF/")) continue
+        val binaryName = entry.removeSuffix(".class")
+        index
+            .getOrPut(binaryName.replace('/', '.').replace('$', '.')) { sortedSetOf() }
+            .add(binaryName)
+      }
+    }
+    index
+  }
+
   private fun entriesOf(jar: File): Set<String> {
     val key = jar.path
     return jarEntriesCache.getOrPut(key) {
@@ -59,20 +100,26 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     return classpath.any { jar -> entriesOf(jar).contains(entry) }
   }
 
-  private fun hasKotlinTopLevelName(pkgPath: String, name: String): Boolean {
-    for (jar in classpath) {
-      val entries = entriesOf(jar)
-      // Exact-package match only: a `startsWith` prefix also matches facades in
-      // subpackages, whose same-named declarations belong to another package and
-      // must not mark the import provided.
-      val facades = entries.filter {
-        it.substringBeforeLast('/') == pkgPath && isLikelyFileFacade(it)
+  private fun hasKotlinTopLevelName(pkgPath: String, name: String): Boolean =
+      facadesByPackage[pkgPath].orEmpty().any { (jar, facade) ->
+        facadeD2Names(jar, facade).contains(name)
       }
-      for (facade in facades) {
-        if (facadeD2Names(jar, facade).contains(name)) return true
+
+  /**
+   * The file facades of every classpath entry, keyed by their exact package path (`a/b`): a facade
+   * in a subpackage declares names of another package and must not mark an import provided. Built
+   * once, so a lookup does not scan every entry of every jar.
+   */
+  private val facadesByPackage: Map<String, List<Pair<File, String>>> by lazy {
+    val index = mutableMapOf<String, MutableList<Pair<File, String>>>()
+    for (jar in classpath) {
+      for (entry in entriesOf(jar)) {
+        if (isLikelyFileFacade(entry)) {
+          index.getOrPut(entry.substringBeforeLast('/')) { mutableListOf() }.add(jar to entry)
+        }
       }
     }
-    return false
+    index
   }
 
   private fun isLikelyFileFacade(entry: String): Boolean {

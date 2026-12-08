@@ -26,7 +26,9 @@ use starlark::values::StarlarkPagable;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
+use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
 use starlark::values::typing::StarlarkCallableChecked;
@@ -70,7 +72,7 @@ impl StarlarkCallableParamSpec for TransitionImplParams {
 pub(crate) struct TransitionInfo<'v> {
     pub(crate) r#impl:
         ValueOf<'v, StarlarkCallable<'v, TransitionImplParams, ImplSingleReturnTy<'static>>>,
-    pub(crate) attrs: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+    pub(crate) attrs: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>>,
 }
 
 /// A `TransitionInfo` kept alive by its owning frozen heap; usable across threads and awaits.
@@ -78,19 +80,20 @@ pub(crate) type OwnedTransitionInfo = OwnedFrozen<ValueTyped<'static, Transition
 
 #[starlark_module]
 fn transition_info_creator(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = TransitionInfo<'static>)]
     fn TransitionInfo<'v>(
         #[starlark(require = named)] r#impl: StarlarkCallableChecked<
             'v,
             TransitionImplParams,
             ImplSingleReturnTy<'static>,
         >,
-        #[starlark(require = named)] attrs: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+        #[starlark(require = named, default = NoneType)] attrs: NoneOr<
+            ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
+        >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, TransitionInfo<'v>>> {
         Ok(heap.alloc(TransitionInfo {
             r#impl: heap.alloc(r#impl.to_unchecked()),
-            attrs,
+            attrs: attrs.into_option(),
         }))
     }
 }

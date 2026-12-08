@@ -35,7 +35,6 @@ use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::Methods;
 use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -330,8 +329,6 @@ impl<'v, V: EnumVariant + ?Sized> EnumTypeGen<'v, V> {
     }
 }
 
-starlark::methods_static!(ENUM_TYPE_METHODS = enum_type_methods);
-
 /// An enum type in either of its representations.
 #[derive(Debug, Clone, Copy, StarlarkRepresentations)]
 pub(crate) enum EnumTypeView<'v> {
@@ -351,88 +348,83 @@ impl<'v> EnumTypeView<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE)]
+#[starlark_value(type = FUNCTION_TYPE, methods = enum_type_methods)]
 impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
     // TODO(nga): replace `Color("RED")` with `Color.RED`.
     //   https://www.internalfb.com/tasks/?t=183515013
     fn invoke(
-        &self,
-        _me: Value<'v>,
+        this: Self,
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
         args.no_named_args()?;
         let val = args.positional1(eval.heap())?;
-        Ok(self.as_dyn().construct(val)?.to_value())
+        Ok(this.as_dyn().construct(val)?.to_value())
     }
 
-    fn get_attr(&self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.as_dyn()
+    fn get_attr(this: Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.as_dyn()
             .elements()
             .get(&ValueStr(attribute))
             .map(|v| v.to_value())
     }
 
-    fn dir_attr(&self) -> Vec<String> {
+    fn dir_attr(this: Self) -> Vec<String> {
         // The unwrap here is safe because the new() method requires the elements be
         // of type StringValue<'v>
-        self.as_dyn()
+        this.as_dyn()
             .elements()
             .keys()
             .map(|key| key.to_value().unpack_str().unwrap().to_owned())
             .collect()
     }
 
-    fn length(&self) -> crate::Result<i32> {
-        Ok(self.as_dyn().elements().len() as i32)
+    fn length(this: Self) -> i32 {
+        this.as_dyn().elements().len() as i32
     }
 
-    fn at(&self, index: Value, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        let elements = self.as_dyn().elements();
+    fn at(this: Self, index: i32) -> crate::Result<Value<'v>> {
+        let elements = this.as_dyn().elements();
         let i = convert_index(index, elements.len() as i32)? as usize;
         // Must be in the valid range since convert_index checks that, so just unwrap
         Ok(elements.get_index(i).map(|x| *x.1).unwrap().to_value())
     }
 
-    unsafe fn iterate(&self, me: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        Ok(me)
+    unsafe fn iterate(this: Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        Ok(this.into())
     }
 
-    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
-        let len = self.as_dyn().elements().len();
+    unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
+        let len = this.as_dyn().elements().len();
         debug_assert!(index <= len);
         let rem = len - index;
         (rem, Some(rem))
     }
 
-    unsafe fn iter_next(&self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.as_dyn()
+    unsafe fn iter_next(this: Self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.as_dyn()
             .elements()
             .values()
             .nth(index)
             .map(|v| v.to_value())
     }
 
-    unsafe fn iter_stop(&self) {}
+    unsafe fn iter_stop(_this: Self) {}
 
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ENUM_TYPE_METHODS.methods())
+    fn eval_type(this: Self) -> Option<Ty> {
+        this.as_dyn().ty_enum_data().map(|t| t.ty_enum_value.dupe())
     }
 
-    fn eval_type(&self) -> Option<Ty> {
-        self.as_dyn().ty_enum_data().map(|t| t.ty_enum_value.dupe())
-    }
-
-    fn typechecker_ty(&self) -> Option<Ty> {
-        self.as_dyn().ty_enum_data().map(|t| t.ty_enum_type.dupe())
+    fn typechecker_ty(this: Self) -> Option<Ty> {
+        this.as_dyn().ty_enum_data().map(|t| t.ty_enum_type.dupe())
     }
 
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<()> {
-        self.as_dyn().export_as(variable_name)
+        this.as_dyn().export_as(variable_name)
     }
 }
 
@@ -466,6 +458,7 @@ fn enum_type_methods(builder: &mut MethodsBuilder) {
 #[cfg(test)]
 mod tests {
     use crate::assert;
+    use crate::assert::Assert;
 
     #[test]
     fn test_enum_type_as_type_pass() {
@@ -515,6 +508,50 @@ def g(x: Season):
     f(x)
 "#,
             r#"Expected type `Color` but got `Season`"#,
+        );
+    }
+
+    /// Two enum types that one function makes, at one call of `enum`.
+    #[test]
+    fn test_enum_types_made_at_one_call_site() {
+        assert::pass(
+            r#"
+def make(*values):
+    return enum(*values)
+
+A = make("x", "y")
+B = make("x", "z")
+
+def takes_a(x: A):
+    return x.value
+
+# The two are one type: a `B` is an `A`, and is taken where an `A` is annotated.
+assert_true(isinstance(B("z"), A))
+assert_eq("z", noop(takes_a)(B("z")))
+
+def test():
+    # To the typechecker too.
+    takes_a(B("z"))
+"#,
+        );
+    }
+
+    /// Two enum types of one name that one function makes for two modules.
+    #[test]
+    fn test_enum_types_made_at_one_call_site_for_two_modules() {
+        let mut a = Assert::new();
+        a.module("make", "def make(*values):\n    return enum(*values)\n");
+        a.module("other", "load('make', 'make')\nT = make('x', 'y')\n");
+        a.pass(
+            r#"
+load("make", "make")
+load("other", Other = "T")
+
+T = make("x", "z")
+
+# The two are one type.
+assert_true(isinstance(T("z"), Other))
+"#,
         );
     }
 

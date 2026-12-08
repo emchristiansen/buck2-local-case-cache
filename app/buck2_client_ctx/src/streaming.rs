@@ -19,7 +19,10 @@ use buck2_common::invocation_paths::DEFAULT_ISOLATION_DIR;
 use buck2_common::invocation_paths::InvocationPaths;
 use buck2_error::ErrorTag;
 use buck2_error::ExitCode;
+use buck2_event_log::write::EventLogFiles;
 use buck2_event_observer::span_tracker::EventTimestamp;
+use buck2_settings::BuckconfigSource;
+use buck2_settings::BuildMetrics;
 use dupe::Dupe;
 
 use crate::client_ctx::AgentAdvice;
@@ -80,9 +83,7 @@ fn update_events_ctx<T: StreamingCommand>(
             let mut buckconfig = ctx.immediate_config.root_config()?;
             settings.invocation.health_check.enabled(&mut buckconfig)
         })
-        .unwrap_or(false)
-        // Force-enable health checks when the test override is set.
-        || std::env::var_os("BUCK2_TEST_SLOW_BUILD_CHECK").is_some();
+        .unwrap_or(false);
 
     let (
         health_check_tags_receiver,
@@ -121,9 +122,22 @@ fn update_events_ctx<T: StreamingCommand>(
         }
 
         if !event_log_opts.no_event_log {
-            let event_log_subscriber =
-                get_event_log_subscriber(cmd, ctx, log_size_counter_bytes.clone(), paths);
-            subscribers.push(event_log_subscriber);
+            // The daemon otherwise writes the command's log.
+            let log = ctx
+                .daemon_event_log
+                .is_none()
+                .then(|| command_event_log::<T>(ctx, paths));
+            let copies = event_log_copies(cmd, ctx);
+            if log.is_some() || copies.is_some() {
+                subscribers.push(Box::new(EventLog::new(
+                    log,
+                    copies,
+                    ctx.working_dir.clone(),
+                    cmd.sanitize_argv(ctx.argv.clone()),
+                    ctx.start_time,
+                    log_size_counter_bytes.clone(),
+                )));
+            }
         }
     }
     if let Some(build_id_writer) = get_build_id_writer(cmd.event_log_opts(), ctx) {
@@ -293,6 +307,8 @@ impl<T: StreamingCommand> BuckSubcommand for T {
             };
 
             events_ctx.daemon_pid = Some(buckd.daemon_pid);
+            #[cfg(target_os = "macos")]
+            events_ctx.monitor_daemon_exit(buckd.daemon_pid);
             events_ctx.cgroup_path_of_buck2_daemon = buckd.cgroup_path_of_buck2_daemon.clone();
             events_ctx.daemon_start_instant = buckd.daemon_start_instant;
             if let RestartState::Watching(restarter) = &mut events_ctx.restart_state {
@@ -331,40 +347,42 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         self.event_log_opts()
     }
 
+    fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
+        self.sanitize_argv(argv)
+    }
+
     fn logging_name(&self) -> &'static str {
         Self::COMMAND_NAME
     }
 }
 
-/// Given the command arguments, conditionally create an event log.
-fn get_event_log_subscriber<T: StreamingCommand>(
-    cmd: &T,
+/// The event log of the command, in the log directory.
+fn command_event_log<T: StreamingCommand>(
     ctx: &ClientCommandContext,
-    log_size_counter_bytes: Option<Arc<AtomicU64>>,
     paths: &InvocationPaths,
-) -> Box<dyn EventSubscriber> {
-    let event_log_opts = cmd.event_log_opts();
-    let sanitized_argv = cmd.sanitize_argv(ctx.argv.clone());
-    let user_event_log = cmd.user_event_log();
-
-    let logdir = paths.log_dir();
-    let log = EventLog::new(
-        logdir,
-        ctx.working_dir.clone(),
-        event_log_opts
-            .event_log
-            .as_ref()
-            .map(|p| p.resolve(&ctx.working_dir)),
-        user_event_log.as_ref().map(|p| p.resolve(&ctx.working_dir)),
-        sanitized_argv,
-        T::COMMAND_NAME.to_owned(),
-        ctx.start_time,
-        log_size_counter_bytes,
-        ctx.buck_settings()
+) -> EventLogFiles {
+    EventLogFiles::Command {
+        logdir: paths.log_dir(),
+        command_name: T::COMMAND_NAME.to_owned(),
+        retained_event_logs: ctx
+            .buck_settings()
             .map(|settings| settings.invocation.event_log.retained_logs())
             .unwrap_or_else(|_| buck2_settings::EventLog::default().retained_logs()),
-    );
-    Box::new(log)
+    }
+}
+
+/// The copies of the event log that the command's arguments ask for, if any.
+fn event_log_copies<T: StreamingCommand>(
+    cmd: &T,
+    ctx: &ClientCommandContext,
+) -> Option<EventLogFiles> {
+    let resolve = |path: &Option<PathArg>| path.as_ref().map(|p| p.resolve(&ctx.working_dir));
+    let event_log = resolve(&cmd.event_log_opts().event_log);
+    let user_event_log = resolve(cmd.user_event_log());
+    (event_log.is_some() || user_event_log.is_some()).then_some(EventLogFiles::Copies {
+        event_log,
+        user_event_log,
+    })
 }
 
 fn get_build_id_writer(
@@ -397,7 +415,7 @@ fn get_build_graph_stats<T: StreamingCommand>(
     cmd: &T,
     ctx: &ClientCommandContext,
 ) -> Option<Box<dyn EventSubscriber>> {
-    if should_handle_build_graph_stats(cmd) {
+    if should_handle_build_graph_stats(cmd, ctx) {
         Some(Box::new(BuildGraphStats::new(
             ctx.fbinit(),
             ctx.trace_id.dupe(),
@@ -407,10 +425,73 @@ fn get_build_graph_stats<T: StreamingCommand>(
     }
 }
 
-fn should_handle_build_graph_stats<T: StreamingCommand>(cmd: &T) -> bool {
+/// The `--config section.property=value` flags of a command, read as a buckconfig. The client
+/// has not loaded the repository's buckconfig files when it decides what to subscribe to, so
+/// this is all of buckconfig that a setting's fallback can see here.
+struct ConfigFlags<'a>(&'a [String]);
+
+impl BuckconfigSource for ConfigFlags<'_> {
+    fn get(&mut self, section: &str, property: &str) -> buck2_error::Result<Option<String>> {
+        Ok(self
+            .0
+            .iter()
+            .rev()
+            .find_map(|flag| {
+                let (key, value) = flag.split_once('=')?;
+                (key.split_once('.') == Some((section, property))).then_some(value)
+            })
+            // An empty value unsets the key.
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned))
+    }
+}
+
+fn should_handle_build_graph_stats<T: StreamingCommand>(
+    cmd: &T,
+    ctx: &ClientCommandContext,
+) -> bool {
     // Currently, we only care about graph size info in BuildResponse which build command produces
-    cmd.build_config_opts()
-        .config_values
-        .contains(&"buck2.log_configured_graph_size=true".to_owned())
-        && cmd.logging_name() == "build"
+    if cmd.logging_name() != "build" {
+        return false;
+    }
+    let default_settings;
+    let build_metrics = match ctx.buck_settings() {
+        Ok(settings) => &settings.invocation.build_metrics,
+        // Outside of a repository there are no settings files; the flags still count.
+        Err(_) => {
+            default_settings = BuildMetrics::default();
+            &default_settings
+        }
+    };
+    build_metrics
+        .configured_graph_size(&mut ConfigFlags(&cmd.build_config_opts().config_values))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_flags_read_the_last_flag_for_a_key() -> buck2_error::Result<()> {
+        let flags = [
+            "buck2.log_configured_graph_size=false".to_owned(),
+            "buck2.other=1".to_owned(),
+            "buck2.log_configured_graph_size=true".to_owned(),
+        ];
+        let mut flags = ConfigFlags(&flags);
+        assert_eq!(
+            flags.get("buck2", "log_configured_graph_size")?.as_deref(),
+            Some("true")
+        );
+        assert_eq!(flags.get("buck2", "missing")?, None);
+        assert_eq!(
+            ConfigFlags(&["a.b=1".to_owned(), "a.b=".to_owned()]).get("a", "b")?,
+            None
+        );
+        assert_eq!(flags.get("other", "log_configured_graph_size")?, None);
+        // The setting falls back to the flag.
+        assert!(BuildMetrics::default().configured_graph_size(&mut flags)?);
+        Ok(())
+    }
 }

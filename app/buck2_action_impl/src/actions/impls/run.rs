@@ -13,6 +13,7 @@ use std::fmt::Display;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -51,8 +52,8 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::Requires;
 use buck2_build_api::interpreter::rule_defs::cmd_args::SimpleCommandLineArtifactVisitor;
 use buck2_build_api::interpreter::rule_defs::cmd_args::SingletonCommandLineSink;
 use buck2_build_api::interpreter::rule_defs::cmd_args::StarlarkCmdArgs;
+use buck2_build_api::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use buck2_build_api::interpreter::rule_defs::cmd_args::path_format;
-use buck2_build_api::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_info::WorkerInfo;
 use buck2_build_signals::env::WaitingCategory;
 use buck2_build_signals::env::WaitingData;
@@ -141,7 +142,7 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use strong_hash::StrongHash;
@@ -346,7 +347,7 @@ pub(crate) struct StarlarkRunActionValues<'v> {
     pub(crate) exe: ValueTyped<'v, StarlarkCmdArgs<'v>>,
     pub(crate) args: ValueTyped<'v, StarlarkCmdArgs<'v>>,
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
-    pub(crate) env: Option<ValueOf<'v, DictType<StarlarkStr, ValueAsCommandLineLike<'v>>>>,
+    pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) category: StringValue<'v>,
@@ -367,7 +368,7 @@ pub(crate) struct FrozenStarlarkRunActionValues<'v> {
     pub(crate) exe: ValueTyped<'v, FrozenStarlarkCmdArgs<'v>>,
     pub(crate) args: ValueTyped<'v, FrozenStarlarkCmdArgs<'v>>,
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
-    pub(crate) env: Option<ValueOf<'v, DictType<StarlarkStr, ValueAsCommandLineLike<'v>>>>,
+    pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) category: StringValue<'v>,
@@ -483,6 +484,7 @@ enum ExecuteResult {
         executor_preference: ExecutorPreference,
         action_and_blobs: ActionDigestAndBlobs,
         input_files_bytes: u64,
+        prepare_command: Duration,
     },
 }
 
@@ -599,16 +601,14 @@ impl RunAction {
     ) -> buck2_error::Result<UnpackedRunActionValues<'v>> {
         let exe: &dyn CommandLineArgLike = values.exe.as_ref();
         let args: &dyn CommandLineArgLike = values.args.as_ref();
-        let env = match values.env {
-            None => Vec::new(),
-            Some(env) => env
-                .iter()
-                .map(|entry| {
-                    let (k, v) = entry?;
-                    Ok((k.as_str(), v.get().0))
-                })
-                .collect::<buck2_error::Result<Vec<_>>>()?,
-        };
+        let env = values
+            .env
+            .iter()
+            .map(|entry| {
+                let (k, v) = entry?;
+                Ok((k.as_str(), v.get()))
+            })
+            .collect::<buck2_error::Result<Vec<_>>>()?;
         let worker: Option<&WorkerInfo> = values.worker()?.map(|v| v.as_ref());
 
         let worker = worker
@@ -756,13 +756,18 @@ impl RunAction {
                 BuckMutInsertionSet::default(),
                 action_execution_ctx.fs(),
                 action_execution_ctx.digest_config(),
-                action_execution_ctx
-                    .run_action_knobs()
-                    .action_paths_interner
-                    .as_ref(),
+                Some(
+                    &action_execution_ctx
+                        .run_action_knobs()
+                        .action_paths_interner,
+                ),
             )?;
 
             let worker_key = if worker.supports_bazel_remote_persistent_worker_protocol {
+                // A remote executor starts the worker from the action's own input root, so the
+                // worker's artifacts have to be inputs of the action, unlike a local worker's,
+                // which buck2 materializes separately from `input_paths`.
+                worker.exe.visit_artifacts(artifact_visitor)?;
                 let mut worker_visitor = SimpleCommandLineArtifactVisitor::new();
                 worker.exe.visit_artifacts(&mut worker_visitor)?;
                 if !worker_visitor.declared_outputs.is_empty()
@@ -860,10 +865,11 @@ impl RunAction {
                 BuckMutInsertionSet::default(),
                 action_execution_ctx.fs(),
                 action_execution_ctx.digest_config(),
-                action_execution_ctx
-                    .run_action_knobs()
-                    .action_paths_interner
-                    .as_ref(),
+                Some(
+                    &action_execution_ctx
+                        .run_action_knobs()
+                        .action_paths_interner,
+                ),
             )?;
             Some(RemoteWorkerSpec {
                 id: remote_worker.id,
@@ -1073,7 +1079,7 @@ impl RunAction {
                 .collect(),
             ctx.fs(),
             ctx.digest_config(),
-            ctx.run_action_knobs().action_paths_interner.as_ref(),
+            Some(&ctx.run_action_knobs().action_paths_interner),
         )?;
 
         Ok((
@@ -1242,6 +1248,7 @@ impl RunAction {
         let mut run_action_visitor =
             RunActionVisitor::new(&self.inner.dep_files, incremental_action_ignore_tags);
         waiting_data.start_waiting_category_now(WaitingCategory::PreparingAction);
+        let prepare_start = Instant::now();
         let (prepared_run_action, cmdline_digest_for_dep_files, host_sharing_requirements) =
             self.prepare(&mut run_action_visitor, ctx).await?;
 
@@ -1252,6 +1259,7 @@ impl RunAction {
             &prepared_run_action.paths,
             prepared_run_action.worker.as_ref().map(|w| &w.input_paths),
         )?;
+        let prepare_command = Instant::now() - prepare_start;
 
         // First, check in the local dep file cache if an identical action can be found there.
         // Do this before checking the action cache as we can avoid a potentially large download.
@@ -1261,7 +1269,8 @@ impl RunAction {
             .await?;
         // We can avoid preparing the action for a local cache hit as long as we're not forcing certain digests to cache-miss.
         let forced_misses = induced_cache_misses_configured();
-        if !forced_misses && let Some((outputs, metadata)) = identical_action {
+        if !forced_misses && let Some((outputs, mut metadata)) = identical_action {
+            metadata.timing.prepare_command = Some(prepare_command);
             return Ok(ExecuteResult::LocalDepFileHit(outputs, metadata));
         }
 
@@ -1291,7 +1300,8 @@ impl RunAction {
                     let lookup = dep_file_bundle
                         .check_local_dep_file_cache(ctx, self.outputs.as_slice())
                         .await?;
-                    if let Some((outputs, metadata)) = lookup {
+                    if let Some((outputs, mut metadata)) = lookup {
+                        metadata.timing.prepare_command = Some(prepare_command);
                         return Ok(ExecuteResult::LocalDepFileHit(outputs, metadata));
                     }
                 }
@@ -1360,7 +1370,7 @@ impl RunAction {
                             output_paths_as_inputs,
                             fs,
                             digest_config,
-                            ctx.run_action_knobs().action_paths_interner.as_ref(),
+                            Some(&ctx.run_action_knobs().action_paths_interner),
                         )?;
                         let override_prepared_action = ctx.prepare_action(&override_req, true)?;
                         (override_req, override_prepared_action)
@@ -1388,6 +1398,7 @@ impl RunAction {
             executor_preference: req.executor_preference,
             action_and_blobs,
             input_files_bytes: req.paths().input_files_bytes(),
+            prepare_command,
         })
     }
 
@@ -1847,6 +1858,7 @@ impl Action for RunAction {
             executor_preference,
             action_and_blobs,
             input_files_bytes,
+            prepare_command,
         ) = match self.execute_inner(ctx, waiting_data).await? {
             ExecuteResult::LocalDepFileHit(outputs, metadata) => {
                 return Ok((outputs, metadata));
@@ -1857,12 +1869,14 @@ impl Action for RunAction {
                 executor_preference,
                 action_and_blobs,
                 input_files_bytes,
+                prepare_command,
             } => (
                 result,
                 dep_file_bundle,
                 executor_preference,
                 action_and_blobs,
                 input_files_bytes,
+                prepare_command,
             ),
         };
 
@@ -1928,6 +1942,7 @@ impl Action for RunAction {
             }
         }
 
+        let finish_start = Instant::now();
         let was_locally_executed = result.was_locally_executed();
         let (outputs, mut metadata) = ctx.unpack_command_execution_result(
             executor_preference,
@@ -1959,6 +1974,8 @@ impl Action for RunAction {
         let queued_write =
             populate_dep_files(ctx, dep_file_bundle, &outputs, was_locally_executed).await?;
         metadata.dep_file_db_writes_queued = u64::from(queued_write);
+        metadata.timing.prepare_command = Some(prepare_command);
+        metadata.timing.finish_action = Some(Instant::now() - finish_start);
 
         Ok((outputs, metadata))
     }
@@ -2032,17 +2049,17 @@ mod tests {
             )?;
             let (profiling, module, _) = finished_eval.freeze_and_finish(module)?;
             let args = module.get("args").expect("args should be defined");
-            let args = ValueAsCommandLineLike::unpack_value_err(args.as_ref().value())?;
+            let args = <&dyn CommandLineArgLike>::unpack_value_err(args.as_ref().value())?;
 
             let mut path_visitor = SkipHiddenCommandLineArtifactVisitor::new();
-            args.0.visit_artifacts(&mut path_visitor)?;
+            args.visit_artifacts(&mut path_visitor)?;
             assert_eq!(
                 path_visitor.inputs.into_iter().collect::<Vec<_>>(),
                 vec![ArtifactGroup::Artifact(visible.dupe())],
             );
 
             let mut dependency_visitor = SimpleCommandLineArtifactVisitor::new();
-            args.0.visit_artifacts(&mut dependency_visitor)?;
+            args.visit_artifacts(&mut dependency_visitor)?;
             assert_eq!(
                 dependency_visitor.inputs.into_iter().collect::<Vec<_>>(),
                 vec![

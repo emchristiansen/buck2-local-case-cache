@@ -32,7 +32,6 @@ use derive_more::Display;
 use dice::DiceComputations;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
@@ -43,6 +42,7 @@ use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 
 use super::BxlContext;
@@ -85,14 +85,8 @@ impl<'v> BxlFilesystem<'v> {
     }
 }
 
-starlark::methods_static!(BXL_FILESYSTEM_METHODS = fs_operations);
-
-#[starlark_value(type = "bxl.Filesystem", no_freeze)]
-impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_FILESYSTEM_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.Filesystem", no_freeze, methods = fs_operations)]
+impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {}
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -289,7 +283,7 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     fn source<'v>(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
-        #[starlark(default = NoneOr::None)] target_hint: NoneOr<ValueOf<'v, TargetListExprArg<'v>>>,
+        #[starlark(default = NoneType)] target_hint: NoneOr<ValueOf<'v, TargetListExprArg<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
         let buck_path = this.ctx.via_dice(eval, |dice| {

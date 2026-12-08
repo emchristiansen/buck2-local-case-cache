@@ -119,6 +119,30 @@ pub fn note_client_soft_error(soft_error: SoftError) {
     CLIENT_SOFT_ERRORS.lock().unwrap().push(soft_error);
 }
 
+/// The client's CPU use over the command, as its `ClientSnapshot`s have it.
+#[derive(Default)]
+struct ClientCpuPercents {
+    max: u32,
+    sum: u64,
+    count: u64,
+}
+
+impl ClientCpuPercents {
+    fn add(&mut self, percents: u32) {
+        self.max = max(self.max, percents);
+        self.sum += u64::from(percents);
+        self.count += 1;
+    }
+
+    fn max(&self) -> Option<u32> {
+        (self.count > 0).then_some(self.max)
+    }
+
+    fn avg(&self) -> Option<u32> {
+        self.sum.checked_div(self.count).map(|avg| avg as u32)
+    }
+}
+
 pub struct InvocationRecorder {
     write_to_path: Option<AbsPathBuf>,
     command_name: Option<&'static str>,
@@ -172,6 +196,7 @@ pub struct InvocationRecorder {
     test_info: Option<String>,
     eligible_for_full_hybrid: bool,
     max_event_client_delay: Option<Duration>,
+    client_cpu: ClientCpuPercents,
     max_malloc_bytes_active: Option<u64>,
     max_malloc_bytes_allocated: Option<u64>,
     run_command_failure_count: u64,
@@ -216,6 +241,9 @@ pub struct InvocationRecorder {
     has_command_result: bool,
     has_end_of_stream: bool,
     compressed_event_log_size_bytes: Option<Arc<AtomicU64>>,
+    /// How much of the event log the daemon had written when it sent the command's result,
+    /// if the daemon writes the log.
+    daemon_event_log_size_bytes: Option<u64>,
     critical_path_backend: Option<String>,
     bxl_ensure_artifacts_duration: Option<prost_types::Duration>,
     install_duration: Option<prost_types::Duration>,
@@ -225,6 +253,7 @@ pub struct InvocationRecorder {
     build_phase_end: Option<(SystemTime, buck2_data::BuildStatus)>,
     installer_log_url: Option<String>,
     installer_name: Option<String>,
+    initial_swap_in_bytes_allprocs: Option<u64>,
     initial_re_upload_bytes: Option<u64>,
     initial_re_download_bytes: Option<u64>,
     initial_zdb_download_queries: Option<u64>,
@@ -408,6 +437,7 @@ impl InvocationRecorder {
             test_info: None,
             eligible_for_full_hybrid: false,
             max_event_client_delay: None,
+            client_cpu: ClientCpuPercents::default(),
             max_malloc_bytes_active: None,
             max_malloc_bytes_allocated: None,
             run_command_failure_count: 0,
@@ -451,6 +481,7 @@ impl InvocationRecorder {
             has_command_result: false,
             has_end_of_stream: false,
             compressed_event_log_size_bytes: None,
+            daemon_event_log_size_bytes: None,
             critical_path_backend: None,
             bxl_ensure_artifacts_duration: None,
             install_duration: None,
@@ -459,6 +490,7 @@ impl InvocationRecorder {
             build_phase_end: None,
             installer_log_url: None,
             installer_name: None,
+            initial_swap_in_bytes_allprocs: None,
             initial_re_upload_bytes: None,
             initial_re_download_bytes: None,
             initial_zdb_download_queries: None,
@@ -586,7 +618,7 @@ impl InvocationRecorder {
         if let Some(client_id_from_client_metadata) = ctx
             .client_metadata
             .iter()
-            .find(|m| m.key == "id")
+            .rfind(|m| m.key == "id")
             .map(|m| m.value.clone())
         {
             self.metadata.insert(
@@ -833,6 +865,7 @@ impl InvocationRecorder {
         let mut sink_failure_count = None;
         let mut sink_dropped_count = None;
         let mut sink_bytes_written = None;
+        let mut swap_in_bytes_allprocs = None;
         let mut re_upload_bytes = None;
         let mut re_download_bytes = None;
 
@@ -913,6 +946,13 @@ impl InvocationRecorder {
             sink_bytes_written = calculate_diff_if_some(
                 &snapshot.sink_bytes_written,
                 &self.initial_sink_bytes_written,
+            );
+            swap_in_bytes_allprocs = calculate_diff_if_some(
+                &snapshot
+                    .allprocs_cgroup
+                    .as_ref()
+                    .and_then(|cgroup| cgroup.swap_in_bytes),
+                &self.initial_swap_in_bytes_allprocs,
             );
             re_upload_bytes = calculate_diff_if_some(
                 &Some(snapshot.re_upload_bytes),
@@ -1180,6 +1220,8 @@ impl InvocationRecorder {
             test_info: self.test_info.take(),
             eligible_for_full_hybrid: Some(self.eligible_for_full_hybrid),
             max_event_client_delay_ms: self.max_event_client_delay.and_then(duration_as_millis),
+            max_client_cpu_percents: self.client_cpu.max(),
+            avg_client_cpu_percents: self.client_cpu.avg(),
             max_malloc_bytes_active: self.max_malloc_bytes_active.take(),
             max_malloc_bytes_allocated: self.max_malloc_bytes_allocated.take(),
             run_command_failure_count: Some(self.run_command_failure_count),
@@ -1227,6 +1269,11 @@ impl InvocationRecorder {
                 .and_then(duration_as_millis),
             system_total_memory_bytes: self.system_info.system_total_memory_bytes,
             container_memory_limit_bytes: self.system_info.container_memory_limit_bytes,
+            fog_template: self.system_info.fog_template.clone(),
+            fog_volume_type: buck2_data::FogVolumeType::from_template(
+                self.system_info.fog_template.as_deref(),
+            )
+            .map(i32::from),
             file_watcher_stats: self.file_watcher_stats.take(),
             file_watcher_duration_ms: self.file_watcher_duration.and_then(duration_as_millis),
             time_to_last_action_execution_end_ms: self
@@ -1255,13 +1302,15 @@ impl InvocationRecorder {
             restarted_trace_id: self.restarted_trace_id.as_ref().map(|t| t.to_string()),
             has_command_result: Some(self.has_command_result),
             has_end_of_stream: Some(self.has_end_of_stream),
-            // At this point we expect the event log writer to have finished
-            compressed_event_log_size_bytes: Some(
-                self.compressed_event_log_size_bytes
-                    .as_ref()
-                    .map(|x| x.load(Ordering::Relaxed))
-                    .unwrap_or_default(),
-            ),
+            // At this point we expect the client's event log writer to have finished
+            compressed_event_log_size_bytes: Some(self.daemon_event_log_size_bytes.unwrap_or_else(
+                || {
+                    self.compressed_event_log_size_bytes
+                        .as_ref()
+                        .map(|x| x.load(Ordering::Relaxed))
+                        .unwrap_or_default()
+                },
+            )),
             critical_path_backend: self.critical_path_backend.take(),
             instant_command_is_success: None,
             bxl_ensure_artifacts_duration: self.bxl_ensure_artifacts_duration.take(),
@@ -1394,6 +1443,7 @@ impl InvocationRecorder {
             memory_max_total_allprocs: self.memory_max_total_allprocs,
             memory_max_total_forkserver_actions: self.memory_max_total_forkserver_actions,
             memory_max_swap_bytes_allprocs: self.memory_max_swap_bytes_allprocs,
+            swap_in_bytes_allprocs,
             memory_max_pressure_10s_avg_allprocs: self.memory_max_pressure_10s_avg_allprocs,
             memory_max_pressure_60s_avg_allprocs: self.memory_max_pressure_60s_avg_allprocs,
             command_options: self.command_options,
@@ -2203,6 +2253,13 @@ impl InvocationRecorder {
         }
     }
 
+    /// Counts what the client measured of itself.
+    pub(crate) fn client_snapshot(&mut self, snapshot: &buck2_data::ClientSnapshot) {
+        if let Some(percents) = snapshot.cpu_percents {
+            self.client_cpu.add(percents);
+        }
+    }
+
     fn handle_snapshot(
         &mut self,
         update: &buck2_data::Snapshot,
@@ -2415,6 +2472,9 @@ impl InvocationRecorder {
 
         // Track maximum buck2 daemon memory usage from cgroup
         if let Some(allprocs_cgroup) = &update.allprocs_cgroup {
+            if self.initial_swap_in_bytes_allprocs.is_none() {
+                self.initial_swap_in_bytes_allprocs = allprocs_cgroup.swap_in_bytes;
+            }
             self.memory_max_anon_allprocs =
                 max(self.memory_max_anon_allprocs, Some(allprocs_cgroup.anon));
             let total_daemon_memory =
@@ -2855,6 +2915,7 @@ impl EventSubscriber for InvocationRecorder {
         result: &buck2_cli_proto::CommandResult,
     ) -> buck2_error::Result<()> {
         self.has_command_result = true;
+        self.daemon_event_log_size_bytes = result.event_log_size_bytes;
         match &result.result {
             Some(command_result::Result::BuildResponse(res)) => {
                 // Append per-BuildTarget rule type names from the build
@@ -3032,6 +3093,7 @@ mod tests {
 
     use crate::exit_result::ExecEnvironment;
     use crate::exit_result::ExitResult;
+    use crate::subscribers::recorder::ClientCpuPercents;
     use crate::subscribers::recorder::InvocationRecorder;
     use crate::subscribers::recorder::merge_build_phase_ends;
     use crate::subscribers::recorder::truncate_stderr;
@@ -3196,6 +3258,18 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn test_client_cpu_percents_summary() {
+        let mut client_cpu = ClientCpuPercents::default();
+        assert_eq!(client_cpu.max(), None);
+        assert_eq!(client_cpu.avg(), None);
+
+        client_cpu.add(20);
+        client_cpu.add(60);
+        assert_eq!(client_cpu.max(), Some(60));
+        assert_eq!(client_cpu.avg(), Some(40));
+    }
+
     fn record_of(event: &buck2_events::BuckEvent) -> buck2_data::InvocationRecord {
         match event.data() {
             buck2_data::buck_event::Data::Record(r) => match r.data.as_ref().unwrap() {
@@ -3228,6 +3302,108 @@ mod tests {
             .await
             .unwrap();
         record_of(&recorder.create_record_event())
+    }
+
+    /// The record's `swap_in_bytes_allprocs` after snapshots whose `allprocs` cgroup had read
+    /// these totals back from swap.
+    async fn swap_in_after(totals: &[Option<u64>]) -> Option<u64> {
+        let trace_id = TraceId::new();
+        let start = SystemTime::now();
+        let mut recorder = InvocationRecorder::new(trace_id.clone(), None, start, vec![]);
+        let events: Vec<_> = totals
+            .iter()
+            .enumerate()
+            .map(|(i, total)| {
+                snapshot_event(
+                    &trace_id,
+                    start + Duration::from_secs(i as u64),
+                    buck2_data::Snapshot {
+                        allprocs_cgroup: Some(buck2_data::UnixCgroupMemoryStats {
+                            swap_in_bytes: *total,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        recorder.handle_events(&events).await.unwrap();
+        record_of(&recorder.create_record_event()).swap_in_bytes_allprocs
+    }
+
+    #[tokio::test]
+    async fn test_swap_in_is_the_growth_from_the_first_snapshot_to_the_last() {
+        assert_eq!(
+            swap_in_after(&[Some(10), Some(15), Some(40)]).await,
+            Some(30)
+        );
+        assert_eq!(swap_in_after(&[Some(10), Some(10)]).await, Some(0));
+        // One snapshot leaves nothing to compare, and neither does a kernel that does not count.
+        assert_eq!(swap_in_after(&[Some(10)]).await, None);
+        assert_eq!(swap_in_after(&[None, None]).await, None);
+    }
+
+    /// The record of a command whose daemon described its host this way.
+    async fn record_after_system_info(
+        system_info: buck2_data::SystemInfo,
+    ) -> buck2_data::InvocationRecord {
+        let trace_id = TraceId::new();
+        let start = SystemTime::now();
+        let mut recorder = InvocationRecorder::new(trace_id.clone(), None, start, vec![]);
+        recorder
+            .handle_events(&[Arc::new(BuckEvent::new(
+                start,
+                trace_id,
+                None,
+                None,
+                buck2_data::buck_event::Data::Instant(buck2_data::InstantEvent {
+                    data: Some(system_info.into()),
+                }),
+            ))])
+            .await
+            .unwrap();
+        record_of(&recorder.create_record_event())
+    }
+
+    #[tokio::test]
+    async fn test_fog_template_is_copied_from_system_info() {
+        let record = record_after_system_info(buck2_data::SystemInfo {
+            fog_template: Some("dev7_xlarge_2tb_rv".to_owned()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(record.fog_template.as_deref(), Some("dev7_xlarge_2tb_rv"));
+
+        let record = record_after_system_info(buck2_data::SystemInfo::default()).await;
+        assert_eq!(record.fog_template, None);
+    }
+
+    #[tokio::test]
+    async fn test_fog_volume_type() {
+        use buck2_data::FogVolumeType::Local;
+        use buck2_data::FogVolumeType::Remote;
+
+        for (template, expected) in [
+            (Some("dev7_xlarge_2tb_rv"), Some(Remote)),
+            (Some("dev7_medium_rv_largedisk"), Some(Remote)),
+            (Some("t1_twshared_rv"), Some(Remote)),
+            (Some("rv_e2e_t2_100g"), Some(Local)),
+            (Some("dev7_xlarge_bm"), Some(Local)),
+            (Some("dev7_rvtest"), Some(Local)),
+            (None, None),
+            (Some(""), None),
+        ] {
+            let record = record_after_system_info(buck2_data::SystemInfo {
+                fog_template: template.map(str::to_owned),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(
+                record.fog_volume_type,
+                expected.map(i32::from),
+                "{template:?}"
+            );
+        }
     }
 
     /// With no local cache lookups between the snapshots there is no average: the field is

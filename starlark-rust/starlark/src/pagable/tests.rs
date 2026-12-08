@@ -42,7 +42,6 @@ use crate as starlark;
 use crate::const_frozen_string;
 use crate::environment::GlobalFrozenHeapName;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodFrozenHeapName;
 use crate::pagable::error::PagableError;
 use crate::pagable::heap_ref_id::HeapRefId;
 use crate::pagable::starlark_deserialization_state_retained_bytes;
@@ -83,7 +82,6 @@ pagable::static_str!(CROSS_THREAD_GLOBALS_HEAP_NAME = "cross_thread");
 pagable::static_str!(BENCH_EVAL_HEAP_NAME = "bench_eval");
 pagable::static_str!(TEST_BCINSTRS_HEAP_NAME = "test_bcinstrs");
 pagable::static_str!(TEST_BCINSTRS_DET_GLOBALS_HEAP_NAME = "test_bcinstrs_det_globals");
-pagable::static_str!(METHOD_TEST_HEAP_NAME = "method_test");
 
 /// A frozen heap under construction whose allocations come back brand-erased.
 ///
@@ -297,9 +295,6 @@ fn test_frozen_heap_name_round_trip() -> crate::Result<()> {
     let names = [
         FrozenHeapName::Global(GlobalFrozenHeapName {
             name: TEST_EVAL_HEAP_NAME,
-        }),
-        FrozenHeapName::Method(MethodFrozenHeapName {
-            name: METHOD_TEST_HEAP_NAME,
         }),
         FrozenHeapName::Singleton(singleton_heap_name!()),
         TestHeapName::heap_name("user_test"),
@@ -686,7 +681,7 @@ fn test_frozen_list_round_trip() -> crate::Result<()> {
         flag: false,
         count: 20,
     });
-    let root = heap.alloc_list(&[a, b]);
+    let root = heap.alloc_list(&[a, b]).to_value();
     let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test"));
 
     let restored = round_trip_owned(heap_ref, root)?;
@@ -828,7 +823,7 @@ fn test_heap_ref_dedup_round_trip() -> crate::Result<()> {
     let heap_a = ErasingHeap::new();
     heap_a.add_reference(heap_b_ref.owner());
     heap_a.add_reference(heap_c_ref.owner());
-    let root = heap_a.alloc_list(&[b_root, c_root]);
+    let root = heap_a.alloc_list(&[b_root, c_root]).to_value();
     let heap_a_ref = heap_a.into_ref_named(TestHeapName::heap_name("a"));
 
     let restored = round_trip_owned(heap_a_ref, root)?;
@@ -2099,19 +2094,6 @@ starlark::globals_static!(
     }
 );
 
-starlark::methods_static!(
-    PAGABLE_TEST_STATIC_METHODS = |methods| {
-        methods.set_attribute(
-            "method_value",
-            SimpleData {
-                flag: false,
-                count: 23,
-            },
-            None,
-        );
-    }
-);
-
 fn assert_static_value_round_trip(
     static_fv: Value<'static>,
     label: usize,
@@ -2150,15 +2132,20 @@ fn test_globals_static_heap_value_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
+/// The object that `type_symbol` sets for a type is the one that the type's block registered
+/// as a static value.
 #[test]
-fn test_methods_static_heap_value_round_trip() -> crate::Result<()> {
-    let static_fv = PAGABLE_TEST_STATIC_METHODS
-        .methods()
-        .members()
-        .find_map(|(name, value)| (name == "method_value").then_some(value))
-        .expect("static method attribute should exist");
-
-    assert_static_value_round_trip(static_fv, 9)?;
+fn test_type_symbol_round_trip() -> crate::Result<()> {
+    let globals = GlobalsBuilder::new()
+        .with(|globals| globals.type_symbol_as::<SimpleData>("SimpleData"))
+        .build();
+    let symbol = erase(
+        globals
+            .get_ref("SimpleData")
+            .expect("the symbol should be set")
+            .value(),
+    );
+    assert_static_value_round_trip(symbol, 10)?;
     Ok(())
 }
 
@@ -6044,16 +6031,19 @@ starlark_simple_value!(GateKey);
 
 #[starlark_value(type = "GateKey")]
 impl<'v> StarlarkValue<'v> for GateKey {
-    fn write_hash(&self, hasher: &mut crate::collections::StarlarkHasher) -> crate::Result<()> {
+    fn write_hash(
+        this: &Self,
+        hasher: &mut crate::collections::StarlarkHasher,
+    ) -> crate::Result<()> {
         use std::hash::Hasher;
-        hasher.write_u32(self.id);
+        hasher.write_u32(this.id);
         Ok(())
     }
 
-    fn equals(&self, other: crate::values::Value<'v>) -> crate::Result<bool> {
+    fn equals(this: &Self, other: crate::values::Value<'v>) -> crate::Result<bool> {
         Ok(other
             .downcast_ref::<GateKey>()
-            .is_some_and(|o| o.id == self.id))
+            .is_some_and(|o| o.id == this.id))
     }
 }
 

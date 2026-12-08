@@ -69,8 +69,6 @@ impl<'v> StarlarkValue<'v> for StarlarkExecutionGroup {
     type Type = StarlarkExecutionGroupView<'v>;
 }
 
-starlark::declare_starlark_value_as_type!(pub EXEC_GROUP_TYPE, StarlarkExecutionGroup);
-
 const DEFAULT_EXECUTION_GROUP_NAME: &str = "DefaultExecGroup";
 
 #[derive(Debug, buck2_error::Error)]
@@ -141,11 +139,11 @@ pub enum StarlarkExecutionGroupView<'v> {
 #[starlark_value(type = "ExecGroup")]
 impl<'v> StarlarkType<'v> for StarlarkExecutionGroupView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        let StarlarkExecutionGroupView::Unfrozen(this) = self else {
+        let StarlarkExecutionGroupView::Unfrozen(this) = &this else {
             return Ok(());
         };
         let mut inner = this.0.borrow_mut();

@@ -19,7 +19,6 @@
 
 use std::cmp::Ordering;
 use std::marker;
-use std::ptr;
 
 use starlark_derive::StarlarkPagable;
 use starlark_syntax::eval_exception::EvalException;
@@ -940,7 +939,7 @@ impl<'v> InstrNoFlowImpl<'v> for InstrTupleNPopImpl {
         (values, target): &(BcSlotInRange, BcSlotOut),
     ) -> crate::Result<()> {
         let items = frame.get_bc_slot_range(*values);
-        let value = eval.heap().alloc_tuple(items);
+        let value = eval.heap().alloc_tuple(items).to_value();
         frame.set_bc_slot(*target, value);
         Ok(())
     }
@@ -957,7 +956,7 @@ impl<'v> InstrNoFlowImpl<'v> for InstrListNPopImpl {
         (values, target): &(BcSlotInRange, BcSlotOut),
     ) -> crate::Result<()> {
         let items = frame.get_bc_slot_range(*values);
-        let value = eval.heap().alloc_list(items);
+        let value = eval.heap().alloc_list(items).to_value();
         frame.set_bc_slot(*target, value);
         Ok(())
     }
@@ -973,7 +972,7 @@ impl<'v> InstrNoFlowImpl<'v> for InstrListOfConstsImpl {
         _: BcPtrAddr,
         (values, target): &(Box<[Value<'v>]>, BcSlotOut),
     ) -> crate::Result<()> {
-        let list = eval.heap().alloc_list(values);
+        let list = eval.heap().alloc_list(values).to_value();
         frame.set_bc_slot(*target, list);
         Ok(())
     }
@@ -1064,7 +1063,7 @@ impl<'v> InstrNoFlowImpl<'v> for InstrListNewImpl {
         _: BcPtrAddr,
         target: &BcSlotOut,
     ) -> crate::Result<()> {
-        let list = eval.heap().alloc_list(&[]);
+        let list = eval.heap().alloc_list(&[]).to_value();
         frame.set_bc_slot(*target, list);
         Ok(())
     }
@@ -1243,7 +1242,7 @@ impl<'v> BcInstr<'v> for InstrIter {
         ),
     ) -> InstrControl<'v, 'b> {
         let over = frame.get_bc_slot(*over);
-        let iter = match over.get_ref().iterate(over, eval.heap()) {
+        let iter = match over.get_ref().iterate(eval.heap()) {
             Ok(iter) => iter,
             Err(e) => return InstrControl::Err(e),
         };
@@ -1611,17 +1610,12 @@ fn call_maybe_known_method_common<'v>(
     span: &'v FrameSpan<'v>,
     target: BcSlotOut,
 ) -> crate::Result<()> {
-    if let Some(methods) = this.vtable().methods() {
-        // Instead of method lookup by name, we compare `Methods` pointers.
-        // If pointers are equal, getattr would return the same method
-        // we already have.
-        if ptr::eq(methods, known_method.type_methods) {
-            let r = eval.with_call_stack(known_method.to_value(), Some(span), |eval| {
-                known_method.invoke_method(this, arguments, eval)
-            })?;
-            frame.set_bc_slot(target, r);
-            return Ok(());
-        }
+    if known_method.is_method_of(this.vtable()) {
+        let r = eval.with_call_stack(known_method.to_value(), Some(span), |eval| {
+            known_method.invoke_method(this, arguments, eval)
+        })?;
+        frame.set_bc_slot(target, r);
+        return Ok(());
     }
 
     call_method_common(eval, frame, this, symbol, arguments, span, target)

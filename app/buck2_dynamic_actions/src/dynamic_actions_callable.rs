@@ -14,12 +14,11 @@ use std::sync::LazyLock;
 
 use allocative::Allocative;
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
-use buck2_build_api::interpreter::rule_defs::provider::ty::abstract_provider::AbstractProvider;
+use buck2_build_api::interpreter::rule_defs::provider::StarlarkProvider;
 use buck2_error::BuckErrorContext;
 use buck2_hash::BuckMutInsertionMap;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Arguments;
 use starlark::eval::Evaluator;
@@ -44,7 +43,7 @@ use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 use starlark::values::typing::StarlarkCallable;
 use starlark::values::typing::StarlarkCallableParamSpec;
@@ -85,7 +84,7 @@ impl StarlarkCallableParamSpec for DynamicActionsCallbackParamSpec {
     }
 }
 
-pub type DynamicActionsCallbackReturnType = ListType<AbstractProvider>;
+pub type DynamicActionsCallbackReturnType = StarlarkList<'static, StarlarkProvider>;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -135,8 +134,6 @@ pub struct FrozenStarlarkDynamicActionsCallable<'v> {
     signature: ParametersSpec<Value<'v>>,
 }
 
-starlark::methods_static!(DYNAMIC_ACTION_CALLABLE_METHODS = dynamic_action_callable_methods);
-
 /// A dynamic actions callable in either of its representations.
 #[derive(Debug, Clone, Copy, StarlarkRepresentations)]
 pub enum DynamicActionsCallableView<'v> {
@@ -144,14 +141,14 @@ pub enum DynamicActionsCallableView<'v> {
     Unfrozen(ValueTyped<'v, DynamicActionsCallable<'v>>),
 }
 
-#[starlark_value(type = "DynamicActionCallable")]
+#[starlark_value(type = "DynamicActionCallable", methods = dynamic_action_callable_methods)]
 impl<'v> StarlarkType<'v> for DynamicActionsCallableView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        if let DynamicActionsCallableView::Unfrozen(this) = self {
+        if let DynamicActionsCallableView::Unfrozen(this) = &this {
             // First wins.
             this.name.get_or_init(|| variable_name.to_owned());
         }
@@ -159,18 +156,17 @@ impl<'v> StarlarkType<'v> for DynamicActionsCallableView<'v> {
     }
 
     fn invoke(
-        &self,
-        me: Value<'v>,
+        this: Self,
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let this = match self {
+        let this = match this {
             DynamicActionsCallableView::Frozen(this) => this,
             DynamicActionsCallableView::Unfrozen(_) => {
                 return Err(buck2_error::Error::from(DynamicActionCallableError::NotFrozen).into());
             }
         };
-        let me = FrozenValueTyped::new_err(me)?;
+        let me = FrozenValueTyped::new_err(this.to_value())?;
         let attr_values: DynamicAttrValues<'v> =
             this.signature.parser(args, eval, |parser, _eval| {
                 let mut attr_values = Vec::with_capacity(this.attrs.len());
@@ -195,17 +191,14 @@ impl<'v> StarlarkType<'v> for DynamicActionsCallableView<'v> {
             .to_value())
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        match self {
+    fn typechecker_ty(this: Self) -> Option<Ty> {
+        match this {
             DynamicActionsCallableView::Frozen(this) => Some(this.self_ty.dupe()),
             DynamicActionsCallableView::Unfrozen(this) => Some(this.self_ty.dupe()),
         }
     }
 
     // used for docs of `DynamicActionCallable`
-    fn get_methods() -> Option<&'static Methods> {
-        Some(DYNAMIC_ACTION_CALLABLE_METHODS.methods())
-    }
 }
 
 #[starlark_value]

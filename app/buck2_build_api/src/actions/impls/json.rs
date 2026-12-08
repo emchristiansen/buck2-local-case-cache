@@ -26,15 +26,15 @@ use serde::Serializer;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::enumeration::EnumValue;
 use starlark::values::int::IntView;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::record::Record;
 use starlark::values::string::StarlarkStr;
 use starlark::values::structs::Struct;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::artifact_groups::ArtifactGroup;
 use crate::bxl::select::StarlarkSelectConcat;
@@ -44,6 +44,7 @@ use crate::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkInp
 use crate::interpreter::rule_defs::artifact::starlark_output_artifact::StarlarkOutputArtifactView;
 use crate::interpreter::rule_defs::artifact_tagging::StarlarkTaggedValue;
 use crate::interpreter::rule_defs::cmd_args::ArtifactPathMapper;
+use crate::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
 use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
 use crate::interpreter::rule_defs::cmd_args::FrozenStarlarkCmdArgs;
@@ -52,8 +53,7 @@ use crate::interpreter::rule_defs::cmd_args::StarlarkCmdArgs;
 use crate::interpreter::rule_defs::cmd_args::path_format;
 use crate::interpreter::rule_defs::cmd_args::path_format_absolute;
 use crate::interpreter::rule_defs::cmd_args::value::CommandLineArg;
-use crate::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
-use crate::interpreter::rule_defs::provider::ValueAsProviderLike;
+use crate::interpreter::rule_defs::provider::ProviderLike;
 use crate::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 
 /// A wrapper with a Serialize instance so we can pass down the necessary context.
@@ -133,9 +133,9 @@ pub enum JsonUnpack<'v> {
     String(ValueOf<'v, StarlarkStr>),
     Number(ValueOf<'v, IntView<'v>>),
     Bool(bool),
-    List(ValueOf<'v, ListType<Value<'v>>>),
-    Tuple(ValueOf<'v, TupleType<Value<'v>>>),
-    Dict(ValueOf<'v, DictType<Value<'v>, Value<'v>>>),
+    List(ValueOf<'v, StarlarkList<'v>>),
+    Tuple(ValueOf<'v, StarlarkTuple<'v>>),
+    Dict(ValueOf<'v, StarlarkDict<'v>>),
     Struct(ValueOf<'v, Struct<'v>>),
     Record(ValueOf<'v, Record<'v>>),
     Enum(ValueOf<'v, EnumValue<'v>>),
@@ -145,7 +145,7 @@ pub enum JsonUnpack<'v> {
     CellPath(ValueOf<'v, StarlarkCellPath>),
     Artifact(JsonArtifact<'v>),
     CommandLine(CommandLineArg<'v>),
-    Provider(ValueAsProviderLike<'v>),
+    Provider(&'v dyn ProviderLike<'v>),
     TaggedValue(ValueOf<'v, StarlarkTaggedValue<'v>>),
     BxlSelectConcat(ValueOf<'v, StarlarkSelectConcat>),
     BxlSelectDict(ValueOf<'v, StarlarkSelectDict>),
@@ -166,15 +166,10 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
             JsonUnpack::Number(x) => serializer
                 .serialize_i64(err(i64::unpack_value_err(x.to_value()).map_err(Into::into))?),
             JsonUnpack::Bool(x) => serializer.serialize_bool(*x),
-            JsonUnpack::List(x) => {
-                serializer.collect_seq(x.list().iter().map(|v| self.with_value(v)))
-            }
-            JsonUnpack::Tuple(x) => {
-                serializer.collect_seq(x.tuple().iter().map(|v| self.with_value(v)))
-            }
+            JsonUnpack::List(x) => serializer.collect_seq(x.values().map(|v| self.with_value(v))),
+            JsonUnpack::Tuple(x) => serializer.collect_seq(x.values().map(|v| self.with_value(v))),
             JsonUnpack::Dict(x) => serializer.collect_map(
-                x.dict()
-                    .iter()
+                x.entries()
                     .map(|(k, v)| (self.with_value(k), self.with_value(v))),
             ),
             JsonUnpack::Struct(x) => {
@@ -265,7 +260,7 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
                             // rejected here and needs to be updated if that changes.
                             None,
                         );
-                        err(x.get().0.add_to_command_line(&mut fmt))?;
+                        err(x.get().add_to_command_line(&mut fmt))?;
 
                         // We change the type, based on the value - singleton = String, otherwise list.
                         // That's a little annoying (type based on value), but otherwise there would be
@@ -279,7 +274,7 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
                 }
             }
             JsonUnpack::Provider(x) => {
-                serializer.collect_map(x.0.items().iter().map(|(k, v)| (k, self.with_value(*v))))
+                serializer.collect_map(x.items().iter().map(|(k, v)| (k, self.with_value(*v))))
             }
             JsonUnpack::TaggedValue(x) => self.with_value(x.value()).serialize(serializer),
             JsonUnpack::BxlSelectConcat(x) => x.serialize(serializer),
@@ -351,17 +346,17 @@ pub fn visit_json_artifacts<'v>(
         | JsonUnpack::CellPath(_) => {}
 
         JsonUnpack::List(x) => {
-            for x in x.list().iter() {
+            for x in x.values() {
                 visit_json_artifacts(x, visitor)?;
             }
         }
         JsonUnpack::Tuple(x) => {
-            for x in x.tuple().iter() {
+            for x in x.values() {
                 visit_json_artifacts(x, visitor)?;
             }
         }
         JsonUnpack::Dict(x) => {
-            for (k, v) in x.dict().iter() {
+            for (k, v) in x.entries() {
                 visit_json_artifacts(k, visitor)?;
                 visit_json_artifacts(v, visitor)?;
             }
@@ -385,13 +380,11 @@ pub fn visit_json_artifacts<'v>(
             // The _x function requires that the artifact is already bound, but we may need to visit artifacts
             // before that happens. Treating it like an opaque command_line works as we want for any artifact
             // type.
-            ValueAsCommandLineLike::unpack_value_err(v)?
-                .0
-                .visit_artifacts(visitor)?;
+            <&dyn CommandLineArgLike>::unpack_value_err(v)?.visit_artifacts(visitor)?;
         }
-        JsonUnpack::CommandLine(x) => x.get().0.visit_artifacts(visitor)?,
+        JsonUnpack::CommandLine(x) => x.get().visit_artifacts(visitor)?,
         JsonUnpack::Provider(x) => {
-            for (_, v) in x.0.items() {
+            for (_, v) in x.items() {
                 visit_json_artifacts(v, visitor)?;
             }
         }

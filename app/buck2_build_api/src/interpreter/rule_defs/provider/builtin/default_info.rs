@@ -20,6 +20,8 @@ use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
+use starlark::values::EmptyDict;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::FrozenHeap;
@@ -30,10 +32,11 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
 use crate as buck2_build_api;
@@ -43,12 +46,12 @@ use crate::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArt
 use crate::interpreter::rule_defs::artifact_tagging::ArtifactTag;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
 use crate::interpreter::rule_defs::cmd_args::InputProperties;
-use crate::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use crate::interpreter::rule_defs::provider::ProviderCollection;
 
 /// A provider that all rules' implementations must return
 ///
-/// In many simple cases, this can be inferred for the user.
+/// The providers of a subtarget get an empty `DefaultInfo` if they have none.
 ///
 /// Example of a rule's implementation function and how these fields are used by the framework:
 ///
@@ -56,7 +59,7 @@ use crate::interpreter::rule_defs::provider::ProviderCollection;
 /// # //foo_binary.bzl
 /// def impl(ctx):
 ///     out = ctx.actions.declare_output("out")
-///     ctx.actions.run([ctx.attrs._cc[RunInfo], "-o", out.as_output()] + ctx.attrs.srcs)
+///     ctx.actions.run([ctx.attrs._cc[RunInfo], "-o", out.as_output()] + ctx.attrs.srcs, category = "compile")
 ///     stripped_out = ctx.actions.declare_output("stripped")
 ///     debug_symbols_out = ctx.actions.declare_output("debug_info")
 ///     ctx.actions.run([
@@ -67,7 +70,7 @@ use crate::interpreter::rule_defs::provider::ProviderCollection;
 ///         stripped_out.as_output(),
 ///         "--debug-symbols-out",
 ///         debug_symbols_out.as_output(),
-///     ])
+///     ], category = "strip")
 ///     return [
 ///         DefaultInfo(
 ///             sub_targets = {
@@ -83,35 +86,28 @@ use crate::interpreter::rule_defs::provider::ProviderCollection;
 ///     impl = impl,
 ///     attrs = {
 ///         "srcs": attrs.list(attrs.source()),
-///         "_cc": attrs.dep(default = "//tools:cc", providers = [RunInfo]),
-///         "_strip_script": attrs.dep(default = "//tools:strip", providers = [RunInfo]),
+///         "_cc": attrs.exec_dep(default = "//tools:cc", providers = [RunInfo]),
+///         "_strip": attrs.exec_dep(default = "//tools:strip", providers = [RunInfo]),
 ///     },
 /// )
 ///
 ///
-/// def foo_binary_wrapper(name, srcs):
-///     foo_binary(
-///         name = name,
-///         srcs = src,
-///         out = name,
-///         stripped = name + ".stripped",
-///         debug_info = name + ".debug_info",
-///     )
-///
 /// # //subdir/BUCK
-/// load("//:foo_binary.bzl", "foo_binary_wrapper")
+/// load("//:foo_binary.bzl", "foo_binary")
 ///
-/// genrule(name = "gen_stuff", ...., default_outs = ["foo.cpp"])
+/// genrule(name = "gen_stuff", out = "foo.cpp", cmd = "echo 'int foo();' > $OUT")
 ///
 /// # ":gen_stuff" pulls the default_outputs for //subdir:gen_stuff
-/// foo_binary_wrapper(name = "foo", srcs = glob(["*.cpp"]) + [":gen_stuff"])
+/// foo_binary(name = "foo", srcs = glob(["*.cpp"]) + [":gen_stuff"])
+/// ```
 ///
+/// ```sh
 /// # Builds just 'foo' binary. The strip command is never invoked.
-/// $ buck build //subdir:foo
+/// $ buck2 build //subdir:foo
 ///
 /// # builds the 'foo' binary, because it is needed by the 'strip' command. Ensures that
 /// # both the stripped binary and the debug symbols are built.
-/// $ buck build //subdir:foo[stripped]
+/// $ buck2 build '//subdir:foo[stripped]'
 /// ```
 #[internal_provider(default_info_creator)]
 #[derive(
@@ -132,17 +128,16 @@ pub struct DefaultInfo<'v> {
     /// `ProviderCollection`, this collection must include at least a `DefaultInfo` provider. The
     /// subtargets can have their own subtargets as well, which can be accessed by chaining them,
     /// e.g.: `buck2 build cell//foo:bar[baz][qux]`.
-    sub_targets: ValueOf<'v, DictType<StarlarkStr, ProviderCollection<'v>>>,
+    sub_targets: ValueOf<'v, StarlarkDict<'v, StarlarkStr, ProviderCollection<'v>>>,
     /// A list of `Artifact`s that are built by default if this rule is requested
     /// explicitly (via CLI or `$(location)` etc), or depended on as as a "source"
     /// (i.e., `attrs.source()`).
-    default_outputs: ValueOf<'v, ListType<StarlarkArtifactView<'v>>>,
-    /// A list of `ArtifactTraversable`. The underlying `Artifact`s they define will
+    default_outputs: ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>,
+    /// A list of artifacts and `cmd_args`. An artifact stands for itself, and a
+    /// `cmd_args` for all its inputs. They will
     /// be built by default if this rule is requested (via CLI or `$(location)` etc),
     /// but _not_ when it's depended on as as a "source" (i.e., `attrs.source()`).
-    /// `ArtifactTraversable` can be an `Artifact` (which yields itself), or
-    /// `cmd_args`, which expand to all their inputs.
-    other_outputs: ValueOf<'v, ListType<ValueAsCommandLineLike<'v>>>,
+    other_outputs: ValueOf<'v, StarlarkList<'v, StarlarkCmdArgsLike>>,
 }
 
 fn validate_default_info<'v>(info: &DefaultInfo<'v>) -> buck2_error::Result<()> {
@@ -197,7 +192,7 @@ impl<'v> DefaultInfo<'v> {
         self.default_outputs_impl().collect()
     }
 
-    pub fn default_outputs_raw(&self) -> ValueOf<'v, ListType<StarlarkArtifactView<'v>>> {
+    pub fn default_outputs_raw(&self) -> ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>> {
         self.default_outputs
     }
 
@@ -277,7 +272,7 @@ impl<'v> DefaultInfo<'v> {
         }
 
         for output in self.other_outputs.iter() {
-            output?.get().0.visit_artifacts(&mut Visitor(processor))?;
+            output?.get().visit_artifacts(&mut Visitor(processor))?;
         }
         Ok(())
     }
@@ -308,20 +303,21 @@ enum DefaultOutputError {
 
 #[starlark_module]
 fn default_info_creator(builder: &mut GlobalsBuilder) {
-    #[starlark(as_type = DefaultInfo<'static>)]
     fn DefaultInfo<'v>(
         // TODO(nga): parameters must be named only.
-        #[starlark(default = NoneOr::None)] default_output: NoneOr<
+        #[starlark(default = NoneType)] default_output: NoneOr<
             ValueOf<'v, StarlarkArtifactView<'v>>,
         >,
-        #[starlark(default = NoneOr::None)] default_outputs: NoneOr<
-            ValueOf<'v, ListType<StarlarkArtifactView<'v>>>,
+        #[starlark(default = NoneType)] default_outputs: NoneOr<
+            ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>,
         >,
-        #[starlark(default = ValueOf::new_unchecked(Value::new_empty_list()))]
-        other_outputs: ValueOf<'v, ListType<ValueAsCommandLineLike<'v>>>,
-        #[starlark(default = ValueOf::empty_dict())] sub_targets: ValueOf<
+        #[starlark(default = EmptyList)] other_outputs: ValueOf<
             'v,
-            DictType<StarlarkStr, Value<'v>>,
+            StarlarkList<'v, StarlarkCmdArgsLike>,
+        >,
+        #[starlark(default = EmptyDict)] sub_targets: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Value<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, DefaultInfo<'v>>> {

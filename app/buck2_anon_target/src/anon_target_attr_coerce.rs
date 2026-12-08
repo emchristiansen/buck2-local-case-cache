@@ -43,12 +43,15 @@ use buck2_node::attrs::attr_type::tuple::TupleAttrType;
 use buck2_node::attrs::attr_type::tuple::TupleLiteral;
 use dupe::Dupe;
 use dupe::IterDupedExt;
+use either::Either;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
-use starlark::values::dict::DictRef;
-use starlark::values::list::ListRef;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::int::IntView;
+use starlark::values::list::StarlarkList;
+use starlark::values::none::NoneType;
 use starlark::values::string::STRING_TYPE;
-use starlark::values::tuple::TupleRef;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::anon_target_attr::AnonTargetAttr;
 use crate::anon_targets::AnonAttrCtx;
@@ -211,7 +214,7 @@ fn check_tool_macro_platforms(
             continue;
         };
         let tool_resolution = match macro_ {
-            MacroBase::InGroup(box (_, group)) => {
+            MacroBase::InGroup(deref!((_, group))) => {
                 configured_by.resolution_for_group(&ExecutionGroup::Named(group.dupe()))?
             }
             MacroBase::Exe { exec_dep: true, .. }
@@ -238,7 +241,7 @@ fn check_tool_macro_platforms(
 /// `$(exe //pkg:tool)` and the like, without the tool's configuration.
 fn tool_macro_display(macro_: &MacroBase<ConfiguredProvidersLabel>) -> String {
     match macro_ {
-        MacroBase::InGroup(box (inner, _)) => tool_macro_display(inner),
+        MacroBase::InGroup(deref!((inner, _))) => tool_macro_display(inner),
         MacroBase::Exe { label, .. } => format!("$(exe {})", label.unconfigured()),
         MacroBase::Location {
             label,
@@ -312,46 +315,53 @@ impl AnonTargetCoercionError {
     }
 }
 
+/// The values that `attrs.any()` keeps as they are. Any other value is kept as its `str()`.
+#[derive(UnpackValue)]
+enum AnyLiteral<'v> {
+    None(NoneType),
+    Bool(bool),
+    Int(IntView<'v>),
+    Dict(StarlarkDict<'v>),
+    Tuple(StarlarkTuple<'v>),
+    List(StarlarkList<'v>),
+    Str(&'v str),
+}
+
 fn to_anon_target_any(value: Value, ctx: &AnonAttrCtx) -> buck2_error::Result<AnonTargetAttr> {
-    if value.is_none() {
-        Ok(AnonTargetAttr::None)
-    } else if let Some(x) = value.unpack_bool() {
-        Ok(AnonTargetAttr::Bool(BoolLiteral(x)))
-    } else if let Some(x) = i64::unpack_value(value)? {
-        Ok(AnonTargetAttr::Int(x))
-    } else if let Some(x) = DictRef::from_value(value) {
-        Ok(AnonTargetAttr::Dict(
-            x.iter()
+    match AnyLiteral::unpack_value_opt(value) {
+        Some(AnyLiteral::None(_)) => Ok(AnonTargetAttr::None),
+        Some(AnyLiteral::Bool(x)) => Ok(AnonTargetAttr::Bool(BoolLiteral(x))),
+        Some(AnyLiteral::Int(x)) => Ok(AnonTargetAttr::Int(x.to_integer()?)),
+        Some(AnyLiteral::Dict(x)) => Ok(AnonTargetAttr::Dict(
+            x.entries()
                 .map(|(k, v)| Ok((to_anon_target_any(k, ctx)?, to_anon_target_any(v, ctx)?)))
                 .collect::<buck2_error::Result<_>>()?,
-        ))
-    } else if let Some(x) = TupleRef::from_value(value) {
+        )),
         // TODO(wendyy) intern attr
-        Ok(AnonTargetAttr::Tuple(TupleLiteral(
-            x.iter()
+        Some(AnyLiteral::Tuple(x)) => Ok(AnonTargetAttr::Tuple(TupleLiteral(
+            x.values()
                 .map(|v| to_anon_target_any(v, ctx))
                 .collect::<buck2_error::Result<Vec<_>>>()?
                 .into(),
-        )))
-    } else if let Some(x) = ListRef::from_value(value) {
+        ))),
         // TODO(wendyy) intern attr
-        Ok(AnonTargetAttr::List(ListLiteral(
-            x.iter()
+        Some(AnyLiteral::List(x)) => Ok(AnonTargetAttr::List(ListLiteral(
+            x.values()
                 .map(|v| to_anon_target_any(v, ctx))
                 .collect::<buck2_error::Result<Vec<_>>>()?
                 .into(),
-        )))
-    } else if let Some(s) = value.unpack_str() {
-        Ok(AnonTargetAttr::String(StringLiteral(ctx.intern_str(s))))
-    } else {
-        deprecation!(
-            "coerce_to_any",
-            AnonTargetCoercionError::CannotCoerceToAny(value.get_type(), value.to_repr()).into(),
-            owner: "jtbraun", started: "2023-04-29"
-        );
-        Ok(AnonTargetAttr::String(StringLiteral(
-            ctx.intern_str(&value.to_str()),
-        )))
+        ))),
+        Some(AnyLiteral::Str(s)) => Ok(AnonTargetAttr::String(StringLiteral(ctx.intern_str(s)))),
+        None => {
+            deprecation!(
+                "coerce_to_any",
+                AnonTargetCoercionError::CannotCoerceToAny(value.get_type(), value.to_repr()).into(),
+                owner: "jtbraun", started: "2023-04-29"
+            );
+            Ok(AnonTargetAttr::String(StringLiteral(
+                ctx.intern_str(&value.to_str()),
+            )))
+        }
     }
 }
 
@@ -361,11 +371,11 @@ fn to_anon_target_dict(
     ctx: &AnonAttrCtx,
     value: Value,
 ) -> buck2_error::Result<AnonTargetAttr> {
-    if let Some(dict) = DictRef::from_value(value) {
+    if let Some(dict) = StarlarkDict::from_value(value) {
         let mut res = Vec::with_capacity(dict.len());
         if dict_attr_type.sorted {
             // First sort the values
-            let mut items = dict.iter().collect::<Vec<_>>();
+            let mut items = dict.entries().collect::<Vec<_>>();
             // If two things are incompatible, just return Eq. The resulting order is undefined, but safely undefined.
             items.sort_by(|a, b| a.0.compare(b.0).unwrap_or(Ordering::Equal));
 
@@ -376,7 +386,7 @@ fn to_anon_target_dict(
                 ));
             }
         } else {
-            for (k, v) in dict.iter() {
+            for (k, v) in dict.entries() {
                 res.push((
                     dict_attr_type.key.coerce_item(ctx, k)?,
                     dict_attr_type.value.coerce_item(ctx, v)?,
@@ -415,34 +425,32 @@ fn to_anon_target_tuple(
     ctx: &AnonAttrCtx,
     value: Value,
 ) -> buck2_error::Result<AnonTargetAttr> {
-    let coerce = |value, items: &[Value]| {
-        // Use comparison rather than equality below. If the tuple is too short,
-        // it is implicitly extended using None.
-        if items.len() <= tuple_attr_type.xs.len() {
-            let mut res = Vec::with_capacity(tuple_attr_type.xs.len());
-            for (c, v) in tuple_attr_type
-                .xs
-                .iter()
-                .zip(items.iter().duped().chain(iter::repeat(Value::new_none())))
-            {
-                res.push(c.coerce_item(ctx, v)?);
-            }
-            // TODO(wendyy) intern attr
-            Ok(AnonTargetAttr::Tuple(TupleLiteral(res.into())))
-        } else {
-            Err(AnonTargetCoercionError::type_error(
-                &format!("Tuple of at most length {}", tuple_attr_type.xs.len()),
-                value,
-            )
-            .into())
-        }
+    let Some(tuple_or_list) = <Either<StarlarkTuple, StarlarkList>>::unpack_value_opt(value) else {
+        return Err(AnonTargetCoercionError::type_error("tuple", value).into());
     };
-    if let Some(list) = TupleRef::from_value(value) {
-        coerce(value, list.content())
-    } else if let Some(list) = ListRef::from_value(value) {
-        coerce(value, list.content())
+    let items = match &tuple_or_list {
+        Either::Left(tuple) => tuple.content(),
+        Either::Right(list) => list.content(),
+    };
+    // Use comparison rather than equality below. If the tuple is too short,
+    // it is implicitly extended using None.
+    if items.len() <= tuple_attr_type.xs.len() {
+        let mut res = Vec::with_capacity(tuple_attr_type.xs.len());
+        for (c, v) in tuple_attr_type
+            .xs
+            .iter()
+            .zip(items.iter().duped().chain(iter::repeat(Value::new_none())))
+        {
+            res.push(c.coerce_item(ctx, v)?);
+        }
+        // TODO(wendyy) intern attr
+        Ok(AnonTargetAttr::Tuple(TupleLiteral(res.into())))
     } else {
-        Err(AnonTargetCoercionError::type_error("tuple", value).into())
+        Err(AnonTargetCoercionError::type_error(
+            &format!("Tuple of at most length {}", tuple_attr_type.xs.len()),
+            value,
+        )
+        .into())
     }
 }
 
@@ -452,25 +460,19 @@ fn to_anon_target_list(
     ctx: &AnonAttrCtx,
     value: Value,
 ) -> buck2_error::Result<AnonTargetAttr> {
-    if let Some(list) = ListRef::from_value(value) {
-        Ok(AnonTargetAttr::List(ListLiteral(
-            // TODO(wendyy) intern attr
-            list.content()
-                .iter()
-                .map(|v| list_attr_type.inner.coerce_item(ctx, *v))
-                .collect::<Result<Vec<_>, _>>()?
-                .into(),
-        )))
-    } else if let Some(list) = TupleRef::from_value(value) {
-        Ok(AnonTargetAttr::List(ListLiteral(
-            // TODO(wendyy) intern attr
-            list.content()
-                .iter()
-                .map(|v| list_attr_type.inner.coerce_item(ctx, *v))
-                .collect::<Result<Vec<_>, _>>()?
-                .into(),
-        )))
-    } else {
-        Err(AnonTargetCoercionError::type_error("list", value).into())
-    }
+    let Some(list_or_tuple) = <Either<StarlarkList, StarlarkTuple>>::unpack_value_opt(value) else {
+        return Err(AnonTargetCoercionError::type_error("list", value).into());
+    };
+    let items = match &list_or_tuple {
+        Either::Left(list) => list.content(),
+        Either::Right(tuple) => tuple.content(),
+    };
+    Ok(AnonTargetAttr::List(ListLiteral(
+        // TODO(wendyy) intern attr
+        items
+            .iter()
+            .map(|v| list_attr_type.inner.coerce_item(ctx, *v))
+            .collect::<Result<Vec<_>, _>>()?
+            .into(),
+    )))
 }

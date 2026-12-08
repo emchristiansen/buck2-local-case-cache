@@ -167,36 +167,37 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
 
       ImmutableList<AbsPath> kotlinHomeLibraries = extraParams.getKotlinHomeLibraries();
 
-      KaptStepsBuilder.prepareKaptProcessorsIfNeeded(
-          invokingRule,
-          buildCellRootPath,
-          steps,
-          buildTargetValueExtraParams,
-          extraParams.getJvmTarget(),
-          extraParams.getStandardLibraryClassPath(),
-          extraParams.getAnnotationProcessingClassPath(),
-          outputDirectory,
-          annotationGenFolder,
-          javacSourceBuilder,
-          reportsOutput,
-          parameters.getShouldTrackClassUsage(),
-          postKotlinCompilationSteps,
-          annotationProcessorParams,
-          extraParams.getExtraKotlincArguments(),
-          sourceFilePaths,
-          pathToSrcsList,
-          allClasspaths,
-          kotlinHomeLibraries,
-          kotlinc,
-          compilerOutputPaths,
-          buckOut,
-          extraParams.getKotlinCompilerPlugins(),
-          kotlinPluginGeneratedFullPath,
-          moduleName,
-          kotlinCDAnalytics,
-          sourceWithStubsAndKaptAndKspOutputBuilder,
-          sourceWithStubsAndKaptOutputBuilder,
-          extraParams.getLanguageVersion());
+      ImmutableList<AbsPath> kaptClasspaths =
+          KaptStepsBuilder.prepareKaptProcessorsIfNeeded(
+              invokingRule,
+              buildCellRootPath,
+              steps,
+              buildTargetValueExtraParams,
+              extraParams.getJvmTarget(),
+              extraParams.getStandardLibraryClassPath(),
+              extraParams.getAnnotationProcessingClassPath(),
+              outputDirectory,
+              annotationGenFolder,
+              javacSourceBuilder,
+              reportsOutput,
+              parameters.getShouldTrackClassUsage(),
+              postKotlinCompilationSteps,
+              annotationProcessorParams,
+              extraParams.getExtraKotlincArguments(),
+              sourceFilePaths,
+              pathToSrcsList,
+              allClasspaths,
+              kotlinHomeLibraries,
+              kotlinc,
+              compilerOutputPaths,
+              buckOut,
+              extraParams.getKotlinCompilerPlugins(),
+              kotlinPluginGeneratedFullPath,
+              moduleName,
+              kotlinCDAnalytics,
+              sourceWithStubsAndKaptAndKspOutputBuilder,
+              sourceWithStubsAndKaptOutputBuilder,
+              extraParams.getLanguageVersion());
       ImmutableList.Builder<AbsPath> compilationClasspathBuilder =
           buildCompilationClasspath(parameters, extraParams);
 
@@ -222,32 +223,41 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
           kotlinCDAnalytics,
           extraParams.getLanguageVersion());
 
-      prepareKspProcessorsIfNeeded(
-          extraParams,
-          invokingRule,
-          buildCellRootPath,
-          steps,
-          postKotlinCompilationSteps,
-          buildTargetValueExtraParams,
-          outputDirectory,
-          annotationGenFolder,
-          javacSourceBuilder,
-          reportsOutput,
-          parameters.getShouldTrackClassUsage(),
-          allClasspaths,
-          kotlinPluginGeneratedFullPath,
-          annotationProcessorParams,
-          sourceWithStubsAndKaptOutputBuilder.build(),
-          compilerOutputPaths,
-          sourceWithStubsAndKaptAndKspOutputBuilder,
-          compilationClasspathBuilder.build(),
-          moduleName,
-          kotlinCDAnalytics);
+      ImmutableList<AbsPath> kspClasspaths =
+          prepareKspProcessorsIfNeeded(
+                  extraParams,
+                  invokingRule,
+                  buildCellRootPath,
+                  steps,
+                  postKotlinCompilationSteps,
+                  buildTargetValueExtraParams,
+                  outputDirectory,
+                  annotationGenFolder,
+                  javacSourceBuilder,
+                  reportsOutput,
+                  parameters.getShouldTrackClassUsage(),
+                  allClasspaths,
+                  kotlinPluginGeneratedFullPath,
+                  annotationProcessorParams,
+                  sourceWithStubsAndKaptOutputBuilder.build(),
+                  compilerOutputPaths,
+                  sourceWithStubsAndKaptAndKspOutputBuilder,
+                  compilationClasspathBuilder.build(),
+                  moduleName,
+                  kotlinCDAnalytics)
+              .map(ImmutableList::of)
+              .orElse(ImmutableList.of());
 
       // Reduced SO-ABI classpath for the applicability plugin (rfsoa +
       // source_only_abi_deps only). Distinct from compilationClasspath which
-      // contains the full dep set during library builds.
-      ImmutableList<AbsPath> applicabilityClasspath = extraParams.getApplicabilityClasspath();
+      // contains the full dep set during library builds. KSP and KAPT classes are
+      // the rule's own output.
+      ImmutableList<AbsPath> applicabilityClasspath =
+          ImmutableList.<AbsPath>builder()
+              .addAll(kspClasspaths)
+              .addAll(kaptClasspaths)
+              .addAll(extraParams.getApplicabilityClasspath())
+              .build();
 
       KotlinCStepsBuilder.prepareKotlinCompilation(
           buckOut,
@@ -263,11 +273,19 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
           kotlinOutputDirectory,
           sourceWithStubsAndKaptAndKspOutputBuilder,
           pathToSrcsList,
-          allClasspaths,
+          ImmutableList.<AbsPath>builder()
+              .addAll(kspClasspaths)
+              .addAll(kaptClasspaths)
+              .addAll(allClasspaths)
+              .build(),
           reportsOutput,
           kotlinc,
           kosabiPluginOptions,
-          compilationClasspathBuilder.build(),
+          ImmutableList.<AbsPath>builder()
+              .addAll(kspClasspaths)
+              .addAll(kaptClasspaths)
+              .addAll(compilationClasspathBuilder.build())
+              .build(),
           applicabilityClasspath,
           postKotlinCompilationFailureSteps,
           classpathSnapshots,

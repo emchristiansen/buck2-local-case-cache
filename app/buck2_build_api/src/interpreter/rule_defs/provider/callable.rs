@@ -23,6 +23,7 @@ use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_interpreter::build_context::starlark_path_from_build_context;
 use buck2_interpreter::types::provider::callable::ProviderCallableLike;
+use buck2_interpreter::types::provider::callable::StarlarkProviderCallable;
 use dupe::Dupe;
 use either::Either;
 use itertools::Itertools;
@@ -44,7 +45,7 @@ use starlark::type_matcher;
 use starlark::typing::Ty;
 use starlark::typing::TyCallable;
 use starlark::typing::TyStarlarkValue;
-use starlark::values::Demand;
+use starlark::values::Absent;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::FreezeResult;
@@ -61,11 +62,11 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::any_complex::StarlarkAnyComplex;
-use starlark::values::dict::DictRef;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListRef;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::starlark_value;
+use starlark::values::starlark_value_as_type::StarlarkValueAsType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
@@ -73,9 +74,9 @@ use starlark::values::typing::TypeMatcher;
 use starlark::values::typing::TypeMatcherDyn;
 use starlark::values::typing::TypeMatcherFactory;
 
+use crate::interpreter::rule_defs::provider::StarlarkProvider;
 use crate::interpreter::rule_defs::provider::doc::ProviderMembersSource;
 use crate::interpreter::rule_defs::provider::doc::provider_callable_documentation;
-use crate::interpreter::rule_defs::provider::ty::abstract_provider::AbstractProvider;
 use crate::interpreter::rule_defs::provider::ty::provider::ty_provider;
 use crate::interpreter::rule_defs::provider::ty::provider_callable::ty_provider_callable;
 use crate::interpreter::rule_defs::provider::user::UserProvider;
@@ -383,6 +384,10 @@ impl TypeMatcher for UserProviderMatcher {
             None => false,
         }
     }
+
+    fn is_stable(&self) -> bool {
+        true
+    }
 }
 
 /// A provider callable in either of its representations.
@@ -419,11 +424,11 @@ impl<'v> UserProviderCallableView<'v> {
 #[starlark_value(type = "ProviderCallable")]
 impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        let UserProviderCallableView::Unfrozen(this) = self else {
+        let UserProviderCallableView::Unfrozen(this) = &this else {
             return Ok(());
         };
         // First export wins
@@ -481,25 +486,24 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
     }
 
     fn invoke(
-        &self,
-        _me: Value<'v>,
+        this: Self,
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        match self.callable() {
+        match this.callable() {
             Some(callable) => callable.invoke(args, eval),
             None => Err(buck2_error::Error::from(ProviderCallableError::NotBound).into()),
         }
     }
 
-    fn eval_type(&self) -> Option<Ty> {
-        self.callable().map(|named| named.ty_provider.dupe())
+    fn eval_type(this: Self) -> Option<Ty> {
+        this.callable().map(|named| named.ty_provider.dupe())
     }
 
-    fn documentation(&self) -> DocItem {
-        let fields = self.fields();
+    fn documentation(this: Self) -> DocItem {
+        let fields = this.fields();
         let return_types = vec![Ty::any(); fields.len()];
-        let Some(callable) = self.callable() else {
+        let Some(callable) = this.callable() else {
             // This shouldn't really happen, we mostly don't even ask for documentation on
             // non-frozen things
             return DocItem::Member(DocMember::Property(DocProperty {
@@ -516,23 +520,28 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
                 field_docs: &vec![None; fields.len()],
                 field_types: &return_types,
             },
-            callable.ty_callable.dupe(),
-            self.docs(),
+            // The page is the provider's: the fields are those of an instance.
+            callable.ty_provider.dupe(),
+            this.docs(),
         )
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        self.callable().map(|named| named.ty_callable.dupe())
+    fn typechecker_ty(this: Self) -> Option<Ty> {
+        this.callable().map(|named| named.ty_callable.dupe())
+    }
+
+    #[starlark(implements = StarlarkProviderCallable)]
+    fn provider_callable(this: Self) -> &'v dyn ProviderCallableLike {
+        match this {
+            UserProviderCallableView::Frozen(x) => x.as_ref(),
+            UserProviderCallableView::Unfrozen(x) => x.as_ref(),
+        }
     }
 }
 
 #[starlark_value(skip_vtable)]
 impl<'v> StarlarkValue<'v> for UserProviderCallable<'v> {
     type Type = UserProviderCallableView<'v>;
-
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_value::<&dyn ProviderCallableLike>(self);
-    }
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative, StarlarkPagable)]
@@ -575,10 +584,6 @@ impl<'v> ProviderCallableLike for FrozenUserProviderCallable<'v> {
 #[starlark_value(frozen_vtable)]
 impl<'v> StarlarkValue<'v> for FrozenUserProviderCallable<'v> {
     type Type = UserProviderCallableView<'v>;
-
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_value::<&dyn ProviderCallableLike>(self);
-    }
 }
 
 fn provider_field_parse_type<'v>(
@@ -590,12 +595,13 @@ fn provider_field_parse_type<'v>(
 }
 
 #[starlark_module]
-#[starlark_types(AbstractProvider as Provider no_docs)]
 pub fn register_provider(builder: &mut GlobalsBuilder) {
+    const Provider: StarlarkValueAsType<StarlarkProvider> = StarlarkProvider::global();
+
     /// Create a field definition object which can be passed to `provider` type constructor.
     fn provider_field<'v>(
         #[starlark(require=pos)] ty: Value<'v>,
-        #[starlark(require=named)] default: Option<Value<'v>>,
+        #[starlark(require=named, default = Absent)] default: Option<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, UserProviderField<'v>>> {
         let ty = provider_field_parse_type(ty, eval)?;
@@ -606,9 +612,9 @@ pub fn register_provider(builder: &mut GlobalsBuilder) {
                 // the immutable empty list or dict.
                 if x.is_frozen() {
                     Some(x)
-                } else if ListRef::from_value(x).is_some_and(|x| x.is_empty()) {
+                } else if StarlarkList::from_value(x).is_some_and(|x| x.is_empty()) {
                     Some(Value::new_empty_list())
-                } else if DictRef::from_value(x).is_some_and(|x| x.is_empty()) {
+                } else if StarlarkDict::from_value(x).is_some_and(|x| x.is_empty()) {
                     Some(Value::new_empty_dict())
                 } else {
                     return Err(buck2_error::Error::from(
@@ -638,21 +644,22 @@ pub fn register_provider(builder: &mut GlobalsBuilder) {
     /// Typically named with an `Info` suffix.
     ///
     /// ```python
-    /// GroovyLibraryInfo(fields = [
+    /// GroovyLibraryInfo = provider(fields = [
     ///     "objects",  # a list of artifacts
     ///     "options",  # a string containing compiler options
     /// ])
     /// ```
     ///
-    /// Given a dependency you can obtain the provider with `my_dep[GroovyLibraryInfo]`
-    /// which returns either `None` or a value of type `GroovyLibraryInfo`.
+    /// Given a dependency you can obtain the provider with `my_dep[GroovyLibraryInfo]`, which is
+    /// an error if the dependency does not have the provider, or with
+    /// `my_dep.get(GroovyLibraryInfo)`, which returns `None` in that case.
     ///
     /// For providers that accumulate upwards a transitive set is often a good choice.
     fn provider<'v>(
         #[starlark(require=named, default = "")] doc: &str,
         #[starlark(require=named)] fields: Either<
-            ValueOf<'v, ListOrTupleType<StarlarkStr>>,
-            ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+            ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
+            ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, UserProviderCallableView<'v>>> {

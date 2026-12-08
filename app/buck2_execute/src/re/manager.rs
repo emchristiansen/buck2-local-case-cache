@@ -18,7 +18,6 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use allocative::Allocative;
-use async_trait::async_trait;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::async_once_cell::AsyncOnceCell;
 use buck2_core::buck2_env;
@@ -62,7 +61,6 @@ use crate::re::metadata::RemoteExecutionMetadataExt;
 use crate::re::presence::CasPresence;
 use crate::re::presence::NegativeCache;
 use crate::re::presence::Presence;
-use crate::re::re_get_session_id::ReGetSessionId;
 use crate::re::stats::RemoteExecutionClientStats;
 use crate::re::uploader::UploadStats;
 
@@ -100,7 +98,11 @@ pub struct RemoteExecutionConfig {
     pub connection_retries: usize,
     pub static_metadata: Arc<RemoteExecutionStaticMetadata>,
     pub logs_dir_path: Option<AbsNormPathBuf>,
-    pub buck_out_path: AbsNormPathBuf,
+    /// A path on the filesystem outputs are materialized to, which the CAS client may inspect
+    /// to tune itself for that filesystem: the daemon's working directory. That is the tenant's
+    /// buck-out for an unshared daemon. A shared daemon's is in the checkout that started it,
+    /// and stands in for the buck-outs of all of its tenants.
+    pub materialization_path_hint: AbsNormPathBuf,
     /// Whether Buck is running in paranoid mode.
     pub is_paranoid_mode: bool,
 }
@@ -206,7 +208,7 @@ impl ReConnectionManager {
         connection_retries: usize,
         static_metadata: Arc<RemoteExecutionStaticMetadata>,
         logs_dir_path: Option<AbsNormPathBuf>,
-        buck_out_path: AbsNormPathBuf,
+        materialization_path_hint: AbsNormPathBuf,
         is_paranoid_mode: bool,
     ) -> Self {
         Self {
@@ -217,10 +219,14 @@ impl ReConnectionManager {
                 connection_retries,
                 static_metadata,
                 logs_dir_path,
-                buck_out_path,
+                materialization_path_hint,
                 is_paranoid_mode,
             },
         }
+    }
+
+    pub fn static_metadata(&self) -> &RemoteExecutionStaticMetadata {
+        &self.config.static_metadata
     }
 
     /// Whether there is a CAS to talk to at all; see `RemoteExecutionStaticMetadataImpl`.
@@ -276,13 +282,6 @@ impl ReConnectionManager {
         }
 
         Ok(res)
-    }
-}
-
-#[async_trait]
-impl ReGetSessionId for ReConnectionManager {
-    async fn get_session_id(&self) -> buck2_error::Result<String> {
-        self.get_re_connection().get_client().get_session_id().await
     }
 }
 
@@ -388,6 +387,7 @@ impl ManagedRemoteExecutionClient {
         &self,
         action_digest: ActionDigest,
         platform: &RE::Platform,
+        timings: &mut buck2_data::CacheQueryTimings,
     ) -> buck2_error::Result<Option<ActionResultResponse>> {
         // `Ok(None)` is an outright miss; `Err` is a real failure. The caller
         // decides whether to degrade failures into misses.
@@ -399,6 +399,7 @@ impl ManagedRemoteExecutionClient {
                 &self.no_action_metadata,
                 self.use_case,
                 platform,
+                timings,
             )
             .await
     }

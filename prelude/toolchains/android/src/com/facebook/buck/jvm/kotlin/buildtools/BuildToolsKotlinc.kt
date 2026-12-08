@@ -18,6 +18,8 @@ import com.facebook.buck.jvm.core.BuildTargetValue
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDLoggingContext
 import com.facebook.buck.jvm.kotlin.cd.analytics.SourceTokenCounter
 import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc
+import com.facebook.buck.jvm.kotlin.kotlinc.incremental.ClasspathChanges
+import com.facebook.buck.jvm.kotlin.kotlinc.incremental.IncrementalCompilerInputs
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlincMode
 import com.facebook.buck.util.ClassLoaderCache
 import com.google.common.collect.ImmutableList
@@ -38,6 +40,10 @@ import org.jetbrains.kotlin.buildtools.api.ProjectId
  */
 @OptIn(ExperimentalBuildToolsApi::class)
 class BuildToolsKotlinc : Kotlinc {
+
+  @Volatile private var lastCompilationWasIncremental = false
+
+  override fun lastCompilationWasIncremental(): Boolean = lastCompilationWasIncremental
 
   // Legacy BTA API is DEPRECATION_ERROR from Kotlin 2.4; KotlinToolchains replaces it.
   @Suppress("DEPRECATION_ERROR")
@@ -66,10 +72,22 @@ class BuildToolsKotlinc : Kotlinc {
             kotlinCDLoggingContext,
         )
     val argsMs = (System.nanoTime() - argsStart) / 1_000_000
+    val effectiveMode =
+        IncrementalCompilerInputs.apply(
+            mode,
+            compilerArgs,
+            expandedSources.map { ruleCellRoot.resolve(it).path },
+        ) { changes, inputsMs ->
+          // Machine-parseable, for measuring how often these inputs change and what tracking
+          // them costs.
+          LOG.info(
+              "KOTLINCD_INCREMENTAL_INPUTS|${invokingRule.fullyQualifiedName}|files_changed=${changes.filesChanged}|classpath_order_changed=${changes.classpathOrderChanged}|module_mappings_changed=${changes.moduleMappingsChanged}|module_mapping_jars_read=${changes.moduleMappingJarsRead}|record_unreadable=${changes.recordUnreadable}|inputs_ms=$inputsMs",
+          )
+        }
 
     LOG.info(
         "[KotlinC Toolchain Build Step from for target:${invokingRule.fullyQualifiedName} type:${invokingRule.type}] " +
-            "Running ${CompilationService::class.java.name} ${getIncrementalInfoMessage(mode)} " +
+            "Running ${CompilationService::class.java.name} ${getIncrementalInfoMessage(effectiveMode)} " +
             "with arguments:[${compilerArgs.joinToString()}] ",
     )
 
@@ -77,7 +95,7 @@ class BuildToolsKotlinc : Kotlinc {
     // Format: KOTLINCD_INVOCATION|target|type|incremental|arg_count
     // Followed by: KOTLINCD_ARG|<arg> for each argument
     LOG.info(
-        "KOTLINCD_INVOCATION|${invokingRule.fullyQualifiedName}|${invokingRule.type}|${getIncrementalInfoMessage(mode)}|${compilerArgs.size}",
+        "KOTLINCD_INVOCATION|${invokingRule.fullyQualifiedName}|${invokingRule.type}|${getIncrementalInfoMessage(effectiveMode)}|${compilerArgs.size}",
     )
     compilerArgs.forEach { arg -> LOG.info("KOTLINCD_ARG|$arg") }
 
@@ -94,26 +112,33 @@ class BuildToolsKotlinc : Kotlinc {
 
     val gcBefore = getGcStats()
     val compileStart = System.nanoTime()
+    val logger = BuckKotlinLogger(UncloseablePrintStream(context.stdErr), kotlinCDLoggingContext)
+    val classToSourceMap = classToSourceMapPath?.let {
+      KotlinClassToSourceMap(
+          it,
+          outputDirectory.path,
+          ruleCellRoot.path,
+          (effectiveMode as? KotlincMode.Incremental)
+              ?.kotlicWorkingDir
+              ?.path
+              ?.resolve(com.facebook.buck.jvm.java.CompilerClassToSourceMap.KOTLIN_FILE_NAME),
+      )
+    }
+    lastCompilationWasIncremental = false
     val result =
         kotlinCompilationService.compile(
             ProjectId.ProjectUUID(UUID.randomUUID()),
             compilerArgs,
-            mode,
-            BuckKotlinLogger(UncloseablePrintStream(context.stdErr), kotlinCDLoggingContext),
-            classToSourceMapPath?.let {
-              KotlinClassToSourceMap(
-                  it,
-                  outputDirectory.path,
-                  ruleCellRoot.path,
-                  (mode as? KotlincMode.Incremental)
-                      ?.kotlicWorkingDir
-                      ?.path
-                      ?.resolve(
-                          com.facebook.buck.jvm.java.CompilerClassToSourceMap.KOTLIN_FILE_NAME,
-                      ),
-              )
-            },
+            effectiveMode,
+            logger,
+            classToSourceMap,
         )
+    lastCompilationWasIncremental =
+        effectiveMode is KotlincMode.Incremental &&
+            effectiveMode.rebuildReason == null &&
+            effectiveMode.classpathChanges !is ClasspathChanges.Unknown &&
+            classToSourceMap?.requiresRebuild != true &&
+            !logger.compiledNonIncrementally
     val compileMs = (System.nanoTime() - compileStart) / 1_000_000
     val gcAfter = getGcStats()
     val gcDeltaMs = gcAfter.first - gcBefore.first

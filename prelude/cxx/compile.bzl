@@ -33,7 +33,7 @@ load(
     "cuda_compile",
     "declare_cuda_dist_compile_output",
 )
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "MultiArchFatCompile")
 load("@prelude//cxx:hip.bzl", "hip_compile_weight")
 load("@prelude//cxx:hip_debug_extract.bzl", "hip_debug_extract_available", "hip_debug_extract_compile_object")
 load(
@@ -319,6 +319,7 @@ def create_compile_cmds(
             pre,
             headers_tag,
             ext,
+            add_coverage_instrumentation_compiler_flags = add_coverage_instrumentation_compiler_flags,
             filename_prefix = filename_prefix,
         )
         cxx_compile_cmd_by_ext[ext] = cmd
@@ -837,16 +838,21 @@ def _compile_single_cxx(
     else:
         is_producing_compiled_pch = bool(compile_pch)
         is_consuming_compiled_pch = bool(precompiled_header and precompiled_header[CPrecompiledHeaderInfo].compiled)
+        is_compiled_pch = is_producing_compiled_pch or is_consuming_compiled_pch
         actions.run(
             cmd,
             category = cxx_compile_cmd.category,
+            # Compiled PCH actions must stay local (the AST records absolute
+            # source paths), so they bypass the fat exec group, whose
+            # executors are remote-only.
+            exec_group = None if is_compiled_pch else (MultiArchFatCompile if cxx_compile_cmd.uses_group_toolchain else None),
             identifier = identifier,
             dep_files = action_dep_files,
             allow_cache_upload = cxx_compile_cmd.allow_cache_upload,
             allow_dep_file_cache_upload = toolchain.allow_dep_file_cache_upload,
             error_handler = shared_info.error_handler,
             outputs_for_error_handler = outputs_for_error_handler,
-            local_only = is_producing_compiled_pch or is_consuming_compiled_pch,
+            local_only = is_compiled_pch,
             weight = info.weight,
             expect_eligible_for_dedupe = shared_info.expect_eligible_for_dedupe,
         )
@@ -863,6 +869,7 @@ def _compile_single_cxx(
         actions.run(
             assembly_cmd,
             category = cxx_compile_cmd.category,
+            exec_group = MultiArchFatCompile if cxx_compile_cmd.uses_group_toolchain else None,
             identifier = identifier + " (assembly)",
             allow_cache_upload = cxx_compile_cmd.allow_cache_upload,
             allow_dep_file_cache_upload = False,
@@ -981,6 +988,8 @@ def _get_shared_compile_command_args(
     cxx_compile_cmd: CxxCompileCommand,
     flavors: set[CxxCompileFlavor],
     flavor_flags: dict[str, list[str]],
+    flavor_lang_compiler_flags: dict[str, dict[str, list[str]]],
+    extension: str,
     use_header_units: UseHeaderUnitsMode = UseHeaderUnitsMode("none"),
     cuda_dryrun: bool = False,
 ) -> CxxSharedCompileCommandArgs:
@@ -995,6 +1004,8 @@ def _get_shared_compile_command_args(
         dryrun_form = cxx_compile_cmd.argsfile.cmd_form_cuda_dryrun
         expect(dryrun_form != None, "compile argsfile has no CUDA dry-run form")
         before_src.add(dryrun_form)
+    elif use_header_units == UseHeaderUnitsMode("pcm") and cxx_compile_cmd.header_units_argsfile:
+        before_src.add(cxx_compile_cmd.argsfile.cmd_form_with_header_units)
     else:
         before_src.add(cxx_compile_cmd.argsfile.cmd_form)
 
@@ -1002,6 +1013,9 @@ def _get_shared_compile_command_args(
         flags = flavor_flags.get(flavor.value)
         if flags:
             before_src.add(flags)
+        lang_compiler_flags = flavor_lang_compiler_flags.get(flavor.value)
+        if lang_compiler_flags:
+            before_src.add(cxx_by_language_ext(lang_compiler_flags, extension))
 
     return CxxSharedCompileCommandArgs(
         before_src = before_src,
@@ -1009,7 +1023,27 @@ def _get_shared_compile_command_args(
     )
 
 def toolchain_supports_flavor(toolchain: CxxToolchainInfo, flavor: CxxCompileFlavor) -> bool:
-    return flavor.value in toolchain.supported_compile_flavors and toolchain.compiler_flavor_flags.get(flavor.value) != None
+    return flavor.value in toolchain.supported_compile_flavors and (
+        toolchain.compiler_flavor_flags.get(flavor.value) != None or toolchain.compiler_flavor_lang_compiler_flags.get(flavor.value) != None
+    )
+
+def toolchain_has_flavor_flags(toolchain: CxxToolchainInfo, flavor: CxxCompileFlavor, extensions: list[CxxExtension]) -> bool:
+    """Returns True if there exists a flavor flag for the given flavor."""
+    compiler_flavor_flags = toolchain.compiler_flavor_flags.get(flavor.value)
+    if compiler_flavor_flags:
+        return True
+
+    compiler_flavor_lang_compiler_flags = toolchain.compiler_flavor_lang_compiler_flags.get(flavor.value)
+    if not compiler_flavor_lang_compiler_flags:
+        return False
+
+    for extension in extensions:
+        flags_for_extension = cxx_by_language_ext(compiler_flavor_lang_compiler_flags, extension.value)
+        for flag_for_extension in flags_for_extension:
+            if flag_for_extension:
+                return True
+
+    return False
 
 # Fallback when the toolchain configures no flavor flags at all, for clang and
 # gcc. Ideally this would be a default value in the toolchain definition itself,
@@ -1102,6 +1136,8 @@ def _cxx_dynamic_compile(
             cxx_compile_cmd = shared_info.cxx_compile_cmd,
             flavors = flavors_set,
             flavor_flags = flavor_flags,
+            flavor_lang_compiler_flags = toolchain.compiler_flavor_lang_compiler_flags,
+            extension = extension,
             use_header_units = use_header_units,
         )
         shared_auxiliary_args[extension] = _get_shared_compile_command_args(
@@ -1109,6 +1145,8 @@ def _cxx_dynamic_compile(
             cxx_compile_cmd = shared_info.cxx_compile_cmd,
             flavors = flavors_set,
             flavor_flags = toolchain.compiler_flavor_flags,
+            flavor_lang_compiler_flags = toolchain.compiler_flavor_lang_compiler_flags,
+            extension = extension,
         )
         if extension == ".cu" and cuda_compile_style == CudaCompileStyle("dist"):
             shared_dryrun_args[extension] = _get_shared_compile_command_args(
@@ -1116,6 +1154,8 @@ def _cxx_dynamic_compile(
                 cxx_compile_cmd = shared_info.cxx_compile_cmd,
                 flavors = flavors_set,
                 flavor_flags = flavor_flags,
+                flavor_lang_compiler_flags = toolchain.compiler_flavor_lang_compiler_flags,
+                extension = extension,
                 use_header_units = use_header_units,
                 cuda_dryrun = True,
             )
@@ -1626,6 +1666,10 @@ module "{}" {{
             ext = CxxExtension(".cpp"),
             has_content_based_path = True,
             filename_prefix = "export{}_".format(group_name),
+            # These are the header units of this target's earlier groups, which are not in
+            # the set that the precompile takes its other inputs from.
+            with_inputs = True,
+            is_precompile = True,
         )
 
     args.extend(["-xc++-user-header", "-fmodule-header"])
@@ -1684,7 +1728,7 @@ def _precompile_single_cxx(
         cmd.add(cxx_cmd.header_units_argsfile.cmd_form)
     if src_compile_cmd.extra_argsfile:
         cmd.add(src_compile_cmd.extra_argsfile.cmd_form)
-    cmd.add(cxx_cmd.argsfile.cmd_form)
+    cmd.add(cxx_cmd.argsfile.cmd_form_with_header_units if cxx_cmd.header_units_argsfile else cxx_cmd.argsfile.cmd_form)
     cmd.add(src_compile_cmd.args)
     cmd.add("-o", module.as_output())
 
@@ -1699,6 +1743,7 @@ def _precompile_single_cxx(
     actions.run(
         cmd,
         category = "cxx_modules_precompile",
+        exec_group = MultiArchFatCompile if cxx_cmd.uses_group_toolchain else None,
         identifier = identifier,
         allow_cache_upload = cxx_cmd.allow_cache_upload,
         low_pass_filter = False,
@@ -1721,7 +1766,7 @@ def _precompile_single_cxx(
             check_cmd.add(cxx_cmd.header_units_argsfile.cmd_form)
         if src_compile_cmd.extra_argsfile:
             check_cmd.add(src_compile_cmd.extra_argsfile.cmd_form)
-        check_cmd.add(cxx_cmd.argsfile.cmd_form)
+        check_cmd.add(cxx_cmd.argsfile.cmd_form_with_header_units if cxx_cmd.header_units_argsfile else cxx_cmd.argsfile.cmd_form)
 
         # Add all precompile args except --precompile and -DFACEBOOK_CPP_HEADER_UNIT=1
         check_cmd.add(src_compile_cmd.check_args)
@@ -1732,6 +1777,7 @@ def _precompile_single_cxx(
                 check_cmd,
             ],
             category = "check",
+            exec_group = MultiArchFatCompile if cxx_cmd.uses_group_toolchain else None,
             identifier = identifier + " (header-unit)",
             allow_cache_upload = cxx_cmd.allow_cache_upload,
             low_pass_filter = False,
@@ -1749,6 +1795,7 @@ def _precompile_single_cxx(
     actions.run(
         stub_cmd,
         category = "cxx_modules_precompile_stub",
+        exec_group = MultiArchFatCompile if cxx_cmd.uses_group_toolchain else None,
         identifier = identifier,
         allow_cache_upload = cxx_cmd.allow_cache_upload,
         low_pass_filter = False,
@@ -1773,12 +1820,20 @@ def precompile_cxx(
     header_preprocessor_info: CPreprocessorInfo,
 ) -> (list[CPreprocessor], list[CxxSrcPrecompileCommand]):
     """Produces header units and returns their preprocessors and commands."""
+    group_params = impl_params._cxx_exec_group
+    group_toolchain = group_params.cxx_toolchain.get(CxxToolchainInfo) if group_params != None and group_params.cxx_toolchain != None else None
+    if group_toolchain != None:
+        toolchain = group_toolchain
     compiler_info = toolchain.cxx_compiler_info
     if not _compiler_supports_header_units(compiler_info):
         return [], []
 
     def mk_base_cmd():
         base_compile_cmd = _get_compile_base(toolchain, compiler_info, use_wrapper = True)
+        if group_toolchain != None:
+            for sysroot in (group_params.sysroot, group_params.kernel_headers):
+                if sysroot != None:
+                    base_compile_cmd = cmd_args(base_compile_cmd, "-idirafter", sysroot)
         ext = CxxExtension(".cpp")
         headers_tag = actions.artifact_tag()  # Currently ignored
         argsfile = _mk_argsfiles(
@@ -1802,6 +1857,7 @@ def precompile_cxx(
             has_content_based_path = True,
             filename_prefix = "pre_",
             stub = False,
+            is_precompile = True,
         )
         header_unit_stubs_argsfile = _mk_header_units_argsfile(
             actions,
@@ -1821,6 +1877,7 @@ def precompile_cxx(
             headers_dep_files = None,
             compiler_type = compiler_info.compiler_type,
             category = "cxx_modules_precompile",
+            uses_group_toolchain = group_toolchain != None,
             allow_cache_upload = impl_params.allow_cache_upload,
             allow_content_based_paths = True,  # Unused: we always use content-based paths for precompile
         )
@@ -1966,8 +2023,11 @@ def _get_compile_base(toolchain: CxxToolchainInfo, compiler_info: typing.Any, us
     else:
         compiler = compiler_info.compiler_with_wrapper if compiler_info.compiler_with_wrapper and use_wrapper else compiler_info.compiler
 
-    if toolchain.remap_cwd and compiler_info.compiler_type in ["clang", "clang_windows", "clang_cl", "gcc"]:
+    if toolchain.remap_cwd and compiler_info.compiler_type in ["clang", "clang_windows", "clang_cl"]:
         return cmd_args(toolchain.internal_tools.remap_cwd, compiler)
+    elif toolchain.remap_cwd and compiler_info.compiler_type == "gcc":
+        # GCC does not pass -ffile-prefix-map to the GNU assembler for .s/.S/.sx sources.
+        return cmd_args(toolchain.internal_tools.remap_cwd, "--gnu-assembler", compiler)
     else:
         return cmd_args(compiler)
 
@@ -2240,7 +2300,14 @@ def _mk_argsfiles(
     argsfiles = []
     args_list = []
 
-    # The arguments by contributing layer, for `CompileArgsfile.layers` (Xcode argsfiles alone).
+    # What a command takes as inputs for `args_list`: the same arguments, less the projections
+    # of the preprocessor set. Their artifacts come from the one projection that `mk_cmd_form`
+    # is given (see `CPreprocessorTSet` for why it is one).
+    inputs_list = []
+
+    # The arguments by contributing layer, for `CompileArgsfile.layers` (Xcode argsfiles alone), as
+    # Buck's compile has them: the Xcode argsfiles' substitutions are for a project built with Apple's
+    # clang, and a project built with the toolchain's own compiler needs the flags they rewrite.
     layers = {}
 
     def add_layer(name: str, args):
@@ -2248,7 +2315,7 @@ def _mk_argsfiles(
             return
         if name in layers:
             fail("compile flags layer `{}` added twice for `{}`; each layer of the argsfile is recorded once".format(name, ext.value))
-        layers[name] = create_cmd_args(is_nasm, is_xcode_argsfile, args)
+        layers[name] = cmd_args(args)
 
     def mk_argsfile(filename: str, args, absolute: bool = False, use_dep_files_placeholder_for_content_based_paths: bool = False) -> Artifact:
         content = create_cmd_args(is_nasm, is_xcode_argsfile, args)
@@ -2342,6 +2409,7 @@ def _mk_argsfiles(
 
         argsfiles.append(compiler_info_argsfile)
         args_list.append(compiler_info_flags)
+        inputs_list.append(compiler_info_flags)
         add_layer("toolchain", compiler_info_flags)
 
     make_toolchain_argsfile()
@@ -2366,6 +2434,7 @@ def _mk_argsfiles(
             )
         argsfiles.append(compiler_type_argsfile_artifact)
         args_list.append(compiler_type_flags)
+        inputs_list.append(compiler_type_flags)
         add_layer("compiler_type", compiler_type_flags)
 
     make_compiler_type_argsfile()
@@ -2401,6 +2470,7 @@ def _mk_argsfiles(
 
         argsfiles.append(argsfile_with_artifacts(argsfile, projection))
         args_list.append(projection)
+        inputs_list.append(projection)
         add_layer("cxx_flags", projection)
 
     make_cxx_flags_argsfile()
@@ -2417,6 +2487,7 @@ def _mk_argsfiles(
         # and the modulemap to use, so we need to get the final outcome.
         if preprocessor.set.reduce("uses_modules"):
             deps_args.append(headers_tag.tag_artifacts(preprocessor.set.project_as_args("modular_args")))
+            inputs_list.append(headers_tag.tag_artifacts(preprocessor.set.project_as_args("modular_args")))
 
         # filename example: .cpp.deps_cxx_args, .cpp.deps_cxx_args_redacted
         deps_argsfile_for_compiler, deps_argsfile_for_buck_action_rerun = mk_argsfile_for_dep_file_filtering(filename_prefix + "deps_cxx_args", deps_args)
@@ -2450,6 +2521,7 @@ def _mk_argsfiles(
         target_argsfile_filename = filename_prefix + "target_cxx_args"
         argsfiles.append(mk_argsfile(target_argsfile_filename, target_args))
         args_list.append(target_args)
+        inputs_list.append(target_args)
         add_layer("target", target_args)
 
     make_target_argsfile()
@@ -2481,12 +2553,6 @@ def _mk_argsfiles(
             # NVCC passes argsfile flags to device sub-tools (cicc, ptxas) which don't
             # understand -ffile-prefix-map.
             file_prefix_args = cmd_args(file_prefix_args, replace_regex = ("-ffile-prefix-map=", "-fdebug-prefix-map="))
-        elif compiler_info.compiler_type == "clang":
-            # -fcoverage-prefix-map is only supported by clang. Include coverage prefix args
-            # only for clang to avoid breaking non-clang compilers that receive flags from
-            # dependencies via the preprocessor set.
-            coverage_prefix_args = headers_tag.tag_artifacts(preprocessor.set.project_as_args("coverage_prefix_args"))
-            file_prefix_args = cmd_args(file_prefix_args, coverage_prefix_args)
 
         file_prefix_args_filename = filename_prefix + "file_prefix_cxx_args"
 
@@ -2515,6 +2581,7 @@ def _mk_argsfiles(
                 hidden = specs_file_for_buck_action_rerun,
             )
             file_prefix_specs.append(specs_file)
+            inputs_list.append(prefix_ref)
         else:
             prefix_ref = file_prefix_args
 
@@ -2550,16 +2617,28 @@ def _mk_argsfiles(
     )
 
     args = create_cmd_args(is_nasm, is_xcode_argsfile, args_list)
-    input_args = [args, file_args]
+    input_args = [inputs_list, file_args]
     if argsfile_for_buck_action_rerun != None:
         input_args.append(argsfile_for_buck_action_rerun)
 
     argsfile_format = "-@{}" if is_nasm else "@{}"
-    cmd_form = cmd_args(
-        headers_tag.tag_artifacts(argsfile),
-        format = argsfile_format,
-        hidden = input_args,
-    )
+
+    def mk_cmd_form(preprocessor_inputs_projection: str) -> cmd_args:
+        preprocessor_inputs = preprocessor.set.project_as_args(preprocessor_inputs_projection)
+        if not is_precompile:
+            preprocessor_inputs = headers_tag.tag_artifacts(preprocessor_inputs)
+        return cmd_args(
+            headers_tag.tag_artifacts(argsfile),
+            format = argsfile_format,
+            hidden = input_args + [preprocessor_inputs],
+        )
+
+    if is_precompile:
+        cmd_form = mk_cmd_form("precompile_args")
+        cmd_form_with_header_units = mk_cmd_form("precompile_header_units_args")
+    else:
+        cmd_form = mk_cmd_form("args")
+        cmd_form_with_header_units = mk_cmd_form("header_units_args")
 
     # The NVCC dry run expands the flags and reads header maps, nothing else behind them.
     cmd_form_cuda_dryrun = None
@@ -2572,6 +2651,7 @@ def _mk_argsfiles(
     return CompileArgsfile(
         file = argsfile,
         cmd_form = cmd_form,
+        cmd_form_with_header_units = cmd_form_with_header_units,
         cmd_form_cuda_dryrun = cmd_form_cuda_dryrun,
         args = args,
         args_without_file_prefix_args = args_without_file_prefix_args,
@@ -2588,10 +2668,16 @@ def _mk_header_units_argsfile(
     has_content_based_path: bool = False,
     stub: bool = False,
     headers_tag: ArtifactTag | None = None,
+    with_inputs: bool = False,
+    is_precompile: bool = False,
 ) -> CompileArgsfile | None:
     """
     Generate and return an argsfile artifact containing all header unit options, and
     command args that utilize the argsfile.
+
+    The command args carry the header units as inputs only `with_inputs`. Without, the
+    command takes them from `CompileArgsfile.cmd_form_with_header_units` of the
+    `_mk_argsfiles` argsfile for the same preprocessor.
     """
     if not preprocessor.set:
         return None
@@ -2616,7 +2702,12 @@ def _mk_header_units_argsfile(
         "-Wno-ambiguous-macro",
     ])
 
-    projection_name = "header_unit_stubs_args" if stub else "header_units_args"
+    if stub:
+        projection_name = "header_unit_stubs_args"
+    elif is_precompile:
+        projection_name = "precompile_header_units_args"
+    else:
+        projection_name = "header_units_args"
     args.add(preprocessor.set.project_as_args(projection_name))
     if headers_tag == None:
         file_args = cmd_args(args, quote = "shell")
@@ -2626,7 +2717,7 @@ def _mk_header_units_argsfile(
             allow_args = True,
             has_content_based_path = has_content_based_path,
         )
-        cmd_form = cmd_args(argsfile, format = "@{}", hidden = file_args)
+        cmd_form = cmd_args(argsfile, format = "@{}", hidden = file_args if with_inputs else [])
     else:
         # We write two versions of the file:
         # - The first is a tagged file with the optionally content-based paths, which
@@ -2655,7 +2746,7 @@ def _mk_header_units_argsfile(
         cmd_form = cmd_args(
             headers_tag.tag_artifacts(argsfile),
             format = "@{}",
-            hidden = [headers_tag.tag_artifacts(file_args), redacted_argsfile],
+            hidden = [redacted_argsfile] + ([headers_tag.tag_artifacts(file_args)] if with_inputs else []),
         )
 
     return CompileArgsfile(
@@ -2678,6 +2769,19 @@ def get_compiler_type(ctx: AnalysisContext, ext: CxxExtension) -> typing.Any:
     compiler_info = _get_compiler_info(toolchain, ext)
     return compiler_info.compiler_type
 
+def _has_coverage_instrumentation_flags(impl_params: CxxRuleConstructorParams) -> bool:
+    # Targets that spell coverage instrumentation as plain compiler flags
+    # (e.g. needed_coverage `__coverage` variants) bypass the
+    # `add_coverage_instrumentation_compiler_flags` plumbing.
+    for flag in impl_params.compiler_flags:
+        if "-fprofile-instr-generate" in str(flag):
+            return True
+    for flags in impl_params.lang_compiler_flags.values():
+        for flag in flags:
+            if "-fprofile-instr-generate" in str(flag):
+                return True
+    return False
+
 def _generate_base_compile_command(
     actions: AnalysisActions,
     target_label: Label,
@@ -2686,6 +2790,7 @@ def _generate_base_compile_command(
     pre: CPreprocessorInfo,
     headers_tag: ArtifactTag,
     ext: CxxExtension,
+    add_coverage_instrumentation_compiler_flags: bool = False,
     filename_prefix: str = "",
 ) -> CxxCompileCommand:
     """
@@ -2693,8 +2798,35 @@ def _generate_base_compile_command(
     with a given extension.
     """
     compiler_info = _get_compiler_info(toolchain, ext)
+    # Alternate-group compiles build their command from the group toolchain,
+    # so the compiler, flags and helper tools resolve for the group's
+    # execution platform. Scheduling still flips per action at the
+    # actions.run sites below. The params record is None unless the build
+    # defs selected a group toolchain for this target, so only opted-in
+    # targets route there.
+    group_params = impl_params._cxx_exec_group
+    group_toolchain = group_params.cxx_toolchain.get(CxxToolchainInfo) if group_params != None and group_params.cxx_toolchain != None else None
+    # C, asm and HIP sources stay on the target toolchain: asm is
+    # arch-specific (and the fat assembler's fbcc wrapper misdetects the
+    # trampoline compiler, emitting a cc1 invocation the clang driver
+    # rejects), and the fat construction toolchain has no HIP compiler.
+    # Coverage-instrumented compiles also stay scalar: fat objects record
+    # no coverage data that coverage checkers can attribute to the target.
+    use_group_toolchain = (
+        group_toolchain != None
+        and not add_coverage_instrumentation_compiler_flags
+        and not _has_coverage_instrumentation_flags(impl_params)
+        and ext.value not in (".c", ".s", ".sx", ".S", ".asm", ".asmpp", ".hip")
+    )
+    if use_group_toolchain:
+        toolchain = group_toolchain
+        compiler_info = _get_compiler_info(toolchain, ext)
 
     base_compile_cmd = _get_compile_base(toolchain, compiler_info, impl_params.use_fbcc_rust_wrapper)
+    if use_group_toolchain:
+        for sysroot in (group_params.sysroot, group_params.kernel_headers):
+            if sysroot != None:
+                base_compile_cmd = cmd_args(base_compile_cmd, "-idirafter", sysroot)
     category = _get_category(ext)
 
     headers_dep_files = None
@@ -2769,6 +2901,7 @@ def _generate_base_compile_command(
         category = category,
         allow_cache_upload = impl_params.allow_cache_upload,
         allow_content_based_paths = allow_content_based_paths,
+        uses_group_toolchain = use_group_toolchain,
     )
 
 def _get_use_pch_args(

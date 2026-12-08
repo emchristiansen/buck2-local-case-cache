@@ -15,52 +15,9 @@
  * limitations under the License.
  */
 
-use starlark_derive::starlark_module;
-
-use crate as starlark;
 use crate::environment::GlobalsBuilder;
-use crate::values::Heap;
-use crate::values::Value;
-use crate::values::ValueOf;
-use crate::values::function::SpecialBuiltinFunction;
-use crate::values::tuple::AllocTuple;
-use crate::values::tuple::TupleRef;
-use crate::values::tuple::TupleType;
-use crate::values::tuple::value::Tuple;
-use crate::values::typing::StarlarkIter;
+use crate::values::tuple::StarlarkTuple;
 
-#[starlark_module]
 pub(crate) fn register_tuple(globals: &mut GlobalsBuilder) {
-    /// [tuple](
-    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#tuple
-    /// ): returns a tuple containing the elements of the iterable x.
-    ///
-    /// With no arguments, `tuple()` returns the empty tuple.
-    ///
-    /// ```
-    /// # starlark::assert::all_true(r#"
-    /// tuple() == ()
-    /// tuple([1,2,3]) == (1, 2, 3)
-    /// # "#);
-    /// ```
-    #[starlark(
-        as_type = Tuple<'static>,
-        speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::Tuple,
-    )]
-    fn tuple<'v>(
-        #[starlark(require = pos)] a: Option<ValueOf<'v, StarlarkIter<Value<'v>>>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, TupleType<Value<'v>>>> {
-        if let Some(a) = a {
-            if TupleRef::from_value(a.to_value()).is_some() {
-                return Ok(ValueOf::new_unchecked(a.to_value()));
-            }
-
-            let it = a.to_value().iterate(heap)?;
-            Ok(ValueOf::new_unchecked(heap.alloc_tuple_iter(it)))
-        } else {
-            Ok(heap.alloc(AllocTuple::EMPTY))
-        }
-    }
+    globals.type_symbol::<StarlarkTuple>();
 }

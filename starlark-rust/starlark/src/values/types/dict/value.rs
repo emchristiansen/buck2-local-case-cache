@@ -16,6 +16,8 @@
  */
 
 use std::any::TypeId;
+use std::cell::BorrowMutError;
+use std::cell::Cell;
 use std::cell::Ref;
 use std::cell::RefCell;
 use std::cell::RefMut;
@@ -29,10 +31,10 @@ use std::ops::Deref;
 
 use allocative::Allocative;
 use display_container::fmt_keyed_container;
+use dupe::Dupe;
 use either::Either;
 use serde::Serialize;
 use starlark_derive::StarlarkPagable;
-use starlark_derive::StarlarkRepresentations;
 use starlark_derive::starlark_value;
 use starlark_map::Equivalent;
 
@@ -41,7 +43,7 @@ use crate::any::ProvidesStaticType;
 use crate::cast::transmute;
 use crate::collections::Hashed;
 use crate::collections::SmallMap;
-use crate::environment::Methods;
+use crate::eval::Arguments;
 use crate::hint::unlikely;
 use crate::static_starlark_value;
 use crate::typing::Ty;
@@ -64,10 +66,13 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::comparison::equals_small_map;
+use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
+use crate::values::dict::StarlarkDict;
 use crate::values::error::ValueError;
+use crate::values::function::SpecialBuiltinFunction;
 use crate::values::string::str_type::hash_string_value;
-use crate::values::types::dict::dict_type::DictType;
+use crate::values::typing::type_compiled::matchers::DictMatcherId;
 
 #[derive(
     Clone,
@@ -108,13 +113,107 @@ pub struct Dict<'v> {
     pub(crate) content: SmallMap<Value<'v>, Value<'v>>,
 }
 
-/// A frozen dict is a `Dict` without the `RefCell`: the two variants differ only in whether
+/// A frozen dict is a `Dict` without the `DictCell`: the two variants differ only in whether
 /// mutation is possible, and nothing ever hands out a `&mut` to the frozen one.
 ///
 /// Alias is used in `StarlarkDocs` derive.
 pub(crate) type FrozenDict = DictGen<Dict<'static>>;
 
-pub(crate) type MutableDict<'v> = DictGen<RefCell<Dict<'v>>>;
+pub(crate) type MutableDict<'v> = DictGen<DictCell<'v>>;
+
+/// A mutable dict, and how much of it a `dict[K, V]` matcher is known to accept.
+#[derive(Clone, Default, Trace, ProvidesStaticType, Allocative)]
+pub(crate) struct DictCell<'v> {
+    dict: RefCell<Dict<'v>>,
+    /// A matcher and the number of leading entries it accepted, none of which has been replaced
+    /// or removed since: entries are only ever added at the end.
+    #[trace(unsafe_ignore)]
+    #[allocative(skip)]
+    checked: Cell<Option<(DictMatcherId, u32)>>,
+}
+
+// One word, because every mutable dict carries it.
+const _: () = assert!(mem::size_of::<DictCell>() == mem::size_of::<RefCell<Dict>>() + 8);
+
+/// The dict alone: what was checked depends on what else the process has run.
+impl Debug for DictCell<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.dict, f)
+    }
+}
+
+/// Testing a dict shorter than this costs less than remembering that it was tested.
+const REMEMBER_FROM: usize = 16;
+
+impl<'v> DictCell<'v> {
+    fn new(dict: Dict<'v>) -> DictCell<'v> {
+        DictCell {
+            dict: RefCell::new(dict),
+            checked: Cell::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn borrow(&self) -> Ref<'_, Dict<'v>> {
+        self.dict.borrow()
+    }
+
+    /// A caller may do anything to the dict, so what was checked is forgotten.
+    #[inline]
+    pub(crate) fn try_borrow_mut(&self) -> Result<RefMut<'_, Dict<'v>>, BorrowMutError> {
+        let dict = self.dict.try_borrow_mut()?;
+        self.checked.set(None);
+        Ok(dict)
+    }
+
+    /// Whether every entry passes `entry_matches`, the test of the matcher `by` names. Entries
+    /// the matcher has accepted before are not tested again; `by` must name no matcher whose
+    /// answer for an entry can change.
+    #[inline]
+    fn all_match(
+        &self,
+        by: impl FnOnce() -> Option<DictMatcherId>,
+        entry_matches: impl Fn(Value<'v>, Value<'v>) -> bool,
+    ) -> bool {
+        let dict = self.dict.borrow();
+        let len = dict.content.len();
+        let by = if len < REMEMBER_FROM { None } else { by() };
+        let Some(by) = by else {
+            return dict.iter().all(|(k, v)| entry_matches(k, v));
+        };
+        let checked = match self.checked.get() {
+            Some((checked_by, checked)) if checked_by == by && checked as usize <= len => {
+                checked as usize
+            }
+            _ => 0,
+        };
+        let matches = dict.iter().skip(checked).all(|(k, v)| entry_matches(k, v));
+        if matches {
+            // A dict too long for the count is one this cannot remember.
+            self.checked
+                .set(u32::try_from(len).ok().map(|len| (by, len)));
+        }
+        matches
+    }
+}
+
+/// Whether `value` is a dict whose every entry passes `entry_matches`, the test of a
+/// `dict[K, V]` matcher. `matcher` names it if its answer for an entry can never change; a
+/// mutable dict then remembers the entries it accepted.
+#[inline]
+pub(crate) fn dict_entries_all_match<'v>(
+    value: Value<'v>,
+    matcher: impl FnOnce() -> Option<DictMatcherId>,
+    entry_matches: impl Fn(Value<'v>, Value<'v>) -> bool,
+) -> bool {
+    if let Some(dict) = value.downcast_ref::<DictGen<Dict<'v>>>() {
+        return dict.0.iter().all(|(k, v)| entry_matches(k, v));
+    }
+    match value.downcast_ref::<MutableDict<'v>>() {
+        Some(dict) => dict.0.all_match(matcher, entry_matches),
+        None => false,
+    }
+}
 
 crate::register_simple_vtable_entry!(FrozenDict);
 // SAFETY: The vtable entry is registered above. The deser type id is
@@ -127,40 +226,33 @@ static_starlark_value!(
     })
 );
 
-/// Every dict is a `dict[typing.Any, typing.Any]`.
-impl<'v> From<ValueOf<'v, DictView<'v>>> for ValueOf<'v, DictType<Value<'v>, Value<'v>>> {
-    #[inline]
-    fn from(value: ValueOf<'v, DictView<'v>>) -> Self {
-        Self::new_unchecked(value.to_value())
-    }
-}
-
 impl<'v> AllocValue<'v> for Dict<'v> {
-    type Type = DictType<Value<'v>, Value<'v>>;
+    type Type = StarlarkDict<'v>;
 
     fn alloc_value(self, heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
-        ValueOf::alloc(heap, DictGen(RefCell::new(self))).into()
+        ValueOf::alloc(heap, DictGen(DictCell::new(self)))
     }
 }
 
 impl<'fv> AllocFrozenValue<'fv> for Dict<'fv> {
-    type Type = DictType<Value<'fv>, Value<'fv>>;
+    type Type = StarlarkDict<'fv>;
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
-        ValueOf::alloc_frozen(heap, DictGen(self)).into()
+        ValueOf::alloc_frozen(heap, DictGen(self))
     }
 }
 
 impl<'v> Dict<'v> {
     pub(crate) fn is_dict_type(x: TypeId) -> bool {
         x == TypeId::of::<DictGen<Dict<'static>>>()
-            || x == TypeId::of::<DictGen<RefCell<Dict<'static>>>>()
+            || x == TypeId::of::<DictGen<DictCell<'static>>>()
     }
 
     pub(crate) unsafe fn from_value_unchecked_mut(x: Value<'v>) -> RefMut<'v, Self> {
         unsafe {
-            let dict = &x.downcast_ref_unchecked::<DictGen<RefCell<Dict<'v>>>>().0;
-            dict.borrow_mut()
+            let dict = &x.downcast_ref_unchecked::<DictGen<DictCell<'v>>>().0;
+            dict.checked.set(None);
+            dict.dict.borrow_mut()
         }
     }
 }
@@ -314,11 +406,11 @@ impl<'v> Dict<'v> {
 /// A free function: naming the static's rebrand inside the early-bound
 /// `prepare_freeze` trait method trips a spurious rustc bound failure; the
 /// identical expression resolves here.
-fn empty_dict_plan<'v, 'fv>() -> StaticFreezePlan<'v, 'fv, DictGen<RefCell<Dict<'v>>>> {
+fn empty_dict_plan<'v, 'fv>() -> StaticFreezePlan<'v, 'fv, DictGen<DictCell<'v>>> {
     StaticFreezePlan::direct(VALUE_EMPTY_FROZEN_DICT.at())
 }
 
-impl<'v> Freeze<'v> for DictGen<RefCell<Dict<'v>>> {
+impl<'v> Freeze<'v> for DictGen<DictCell<'v>> {
     type Frozen<'fv> = DictGen<Dict<'fv>>;
 
     fn prepare_freeze<'fv>(
@@ -336,7 +428,7 @@ impl<'v> Freeze<'v> for DictGen<RefCell<Dict<'v>>> {
     }
 
     fn freeze<'fv>(self, freezer: &Freezer<'v, 'fv>) -> FreezeResult<Self::Frozen<'fv>> {
-        let entries = self.0.into_inner().content;
+        let entries = self.0.dict.into_inner().content;
         let mut content = SmallMap::with_capacity(entries.len());
         for (key, value) in entries.into_iter_hashed() {
             // Freezing does not change the hash.
@@ -361,7 +453,7 @@ trait DictLike<'v>: Debug + Allocative {
     fn set_at(&self, index: Hashed<Value<'v>>, value: Value<'v>) -> crate::Result<()>;
 }
 
-impl<'v> DictLike<'v> for RefCell<Dict<'v>> {
+impl<'v> DictLike<'v> for DictCell<'v> {
     type ContentRef<'a>
         = Ref<'a, SmallMap<Value<'v>, Value<'v>>>
     where
@@ -369,14 +461,14 @@ impl<'v> DictLike<'v> for RefCell<Dict<'v>> {
         'v: 'a;
 
     fn content<'a>(&'a self) -> Ref<'a, SmallMap<Value<'v>, Value<'v>>> {
-        Ref::map(self.borrow(), |x| &x.content)
+        Ref::map(self.dict.borrow(), |x| &x.content)
     }
 
     #[inline]
     unsafe fn iter_start(&self) -> crate::Result<()> {
         // A method may hold this value mutably borrowed while it iterates one of its
         // arguments, e.g. `d.update([d])`; that is an error, not a panic.
-        match self.try_borrow() {
+        match self.dict.try_borrow() {
             Ok(borrow) => {
                 mem::forget(borrow);
                 Ok(())
@@ -388,7 +480,7 @@ impl<'v> DictLike<'v> for RefCell<Dict<'v>> {
     #[inline]
     unsafe fn iter_stop(&self) {
         unsafe {
-            unleak_borrow(self);
+            unleak_borrow(&self.dict);
         }
     }
 
@@ -396,14 +488,22 @@ impl<'v> DictLike<'v> for RefCell<Dict<'v>> {
     unsafe fn content_unchecked(&self) -> &SmallMap<Value<'v>, Value<'v>> {
         unsafe {
             // SAFETY: this function contract is, caller must ensure that the value is borrowed.
-            &self.try_borrow_unguarded().ok().unwrap_unchecked().content
+            &self
+                .dict
+                .try_borrow_unguarded()
+                .ok()
+                .unwrap_unchecked()
+                .content
         }
     }
 
     fn set_at(&self, index: Hashed<Value<'v>>, alloc_value: Value<'v>) -> crate::Result<()> {
-        match self.try_borrow_mut() {
+        match self.dict.try_borrow_mut() {
             Ok(mut xs) => {
-                xs.content.insert_hashed(index, alloc_value);
+                // A new key goes to the end and leaves what was checked as it was.
+                if xs.content.insert_hashed(index, alloc_value).is_some() {
+                    self.checked.set(None);
+                }
                 Ok(())
             }
             Err(_) => Err(crate::Error::new_other(ValueError::MutationDuringIteration)),
@@ -441,24 +541,22 @@ impl<'v> DictLike<'v> for Dict<'v> {
     }
 }
 
-starlark::methods_static!(DICT_METHODS = crate::values::types::dict::methods::dict_methods);
-
-/// A `dict` in either of its representations.
-#[derive(Debug, Clone, Copy, StarlarkRepresentations)]
-pub(crate) enum DictView<'v> {
+/// Which of its representations a `dict` is.
+#[derive(Debug, Clone, Copy, Dupe)]
+pub(crate) enum DictRepr<'v> {
     Frozen(ValueTyped<'v, DictGen<Dict<'v>>>),
-    Unfrozen(ValueTyped<'v, DictGen<RefCell<Dict<'v>>>>),
+    Unfrozen(ValueTyped<'v, DictGen<DictCell<'v>>>),
 }
 
 /// `$e` with `$x` bound to the representation's `DictLike`.
 macro_rules! with_dict {
     ($self:expr, |$x:ident| $e:expr) => {
         match $self {
-            DictView::Frozen($x) => {
+            DictRepr::Frozen($x) => {
                 let $x = &$x.as_ref().0;
                 $e
             }
-            DictView::Unfrozen($x) => {
+            DictRepr::Unfrozen($x) => {
                 let $x = &$x.as_ref().0;
                 $e
             }
@@ -466,28 +564,166 @@ macro_rules! with_dict {
     };
 }
 
-impl<'v> DictView<'v> {
+impl<'v> DictRepr<'v> {
+    /// `value` as a dict, if it is one. The representation is told by whether the value is
+    /// frozen, so one representation is tested, not both in turn.
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
+    pub(crate) fn of_value(value: Value<'v>) -> Option<Self> {
+        if value.is_frozen() {
+            ValueTyped::new(value).map(DictRepr::Frozen)
+        } else {
+            ValueTyped::new(value).map(DictRepr::Unfrozen)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_value(self) -> Value<'v> {
+        match self {
+            DictRepr::Frozen(x) => x.to_value(),
+            DictRepr::Unfrozen(x) => x.to_value(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_frozen(self) -> bool {
+        matches!(self, DictRepr::Frozen(_))
+    }
+
+    /// The dict, borrowed for as long as the reference lives if it is mutable.
+    #[inline]
+    pub(crate) fn to_ref(self) -> DictRef<'v> {
+        DictRef {
+            aref: match self {
+                DictRepr::Frozen(x) => Either::Right(&x.as_ref().0),
+                DictRepr::Unfrozen(x) => Either::Left(x.as_ref().0.borrow()),
+            },
+        }
+    }
+
+    /// The dict, to change it: an error if it is frozen or being iterated.
+    #[inline]
+    pub(crate) fn to_mut(self) -> crate::Result<DictMut<'v>> {
+        match self {
+            DictRepr::Unfrozen(x) => match x.as_ref().0.try_borrow_mut() {
+                Ok(aref) => Ok(DictMut { aref }),
+                Err(_) => Err(cannot_mutate(ValueError::MutationDuringIteration)),
+            },
+            DictRepr::Frozen(_) => Err(cannot_mutate(ValueError::CannotMutateImmutableValue)),
+        }
+    }
+
     #[inline]
     fn content(
         self,
     ) -> Either<Ref<'v, SmallMap<Value<'v>, Value<'v>>>, &'v SmallMap<Value<'v>, Value<'v>>> {
         match self {
-            DictView::Frozen(x) => Either::Right(x.as_ref().0.content()),
-            DictView::Unfrozen(x) => Either::Left(x.as_ref().0.content()),
+            DictRepr::Frozen(x) => Either::Right(x.as_ref().0.content()),
+            DictRepr::Unfrozen(x) => Either::Left(x.as_ref().0.content()),
         }
     }
 }
 
-#[starlark_value(type = Dict::TYPE)]
-impl<'v> StarlarkType<'v> for DictView<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(DICT_METHODS.methods())
+#[cold]
+#[inline(never)]
+fn cannot_mutate(error: ValueError) -> crate::Error {
+    crate::Error::new_other(error)
+}
+
+fn unpack_pair<'v>(pair: Value<'v>, heap: Heap<'v>) -> crate::Result<(Value<'v>, Value<'v>)> {
+    let mut it = pair.iterate(heap)?;
+    if let Some(first) = it.next() {
+        if let Some(second) = it.next() {
+            if it.next().is_none() {
+                return Ok((first, second));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Found a non-pair element in the positional argument of dict(): {}",
+        pair.to_repr(),
+    )
+    .into())
+}
+
+#[starlark_value(type = Dict::TYPE, type_expr = by_hand, methods = crate::values::types::dict::methods::dict_methods)]
+impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
+    /// [dict](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict
+    /// ): creates a dictionary.
+    ///
+    /// `dict` creates a dictionary. It accepts up to one positional argument,
+    /// which is interpreted as an iterable of two-element sequences
+    /// (pairs), each specifying a key/value pair in the
+    /// resulting dictionary.
+    ///
+    /// `dict` also accepts any number of keyword arguments, each of which
+    /// specifies a key/value pair in the resulting dictionary; each keyword
+    /// is treated as a string.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// dict() == {}
+    /// dict(**{'a': 1}) == {'a': 1}
+    /// dict({'a': 1}) == {'a': 1}
+    /// dict([(1, 2), (3, 4)]) == {1: 2, 3: 4}
+    /// dict([(1, 2), ['a', 'b']]) == {1: 2, 'a': 'b'}
+    /// dict(one=1, two=2) == {'one': 1, 'two': 2}
+    /// dict([(1, 2)], x=3) == {1: 2, 'x': 3}
+    /// dict([('x', 2)], x=3) == {'x': 3}
+    /// # "#);
+    /// # starlark::assert::is_true(r#"
+    /// x = {'a': 1}
+    /// y = dict([('x', 2)], **x)
+    /// x == {'a': 1} and y == {'x': 2, 'a': 1}
+    /// # "#);
+    /// ```
+    #[starlark(
+        constructor,
+        speculative_exec_safe,
+        special_builtin_function = SpecialBuiltinFunction::Dict,
+    )]
+    fn dict(args: &Arguments<'v, '_>, heap: Heap<'v>) -> starlark::Result<Dict<'v>> {
+        // Dict is super hot, and has a slightly odd signature, so we can do a bunch of special cases on it.
+        // In particular, we don't generate the kwargs if there are no positional arguments.
+        // Therefore we make it take the raw Arguments.
+        // It might have one positional argument, which could be a dict or an array of pairs.
+        // It might have named/kwargs arguments, which we copy over (afterwards).
+
+        let pos = args.optional1(heap)?;
+        let kwargs = args.names()?;
+
+        match pos {
+            None => Ok(kwargs),
+            Some(pos) => {
+                let mut result: Dict = match DictRef::from_value(pos) {
+                    Some(pos) => {
+                        let mut result = (*pos).clone();
+                        result.reserve(kwargs.len());
+                        result
+                    }
+                    None => {
+                        let it = pos.iterate(heap)?;
+                        let mut result = SmallMap::with_capacity(it.size_hint().0 + kwargs.len());
+                        for el in it {
+                            let (k, v) = unpack_pair(el, heap)?;
+                            let k = k.get_hashed()?;
+                            result.insert_hashed(k, v);
+                        }
+                        Dict::new(result)
+                    }
+                };
+                for (k, v) in kwargs.iter_hashed() {
+                    result.insert_hashed(k, v);
+                }
+                Ok(result)
+            }
+        }
     }
 
-    fn collect_repr(&self, r: &mut String) {
+    fn collect_repr(this: Self, r: &mut String) {
         // Fast path as repr() for dicts is quite hot
         r.push('{');
-        for (i, (name, value)) in self.content().iter().enumerate() {
+        for (i, (name, value)) in this.repr().content().iter().enumerate() {
             if i != 0 {
                 r.push_str(", ");
             }
@@ -498,23 +734,42 @@ impl<'v> StarlarkType<'v> for DictView<'v> {
         r.push('}');
     }
 
-    fn collect_repr_cycle(&self, collector: &mut String) {
+    fn collect_repr_cycle(_this: Self, collector: &mut String) {
         collector.push_str("{...}");
     }
 
-    fn to_bool(&self) -> bool {
-        !self.content().is_empty()
+    fn to_bool(this: Self) -> bool {
+        !this.repr().content().is_empty()
     }
 
-    fn equals(&self, other: Value<'v>) -> crate::Result<bool> {
-        match DictRef::from_value(other) {
+    // The operand is a plain value read with `from_value`, not a typed `Self`: read as a
+    // `dict[typing.Any, typing.Any]` it is borrowed once more, to look at entries that there
+    // is nothing to check about. Inlined into each representation's entry, as the macro does
+    // by itself for a typed method.
+    #[inline(always)]
+    fn equals(this: Self, other: Value<'v>) -> crate::Result<bool> {
+        match StarlarkDict::from_value(other) {
+            Some(other) => {
+                equals_small_map(&this.repr().content(), &other.repr().content(), |x, y| {
+                    x.equals(*y)
+                })
+            }
             None => Ok(false),
-            Some(other) => equals_small_map(&self.content(), &other.content, |x, y| x.equals(*y)),
         }
     }
 
-    fn at(&self, index: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        match self.content().get_hashed_by_value(index.get_hashed()?) {
+    // `at` and `is_in` take a `Value`, so they are not typed methods, which the macro inlines
+    // into each representation's vtable entry by itself; and they are too big for the hint.
+    // Out of line they are one copy that dispatches on the representation, behind an entry per
+    // representation that only says which it is: 8 more instructions on `d[k]` and 17 more on
+    // `k in d`, with the `starlark` crate built as one codegen unit.
+    #[inline(always)]
+    fn at(this: Self, index: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        match this
+            .repr()
+            .content()
+            .get_hashed_by_value(index.get_hashed()?)
+        {
             Some(v) => Ok(v.to_value()),
             None => Err(crate::Error::new_other(ValueError::KeyNotFound(
                 index.to_repr(),
@@ -522,49 +777,56 @@ impl<'v> StarlarkType<'v> for DictView<'v> {
         }
     }
 
-    fn length(&self) -> crate::Result<i32> {
-        Ok(self.content().len() as i32)
+    fn length(this: Self) -> i32 {
+        this.repr().content().len() as i32
     }
 
-    fn is_in(&self, other: Value<'v>) -> crate::Result<bool> {
-        Ok(self
+    #[inline(always)]
+    fn is_in(this: Self, other: Value<'v>) -> crate::Result<bool> {
+        Ok(this
+            .repr()
             .content()
             .contains_key_hashed_by_value(other.get_hashed()?))
     }
 
-    unsafe fn iterate(&self, me: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    unsafe fn iterate(this: Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         unsafe {
-            with_dict!(self, |d| d.iter_start())?;
-            Ok(me)
+            with_dict!(this.repr(), |d| d.iter_start())?;
+            Ok(this.to_value())
         }
     }
 
-    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
-        let len = self.content().len();
+    unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
+        let len = this.repr().content().len();
         debug_assert!(index <= len);
         let rem = len - index;
         (rem, Some(rem))
     }
 
-    unsafe fn iter_next(&self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
-        unsafe { with_dict!(self, |d| d.content_unchecked().keys().nth(index).copied()) }
+    unsafe fn iter_next(this: Self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
+        unsafe {
+            with_dict!(this.repr(), |d| d
+                .content_unchecked()
+                .keys()
+                .nth(index)
+                .copied())
+        }
     }
 
-    unsafe fn iter_stop(&self) {
-        unsafe { with_dict!(self, |d| d.iter_stop()) }
+    unsafe fn iter_stop(this: Self) {
+        unsafe { with_dict!(this.repr(), |d| d.iter_stop()) }
     }
 
-    fn set_at(&self, index: Value<'v>, alloc_value: Value<'v>) -> crate::Result<()> {
+    fn set_at(this: Self, index: Value<'v>, alloc_value: Value<'v>) -> crate::Result<()> {
         let index = index.get_hashed()?;
-        with_dict!(self, |d| d.set_at(index, alloc_value))
+        with_dict!(this.repr(), |d| d.set_at(index, alloc_value))
     }
 
-    fn bit_or(&self, rhs: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        let rhs = DictRef::from_value(rhs)
-            .map_or_else(|| ValueError::unsupported_with(self, "|", rhs), Ok)?;
-        let content = self.content();
+    fn bit_or(this: Self, rhs: Self) -> Dict<'v> {
+        let rhs = rhs.borrowed();
+        let content = this.repr().content();
         if content.is_empty() {
-            return Ok(heap.alloc((*rhs).clone()).to_value());
+            return (*rhs).clone();
         }
         // Might be faster if we preallocate the capacity, but then copying in the LHS
         // is more expensive and might oversize given the behaviour on duplicates.
@@ -573,7 +835,7 @@ impl<'v> StarlarkType<'v> for DictView<'v> {
         for (k, v) in rhs.iter_hashed() {
             items.insert_hashed(k, v);
         }
-        Ok(heap.alloc(Dict::new(items)).to_value())
+        Dict::new(items)
     }
 
     fn get_type_starlark_repr() -> Ty {
@@ -582,8 +844,8 @@ impl<'v> StarlarkType<'v> for DictView<'v> {
 }
 
 #[starlark_value]
-impl<'v> StarlarkValue<'v> for DictGen<RefCell<Dict<'v>>> {
-    type Type = DictView<'v>;
+impl<'v> StarlarkValue<'v> for DictGen<DictCell<'v>> {
+    type Type = StarlarkDict<'v>;
 }
 
 /// The empty frozen dict is a static.
@@ -601,7 +863,7 @@ impl<'fv> AllocFrozenRepresentation<'fv> for DictGen<Dict<'fv>> {
 
 #[starlark_value(alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for DictGen<Dict<'v>> {
-    type Type = DictView<'v>;
+    type Type = StarlarkDict<'v>;
 }
 
 impl<'v, T: DictLike<'v>> Serialize for DictGen<T> {
@@ -615,10 +877,19 @@ impl<'v, T: DictLike<'v>> Serialize for DictGen<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use crate::assert;
     use crate::collections::SmallMap;
     use crate::values::Heap;
     use crate::values::dict::Dict;
+    use crate::values::dict::DictMut;
+    use crate::values::dict::DictRef;
+    use crate::values::dict::value::MutableDict;
+    use crate::values::typing::type_compiled::matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::matchers::DictMatcherId;
+    use crate::values::typing::type_compiled::matchers::IsDictOf;
+    use crate::values::typing::type_compiled::matchers::IsInt;
 
     #[test]
     fn test_mutate_dict() {
@@ -653,6 +924,107 @@ b1 and b2 and b3
             assert_eq!(d.get_str("hello").unwrap().unpack_i32(), Some(12));
             assert_eq!(d.get_str("foo"), None);
             Ok(())
+        })
+    }
+
+    #[test]
+    fn test_entries_a_matcher_accepted_are_not_tested_again() {
+        Heap::temp(|heap| {
+            let d = heap.alloc(Dict::new(SmallMap::new())).to_value();
+            let cell = &d.downcast_ref::<MutableDict>().unwrap().0;
+            // How many entries a check by `by` tests.
+            let tested = |by: DictMatcherId| {
+                let n = Cell::new(0);
+                assert!(cell.all_match(
+                    || Some(by),
+                    |_, _| {
+                        n.set(n.get() + 1);
+                        true
+                    }
+                ));
+                n.get()
+            };
+            let set = |k: i32, v: i32| {
+                d.set_at(heap.alloc(k).to_value(), heap.alloc(v).to_value())
+                    .unwrap()
+            };
+            let by = DictMatcherId::try_new().unwrap();
+            let other = DictMatcherId::try_new().unwrap();
+
+            // A short dict is tested whole every time.
+            for i in 0..5 {
+                set(i, i);
+            }
+            assert_eq!(5, tested(by));
+            assert_eq!(5, tested(by));
+
+            for i in 5..50 {
+                set(i, i);
+            }
+            assert_eq!(50, tested(by));
+            assert_eq!(0, tested(by));
+            // New keys are the only entries to test.
+            set(50, 50);
+            set(51, 51);
+            assert_eq!(2, tested(by));
+            // A rejected entry is tested again, and so is everything after it.
+            set(52, 52);
+            assert!(!cell.all_match(|| Some(by), |_, _| false));
+            assert_eq!(1, tested(by));
+            // Another matcher starts over, and takes the place of the first.
+            assert_eq!(53, tested(other));
+            assert_eq!(53, tested(by));
+            // Replacing a value, or any other way to change the dict, forgets it all.
+            set(0, 100);
+            assert_eq!(53, tested(by));
+            let first = heap.alloc(0i32).to_value().get_hashed().unwrap();
+            DictMut::from_value(d).unwrap().aref.remove_hashed(first);
+            set(53, 53);
+            assert_eq!(53, tested(by));
+            assert_eq!(0, tested(by));
+        })
+    }
+
+    #[test]
+    fn test_a_dict_type_is_remembered_from_sixteen_entries() {
+        Heap::temp(|heap| {
+            let d = heap.alloc(Dict::new(SmallMap::new())).to_value();
+            let cell = &d.downcast_ref::<MutableDict>().unwrap().0;
+            let set = |k: i32, v: i32| {
+                d.set_at(heap.alloc(k).to_value(), heap.alloc(v).to_value())
+                    .unwrap()
+            };
+            let ints = IsDictOf::new(IsInt, IsInt);
+
+            for i in 0..15 {
+                set(i, i);
+            }
+            assert!(ints.matches(d));
+            assert_eq!(None, cell.checked.get());
+
+            set(15, 15);
+            assert!(ints.matches(d));
+            let (id, checked) = cell.checked.get().unwrap();
+            assert_eq!(16, checked);
+
+            // Reading the dict changes nothing, and neither does asking again.
+            assert_eq!(16, DictRef::from_value(d).unwrap().iter().count());
+            assert!(d.at(heap.alloc(3i32).to_value(), heap).is_ok());
+            assert_eq!(Some((id, 16)), cell.checked.get());
+            assert!(ints.matches(d));
+            assert!(ints.clone().matches(d));
+            assert_eq!(Some((id, 16)), cell.checked.get());
+
+            set(16, 16);
+            assert_eq!(Some((id, 16)), cell.checked.get());
+            assert!(ints.matches(d));
+            assert_eq!(Some((id, 17)), cell.checked.get());
+
+            // Another matcher of the same type is another matcher.
+            assert!(IsDictOf::new(IsInt, IsInt).matches(d));
+            let (other, checked) = cell.checked.get().unwrap();
+            assert_eq!(17, checked);
+            assert_ne!(id, other);
         })
     }
 

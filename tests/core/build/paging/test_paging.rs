@@ -175,7 +175,7 @@ use Setting::Bool;
 use Setting::Str;
 
 fn hydration_settings(buck: &Buck, settings: &[(&str, Setting)]) -> anyhow::Result<()> {
-    // Written to the home `.bucksettings.local.toml`, which outranks the
+    // Written to the repo-local `.bucksettings.local.toml`, which outranks the
     // fixture's repo `.bucksettings.toml` (`enable_paging`, `page_out_on_idle`,
     // `page_out_min_free_disk_gb`) key by key.
     //
@@ -199,7 +199,7 @@ fn hydration_settings(buck: &Buck, settings: &[(&str, Setting)]) -> anyhow::Resu
         });
     }
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         lines.join("\n") + "\n",
     )?;
     Ok(())
@@ -345,7 +345,7 @@ async fn test_eviction_on_memory_pressure_keeps_paged_out_values_resident(
     buck: &Buck,
 ) -> anyhow::Result<()> {
     // Under the default `on_memory_pressure` a page-out writes the values but
-    // evicts none; `buck2 debug hydration evict`, what memory pressure triggers,
+    // evicts none; explicit all-backed eviction
     // drops them without another write. A daemon with no memory tracker could
     // never see pressure, so it does not page out on idle at all: the test host
     // decides which of the two this daemon is.
@@ -374,6 +374,12 @@ async fn test_eviction_on_memory_pressure_keeps_paged_out_values_resident(
         "the written values stay resident, backed by their rows"
     );
 
+    buck.debug(&["hydration", "evict", "--lru"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("LRU eviction requires access tracking");
+    assert_eq!(backed_count(buck).await?, backed);
+
     let out = buck.debug(&["hydration", "evict"]).await?.stdout;
     assert!(
         out.contains(&format!("evicted {backed} backed DICE values")),
@@ -385,11 +391,198 @@ async fn test_eviction_on_memory_pressure_keeps_paged_out_values_resident(
 }
 
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_idle_lru_reclaims_cold_values_without_new_writes(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(true)),
+            ("page_out_policy", Str("once_per_value")),
+            ("eviction_policy", Str("on_idle_lru")),
+        ],
+    )?;
+    let mut targets = vec!["providers".to_owned(), "-p".to_owned(), "MyInfo".to_owned()];
+    targets.extend((0..16).map(|i| format!("//lru:node_{i}")));
+    let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+    let original = buck.audit(&targets).await?;
+    wait_for_page_out_idle(buck).await?;
+    assert_eq!(candidate_count(buck).await?, 0);
+    assert!(backed_count(buck).await? >= 16);
+
+    // The unchanged graph needs no serialization. A new demand batch for node_0
+    // must still schedule idle reclaim of the older, already-backed payloads.
+    let paged_before = paged_out_count(buck).await?;
+    let hot = buck
+        .audit(&["providers", "-p", "MyInfo", "//lru:node_0"])
+        .await?;
+    assert_eq!(paged_in_count_for_key_type(&hot, "AnalysisKey")?, 0);
+    assert_eq!(page_out_started(&hot)?, PAGE_OUT_STARTED_STARTED);
+    let paged_after = wait_for_page_out_idle(buck).await?;
+    assert!(paged_after > paged_before);
+    assert_eq!(candidate_count(buck).await?, 0);
+    let resident = hydration_counts_for_key_type(buck, "AnalysisKey").await?.0;
+    assert_eq!(
+        resident, 1,
+        "only the recently demanded analysis stays resident"
+    );
+
+    let still_hot = buck
+        .audit(&["providers", "-p", "MyInfo", "//lru:node_0"])
+        .await?;
+    assert_eq!(still_hot.stdout, hot.stdout);
+    assert_eq!(paged_in_count_for_key_type(&still_hot, "AnalysisKey")?, 0);
+    assert_eq!(still_hot.invocation_record()?["analysis_count"], 0);
+    assert_eq!(
+        still_hot.invocation_record()?["paging_daemon_data_keys_out"],
+        hot.invocation_record()?["paging_daemon_data_keys_out"]
+    );
+    wait_for_page_out_idle(buck).await?;
+
+    let restored = buck.audit(&targets).await?;
+    assert_eq!(restored.stdout, original.stdout);
+    assert!(paged_in_count_for_key_type(&restored, "AnalysisKey")? > 0);
+    assert_eq!(restored.invocation_record()?["analysis_count"], 0);
+    wait_for_page_out_idle(buck).await?;
+    Ok(())
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_lru_eviction_with_pressure_policy(buck: &Buck) -> anyhow::Result<()> {
+    lru_eviction_reclaims_all_cold_values(buck, "on_memory_pressure_lru").await
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_lru_eviction_with_idle_policy(buck: &Buck) -> anyhow::Result<()> {
+    lru_eviction_reclaims_all_cold_values(buck, "on_idle_lru").await
+}
+
+async fn lru_eviction_reclaims_all_cold_values(
+    buck: &Buck,
+    policy: &'static str,
+) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("page_out_policy", Str("once_per_value")),
+            ("eviction_policy", Str(policy)),
+        ],
+    )?;
+    let mut targets = vec!["providers".to_owned(), "-p".to_owned(), "MyInfo".to_owned()];
+    targets.extend((0..16).map(|i| format!("//lru:node_{i}")));
+    let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+    let original = buck.audit(&targets).await?;
+    assert_eq!(backed_count(buck).await?, 0);
+    let empty = buck.debug(&["hydration", "evict", "--lru"]).await?;
+    assert!(empty.stdout.contains("evicted 0 backed DICE values"));
+    page_out(buck).await?;
+    buck.audit(&["providers", "-p", "MyInfo", "//lru:node_0"])
+        .await?;
+
+    // Inspection and manual reclaim must not age the working set themselves.
+    assert!(backed_count(buck).await? > 2);
+    let (analyses_before, paged_before) =
+        hydration_counts_for_key_type(buck, "AnalysisKey").await?;
+    assert!(analyses_before >= 16);
+    assert_eq!(paged_before, 0);
+    let eviction = buck.debug(&["hydration", "evict", "--lru"]).await?;
+    // Only node_0 was recently demanded; setup may also leave a platform analysis.
+    // Every cold analysis must be reclaimed, regardless of its share of the backed graph.
+    let (resident, paged_out) = hydration_counts_for_key_type(buck, "AnalysisKey").await?;
+    assert_eq!((resident, paged_out), (1, analyses_before - 1));
+    assert!(data_key_io(&eviction, "paging_")?.values().all(|n| *n == 0));
+    let hot = buck
+        .audit(&["providers", "-p", "MyInfo", "//lru:node_0"])
+        .await?;
+    assert_eq!(paged_in_count_for_key_type(&hot, "AnalysisKey")?, 0);
+    let restored = buck.audit(&targets).await?;
+    assert_eq!(restored.stdout, original.stdout);
+    assert!(paged_in_count_for_key_type(&restored, "AnalysisKey")? >= 15);
+    assert_eq!(restored.invocation_record()?["analysis_count"], 0);
+    Ok(())
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_lru_eviction_keeps_recent_shared_heap_values(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("page_out_policy", Str("once_per_value")),
+            ("eviction_policy", Str("on_memory_pressure_lru")),
+        ],
+    )?;
+    let mut targets = vec!["providers".to_owned(), "-p".to_owned(), "MyInfo".to_owned()];
+    targets.extend((0..16).map(|i| format!("//lru:node_{i}")));
+    buck.audit(&targets.iter().map(String::as_str).collect::<Vec<_>>())
+        .await?;
+    page_out(buck).await?;
+    assert_eq!(paged_out_count(buck).await?, 0);
+
+    // Leave only node_1's payload cold. All other target payloads share one recent
+    // demand batch, so their shared module heap must survive node_1's eviction.
+    let refresh: Vec<_> = targets
+        .iter()
+        .map(String::as_str)
+        .filter(|target| *target != "//lru:node_1")
+        .collect();
+    let hot = buck.audit(&refresh).await?;
+    assert_eq!(paged_in_count_for_key_type(&hot, "AnalysisKey")?, 0);
+    let before = backed_count(buck).await?;
+    let paged_before = paged_out_count(buck).await?;
+    let eviction = buck.debug(&["hydration", "evict", "--lru"]).await?;
+    let rows = page_out_summaries(buck).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let evicted = count(&rows[0]["command_evicted_count"])?;
+    assert!(evicted > 0 && evicted < before, "{rows:?}, backed={before}");
+    assert_eq!(count(&rows[0]["command_evictions"])?, 1);
+    assert_eq!(paged_out_count(buck).await?, paged_before + evicted);
+    assert_eq!(backed_count(buck).await?, before - evicted);
+    assert!(
+        data_key_io(&eviction, "paging_")?.values().all(|n| *n == 0),
+        "eviction should neither read nor write storage"
+    );
+    assert_eq!(
+        hydration_counts_for_key_type(buck, "AnalysisKey").await?.0,
+        15
+    );
+    let still_hot = buck.audit(&refresh).await?;
+    assert_eq!(still_hot.stdout, hot.stdout);
+    assert_eq!(paged_in_count_for_key_type(&still_hot, "AnalysisKey")?, 0);
+    assert_eq!(still_hot.invocation_record()?["analysis_count"], 0);
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    let cold = buck
+        .audit(&["providers", "-p", "MyInfo", "//lru:node_1"])
+        .await?;
+    assert_eq!(
+        paged_in_count_for_key_type(&cold, "AnalysisKey")?,
+        1,
+        "status before cold demand: {status}"
+    );
+    assert_eq!(cold.invocation_record()?["analysis_count"], 0);
+
+    // MyInfo does not demand the large payload. A new consumer validates every
+    // item, forcing any lazily restored data to be read without recomputing node_1.
+    let reader = buck
+        .audit(&["providers", "-p", "MyInfo", "//lru:read_node_1"])
+        .await?;
+    assert!(reader.stdout.contains("value=1000"), "{}", reader.stdout);
+    assert_eq!(reader.invocation_record()?["analysis_count"], 1);
+
+    // Explicit eviction still drops the whole backed set under the LRU policy.
+    buck.debug(&["hydration", "evict"]).await?;
+    assert_eq!(backed_count(buck).await?, 0);
+    let restored = buck.audit(&refresh).await?;
+    assert_eq!(restored.stdout, hot.stdout);
+    assert!(paged_in_count_for_key_type(&restored, "AnalysisKey")? >= 15);
+    assert_eq!(restored.invocation_record()?["analysis_count"], 0);
+    Ok(())
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Result<()> {
     hydration_settings(buck, &[])?;
     // Values read back from storage stay resident, backed by their rows, and
-    // `buck2 debug hydration evict`, what memory pressure triggers, drops them
-    // without a write.
+    // `buck2 debug hydration evict` drops them without a write.
     // Read-back values are backed only under `once_per_value`; idle page-out is
     // off so the page-outs below are the explicit ones.
     hydration_settings(
@@ -408,6 +601,13 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     let result = build(buck).await?;
     let read_back = paged_in_count(&result)?;
     assert!(read_back > 0);
+    assert_eq!(backed_count(buck).await?, read_back);
+    assert_eq!(paged_out_count(buck).await?, paged_out - read_back);
+
+    buck.debug(&["hydration", "evict", "--lru"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("LRU eviction requires access tracking");
     assert_eq!(backed_count(buck).await?, read_back);
     assert_eq!(paged_out_count(buck).await?, paged_out - read_back);
 
@@ -435,11 +635,10 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
         read_back,
         "evicted values are read back"
     );
-    assert_eq!(
-        page_out_summaries(buck).await?,
-        Vec::<Value>::new(),
-        "a command that neither evicts nor pages out logs no row"
-    );
+    // It neither evicts nor pages out, but it paged values in, so it logs a row too.
+    let rows = page_out_summaries(buck).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(count(&rows[0]["command_page_in_count"])?, read_back);
     Ok(())
 }
 
@@ -494,13 +693,14 @@ async fn test_failed_demand_page_in_recomputes_without_restart(buck: &Buck) -> a
     Ok(())
 }
 
-/// Whether `path` matches `pagable.*.db`.
+/// Whether `path` names a shard's value file, `pagable.<shard>.db`, and not its key file,
+/// `pagable.<shard>.keys.db`.
 fn is_pagable_db(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("pagable."))
         .and_then(|rest| rest.strip_suffix(".db"))
-        .is_some()
+        .is_some_and(|shard| shard.parse::<usize>().is_ok())
 }
 
 #[buck_test(
@@ -788,6 +988,69 @@ async fn test_idle_page_out_disabled_after_error(buck: &Buck) -> anyhow::Result<
     Ok(())
 }
 
+/// Whether a daemon that does not page on a remote volume pages, by the idle page-out the cold
+/// build schedules or does not.
+async fn page_out_started_not_paging_on_a_remote_volume(buck: &Buck) -> anyhow::Result<Value> {
+    hydration_settings(buck, &[("page_on_remote_volume", Bool(false))])?;
+    write_src(buck, "content-0\n")?;
+    let result = build(buck).await?;
+    assert_eq!(output(&result)?, "content-0\n");
+    page_out_started(&result)
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_xlarge_bm")],
+)]
+async fn test_pages_on_a_local_volume(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_STARTED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_medium_rv_largedisk")],
+)]
+async fn test_does_not_page_on_a_remote_volume(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_DISABLED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "")],
+)]
+async fn test_pages_without_a_fog_template(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_STARTED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_medium_rv_largedisk")],
+)]
+async fn test_pages_on_a_remote_volume_when_set_to(buck: &Buck) -> anyhow::Result<()> {
+    // The fixture turns `page_on_remote_volume` on.
+    hydration_settings(buck, &[])?;
+    write_src(buck, "content-0\n")?;
+    let result = build(buck).await?;
+    assert_eq!(page_out_started(&result)?, PAGE_OUT_STARTED_STARTED);
+    Ok(())
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_page_out_triggered_only_when_values_computed(buck: &Buck) -> anyhow::Result<()> {
     hydration_settings(buck, &[])?;
@@ -1017,6 +1280,51 @@ async fn test_data_key_io_in_invocation_record(buck: &Buck) -> anyhow::Result<()
 }
 
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_page_in_reaches_page_outs_without_a_page_out(buck: &Buck) -> anyhow::Result<()> {
+    // With idle page-out off, no command starts a page-out, and none here evicts.
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    write_src(buck, "content-0\n")?;
+    build(buck).await?;
+    assert_eq!(page_out_summaries(buck).await?, Vec::<Value>::new());
+    page_out(buck).await?;
+
+    let rebuild = build(buck).await?;
+    let rows = page_out_summaries(buck).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    let record = rebuild.invocation_record()?;
+    assert!(count(&row["command_page_in_count"])? > 0, "{row}");
+    for (column, field) in [
+        ("command_page_in_count", "page_in_count"),
+        ("command_page_in_fetch_us", "page_in_fetch_us"),
+        ("command_page_in_deser_us", "page_in_deser_us"),
+    ] {
+        assert_eq!(
+            count(&row[column])?,
+            count_or_zero(&record[field])?,
+            "{column}"
+        );
+    }
+    let restored: i64 = record["page_in_by_key_type"]
+        .as_object()
+        .context("no page-in by key type")?
+        .values()
+        .map(|stats| stats["restored_bytes"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        row["command_page_in_restored_bytes"].as_i64(),
+        Some(restored)
+    );
+    assert_eq!(count_or_zero(&row["command_evictions"])?, 0);
+    assert_eq!(count_or_zero(&row["paged_out_count"])?, 0);
+
+    // Everything is resident again: a command that pages nothing in gets no row.
+    build(buck).await?;
+    assert_eq!(page_out_summaries(buck).await?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_page_out_command_reports_summary(buck: &Buck) -> anyhow::Result<()> {
     // The manual page-out reports the same `PageOutSummary` the idle one logs.
     // Idle page-out is off: a value is paged out at most once per daemon, so an
@@ -1207,5 +1515,45 @@ async fn test_cached_build_metadata_skips_configured_graph(buck: &Buck) -> anyho
     )
     .await?;
     assert_eq!(responses[0][0]["target_rule_type_name"], "analysis_node");
+    Ok(())
+}
+
+/// The commands that a release build trains its PGO profile with, as
+/// `_run_training_workload` in `fbcode/buck2/deploy/pgo.py` issues them. A release build fails
+/// when one of them stops working, and only after the change that broke it has landed; this
+/// fails first. Change both together.
+#[buck_test(data_dir = "paging")]
+async fn test_pgo_training_workload(buck: &Buck) -> anyhow::Result<()> {
+    const SETTINGS: [&str; 2] = [
+        "--setting=hydration.enable_paging=true",
+        "--setting=hydration.page_out_on_idle=false",
+    ];
+    const CLIENT_METADATA: &str = "--client-metadata=id=buck2_pgo_training";
+    const COMMON: [&str; 3] = ["-v0", "--console=none", CLIENT_METADATA];
+    async fn daemon_pid(buck: &Buck) -> anyhow::Result<u64> {
+        let status: Value = serde_json::from_str(&buck.status(&SETTINGS).await?.stdout)?;
+        count(&status["process_info"]["pid"])
+    }
+
+    buck.audit(
+        &[
+            &["providers", "--quiet", "//:mysrcrule"][..],
+            &SETTINGS,
+            &COMMON,
+        ]
+        .concat(),
+    )
+    .await?;
+    let daemon = daemon_pid(buck).await?;
+    buck.build(&[&["-M", "none", "//:mysrcrule"][..], &SETTINGS, &COMMON].concat())
+        .await?;
+    for step in ["page-out", "evict", "page-in"] {
+        buck.debug(&[&["hydration", step][..], &SETTINGS, &[CLIENT_METADATA]].concat())
+            .await?;
+    }
+    buck.debug(&[&["flush-pgo-profile"][..], &SETTINGS, &[CLIENT_METADATA]].concat())
+        .await?;
+    // The profile is the daemon's counters: every command has to reach the same daemon.
+    assert_eq!(daemon, daemon_pid(buck).await?);
     Ok(())
 }

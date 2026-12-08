@@ -20,6 +20,7 @@ use std::mem;
 use std::mem::MaybeUninit;
 
 use dupe::Dupe;
+use starlark_syntax::ErrorKind;
 use starlark_syntax::eval_exception::EvalException;
 use starlark_syntax::frame::Frame;
 use starlark_syntax::internal_error;
@@ -105,8 +106,6 @@ enum EvaluatorError {
     ZeroCallstackSize,
     #[error("Evaluation cancelled")]
     Cancelled,
-    #[error("Max heap size is already set")]
-    HeapSizeAlreadySet,
     #[error("Max heap size cannot be zero")]
     ZeroHeapSize,
     #[error(
@@ -115,8 +114,6 @@ This error is usually emitted some time after the limit is actually exceeded, so
 be informative."
     )]
     HeapLimitExceeded(usize),
-    #[error("Max tick count is already set")]
-    TickLimitAlreadySet,
     #[error("Max tick count cannot be zero")]
     ZeroTickLimit,
     #[error("Execution duration limit of {0} ticks has been exceeded")]
@@ -971,9 +968,11 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
         Ok(())
     }
 
-    /// Sets maximum size of the starlark heap in bytes.
+    /// Sets maximum size of the starlark heap in bytes. The size is of what is in use on the
+    /// heap, as opposed to the memory that the heap holds to allocate from.
     ///
-    /// Evaluation will fail with an error after the limit is exceeded.
+    /// Evaluation will fail with an error after the limit is exceeded. The limit can be replaced,
+    /// including by a native function while evaluation is running.
     ///
     /// Putting aside that starlark-rust should in general not be considered secure against truly
     /// malicious code, this check in particular is best-effort and should absolutely not be treated
@@ -1006,11 +1005,15 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
         if heap_size == 0 {
             return Err(EvaluatorError::ZeroHeapSize.into());
         }
-        if self.max_heap_size.is_some() {
-            return Err(EvaluatorError::HeapSizeAlreadySet.into());
-        }
         self.max_heap_size = Some(heap_size);
         Ok(())
+    }
+
+    /// The heap size that `set_max_heap_size` limits: what was in use at its peak on the heap
+    /// that evaluation allocates on, plus what is in use on the module's frozen heap.
+    #[inline]
+    pub fn get_peak_heap_size(&self) -> usize {
+        self.heap().peak_allocated_bytes() + self.module_env.frozen_heap_used_bytes()
     }
 
     /// Check if the heap size limit has been exceeded
@@ -1020,12 +1023,11 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
     pub fn check_heap_size_limit(&mut self) -> Option<ResourceCheckResult> {
         let limit = self.max_heap_size?;
 
-        let current =
-            self.heap().peak_allocated_bytes() + self.module_env.frozen_heap_allocated_bytes();
+        let current = self.get_peak_heap_size();
 
         if current > limit {
-            Some(ResourceCheckResult::Exceeded(crate::Error::new_other(
-                EvaluatorError::HeapLimitExceeded(limit),
+            Some(ResourceCheckResult::Exceeded(crate::Error::new_kind(
+                ErrorKind::HeapLimitExceeded(EvaluatorError::HeapLimitExceeded(limit).into()),
             )))
         } else if current > (limit / 2) {
             Some(ResourceCheckResult::Warn {
@@ -1039,7 +1041,8 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
 
     /// Set a limit on the tick count of this starlark evaluation.
     ///
-    /// Evaluation will fail with an error after the limit is exceeded.
+    /// Evaluation will fail with an error after the limit is exceeded. The limit can be replaced,
+    /// including by a native function while evaluation is running.
     ///
     /// Appropriate values for this parameter can be found by running representative evaluations and
     /// inspecting `get_total_tick_count` at the end.
@@ -1063,9 +1066,6 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
         if tick_count == 0 {
             return Err(EvaluatorError::ZeroTickLimit.into());
         }
-        if self.max_tick_count.is_some() {
-            return Err(EvaluatorError::TickLimitAlreadySet.into());
-        }
         self.max_tick_count = Some(tick_count);
         Ok(())
     }
@@ -1079,8 +1079,8 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
         let current = self.get_total_tick_count();
 
         if current > limit {
-            Some(ResourceCheckResult::Exceeded(crate::Error::new_other(
-                EvaluatorError::TickLimitExceeded(limit),
+            Some(ResourceCheckResult::Exceeded(crate::Error::new_kind(
+                ErrorKind::TickLimitExceeded(EvaluatorError::TickLimitExceeded(limit).into()),
             )))
         } else if current > (limit / 2) {
             Some(ResourceCheckResult::Warn {
@@ -1235,11 +1235,29 @@ pub(crate) fn before_stmt(
 
 #[cfg(test)]
 mod tests {
+    use starlark_derive::starlark_module;
+    use starlark_syntax::ErrorKind;
+
+    use crate as starlark;
     use crate::environment::Globals;
+    use crate::environment::GlobalsBuilder;
     use crate::environment::Module;
     use crate::eval::Evaluator;
     use crate::syntax::AstModule;
     use crate::syntax::Dialect;
+    use crate::values::layout::heap::name::StarlarkTestHeapName;
+    use crate::values::none::NoneType;
+
+    const ALLOCATE: &str =
+        "def allocate():\n    x = [str(i) * 100 for i in range(10000)]\nallocate()";
+
+    #[starlark_module]
+    fn raise_heap_limit(builder: &mut GlobalsBuilder) {
+        fn raise_heap_limit(eval: &mut Evaluator) -> anyhow::Result<NoneType> {
+            eval.set_max_heap_size(1 << 30)?;
+            Ok(NoneType)
+        }
+    }
 
     #[test]
     fn test_heap_memory_limit() -> crate::Result<()> {
@@ -1263,18 +1281,64 @@ mod tests {
             let ast = AstModule::parse(
                 "test.bzl",
                 // Allocate many strings to exceed heap limit
-                "def allocate():\n    x = [str(i) * 100 for i in range(10000)]\nallocate()"
-                    .to_owned(),
+                ALLOCATE.to_owned(),
                 &Dialect::Standard,
             )
             .unwrap();
-            let err = eval.eval_module(ast, &globals);
+            let err = eval.eval_module(ast, &globals).unwrap_err();
+            assert!(
+                matches!(err.kind(), ErrorKind::HeapLimitExceeded(_)),
+                "{err:#?}"
+            );
 
-            let expected = "Heap memory limit";
-            let err_msg = format!("{err:#?}");
-            if !err_msg.contains(expected) {
-                panic!("Error:\n{err:#?}\nExpected:\n{expected:?}")
+            Ok(())
+        })
+    }
+
+    /// The limit is on what a heap has in use. The memory that it holds for that comes in
+    /// chunks, and the chunk of a frozen heap can be a big one that an earlier heap on the
+    /// thread left behind.
+    #[test]
+    fn test_heap_memory_limit_counts_bytes_in_use() -> crate::Result<()> {
+        fn eval_module<'v>(
+            module: &Module<'v>,
+            content: &str,
+            limit: Option<usize>,
+        ) -> crate::Result<()> {
+            let mut eval = Evaluator::new(module);
+            if let Some(limit) = limit {
+                eval.set_max_heap_size(limit).unwrap();
             }
+            let ast = AstModule::parse("test.bzl", content.to_owned(), &Dialect::Standard).unwrap();
+            eval.eval_module(ast, &Globals::standard())?;
+            Ok(())
+        }
+
+        Module::with_temp_heap(|module| {
+            eval_module(&module, "x = [1] * (1 << 20)", None)?;
+            module
+                .freeze_named(StarlarkTestHeapName::frozen_heap_name())
+                .unwrap();
+            crate::Result::Ok(())
+        })?;
+
+        Module::with_temp_heap(|module| eval_module(&module, "x = 1 + 1", Some(100000)))
+    }
+
+    #[test]
+    fn test_heap_memory_limit_replaced_during_evaluation() -> crate::Result<()> {
+        let globals = GlobalsBuilder::standard().with(raise_heap_limit).build();
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            eval.set_max_heap_size(10000).unwrap();
+
+            let ast = AstModule::parse(
+                "test.bzl",
+                format!("raise_heap_limit()\n{ALLOCATE}"),
+                &Dialect::Standard,
+            )
+            .unwrap();
+            eval.eval_module(ast, &globals)?;
 
             Ok(())
         })
@@ -1306,13 +1370,14 @@ mod tests {
                 &Dialect::Standard,
             )
             .unwrap();
-            let err = eval.eval_module(ast, &globals);
-
-            let expected = "ticks has been exceeded";
-            let err_msg = format!("{err:#?}");
-            if !err_msg.contains(expected) {
-                panic!("Error:\n{err:#?}\nExpected:\n{expected:?}")
-            }
+            let err = eval.eval_module(ast, &globals).unwrap_err();
+            assert!(
+                matches!(err.kind(), ErrorKind::TickLimitExceeded(_)),
+                "{err:#?}"
+            );
+            // The error says where evaluation was when it went over.
+            assert_eq!(err.span().unwrap().to_string(), "test.bzl:2:5-4:1");
+            assert!(!err.call_stack().is_empty());
 
             Ok(())
         })

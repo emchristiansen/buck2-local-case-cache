@@ -18,9 +18,10 @@
 //! Automatic page-out is enabled with `hydration.page_out_on_idle = true`. When
 //! enabled, a finishing command schedules a background task (see
 //! [`spawn_page_out_on_idle`]) that waits for DICE to go idle and then pages out
-//! to reclaim memory — but only when there is something to page out and there is
-//! disk headroom (see [`should_page_out_decision`], configurable via
-//! `hydration.page_out_min_free_disk_gb` / [`PageOutThresholds`]).
+//! when there are write candidates and disk headroom (see [`should_page_out_decision`],
+//! configurable via `hydration.page_out_min_free_disk_gb` / [`PageOutThresholds`]).
+//! With `on_idle_lru`, the same task then reclaims cold backed values. Reclaim can
+//! also run alone, without write candidates or disk headroom.
 //!
 //! Concurrency: automatic page-out deliberately does *not* take the DICE
 //! exclusivity lock the explicit command uses, so it never blocks an incoming
@@ -30,7 +31,10 @@
 //! DICE state thread back to real work. The read-only `status` command does not
 //! cancel it — with `--wait` it instead blocks until the page-out finishes. A
 //! partially paged-out graph is valid — paged-out values hydrate back on demand.
+//! Evicting the tenant generation that a page-out runs for cancels it too, without
+//! waiting for it: the page-out holds the generation's engine and not its disk lease.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Weak;
@@ -39,6 +43,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use buck2_common::liveliness_observer::LivelinessObserverSync;
 use buck2_common::memory;
 use buck2_core::buck2_env;
 use buck2_core::soft_error_or_panic;
@@ -48,12 +53,14 @@ use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::with_dispatcher_async;
 use buck2_events::metadata;
 use buck2_hash::IntentionallyStdHashMap;
-use buck2_server_ctx::concurrency::ConcurrencyHandler;
 use buck2_util::process_stats::process_stats;
 use dice::Dice;
+use dice::EvictionPolicy;
 use dice::EvictionSnapshot;
+use dice::EvictionStrategy;
 use dice::PagableNodeCounts;
 use dice::PageOutCancel;
+use dice::ReclaimOptions;
 use dice::StorageIoSnapshot;
 use dupe::Dupe;
 use parking_lot::Mutex;
@@ -63,6 +70,7 @@ use tokio::sync::Notify;
 use tokio::sync::watch;
 
 use crate::active_commands::is_only_active_command;
+use crate::daemon::state::DropOnOwnThread;
 use crate::daemon::state::TenantState;
 use crate::jemalloc_stats::get_allocator_stats;
 
@@ -111,6 +119,10 @@ impl PagingManager {
         &self,
         counts: &PagableNodeCounts,
         page_out_started: buck2_data::PageOutStarted,
+        dice_page_in_by_key_type: IntentionallyStdHashMap<
+            String,
+            buck2_data::DicePageInKeyTypeStats,
+        >,
     ) -> buck2_data::PagingSummary {
         let dice = self.tenant.dice_manager.unsafe_dice();
         // The delta is this command's work, matching the `page_in_*` fields beside
@@ -120,10 +132,7 @@ impl PagingManager {
         let delta = cumulative.map(|c| c.since(self.data_key_io_baseline.unwrap_or(c)));
         let evictions = self.command_evictions();
         buck2_data::PagingSummary {
-            dice_page_in_by_key_type: compute_page_in_delta(
-                &self.page_in_baseline,
-                &page_in_proto_map(&self.tenant),
-            ),
+            dice_page_in_by_key_type,
             paging_db_size_bytes: measured_db_size_bytes(dice.paging_db_size_bytes()),
             resident_node_count: Some(counts.resident as u64),
             paged_out_node_count: Some(counts.paged_out as u64),
@@ -162,7 +171,9 @@ impl PagingManager {
 
     /// Called at command end: schedule a background idle page-out (if
     /// `triggers_idle_page_out`) and emit this command's paging telemetry. A command that evicted
-    /// always gets a `buck2_page_outs` row: the idle page-out's if one started, else its own.
+    /// or paged values in gets a `buck2_page_outs` row: the idle page-out's if one started, else
+    /// its own. The exception is a started page-out whose tenant is evicted before DICE goes
+    /// idle: it logs no row.
     pub(crate) async fn maybe_trigger_page_out_on_idle(
         &self,
         dispatcher: &EventDispatcher,
@@ -182,32 +193,36 @@ impl PagingManager {
             self.total_disk_space_bytes,
         );
         let command_evictions = self.command_evictions();
+        let page_in_by_key_type =
+            compute_page_in_delta(&self.page_in_baseline, &page_in_proto_map(&self.tenant));
+        let command_page_in = page_in_total(&page_in_by_key_type);
         let page_out_started = if triggers_idle_page_out {
             spawn_page_out_on_idle(
                 self.page_out_on_idle,
-                self.tenant.dupe(),
+                &self.tenant,
                 dispatcher.dupe(),
                 free_disk_bytes,
-                counts.candidates,
+                &counts,
                 command_evictions,
+                command_page_in,
             )
             .await
         } else {
             buck2_data::PageOutStarted::CommandOptedOut
         };
         if page_out_started != buck2_data::PageOutStarted::Started
-            && let Some(evictions) = command_evictions
-            && evictions.evictions > 0
+            && (command_evictions.is_some_and(|e| e.evictions > 0) || command_page_in.count > 0)
         {
-            dispatcher.instant_event(eviction_only_page_out_summary(
+            dispatcher.instant_event(command_only_page_out_summary(
                 self.tenant.dice_manager.unsafe_dice(),
                 dispatcher,
                 page_out_started,
-                evictions,
+                command_evictions,
+                command_page_in,
                 counts.backed_bytes,
             ));
         }
-        dispatcher.instant_event(self.summary(&counts, page_out_started));
+        dispatcher.instant_event(self.summary(&counts, page_out_started, page_in_by_key_type));
     }
 }
 
@@ -271,6 +286,21 @@ fn page_in_proto_map(
         .collect()
 }
 
+/// The sum over the key types.
+fn page_in_total(
+    by_key_type: &IntentionallyStdHashMap<String, buck2_data::DicePageInKeyTypeStats>,
+) -> buck2_data::DicePageInKeyTypeStats {
+    let mut total = buck2_data::DicePageInKeyTypeStats::default();
+    for stats in by_key_type.values() {
+        total.count += stats.count;
+        total.fetch_us += stats.fetch_us;
+        total.deser_us += stats.deser_us;
+        total.bytes += stats.bytes;
+        total.restored_bytes += stats.restored_bytes;
+    }
+    total
+}
+
 /// Per-key-type delta of the cumulative page-in counters between the command's
 /// start (`baseline`) and now (`current`).
 fn compute_page_in_delta(
@@ -297,25 +327,64 @@ fn compute_page_in_delta(
         .collect()
 }
 
-/// Page DICE node values out to the configured on-disk storage, then return the
-/// freed memory to the OS. `cancelled` lets automatic idle page-out stop promptly
-/// when a command arrives; pass `|| false` for an uninterruptible page-out.
-pub(crate) async fn page_out(
+/// Work performed under one idle guard and one measurement/purge window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PagingWork {
+    PageOut,
+    Reclaim,
+    PageOutAndReclaim,
+}
+
+impl PagingWork {
+    fn on_idle(
+        policy: Option<EvictionPolicy>,
+        counts: &PagableNodeCounts,
+        write_blocked: Option<buck2_data::PageOutStarted>,
+    ) -> Result<Option<Self>, buck2_data::PageOutStarted> {
+        let lru = policy == Some(EvictionPolicy::OnIdle(EvictionStrategy::Lru));
+        if write_blocked.is_none() && counts.candidates > 0 {
+            return Ok(Some(if lru {
+                Self::PageOutAndReclaim
+            } else {
+                Self::PageOut
+            }));
+        }
+        // Committed backing needs no new writes, so reclaim can run without disk
+        // headroom or fresh serialization candidates.
+        if lru && counts.backed > 0 {
+            return Ok(Some(Self::Reclaim));
+        }
+        match write_blocked {
+            Some(reason) => Err(reason),
+            None => Ok(None),
+        }
+    }
+}
+
+async fn run_paging(
     dice: &Arc<Dice>,
     cancelled: PageOutCancel,
+    work: PagingWork,
 ) -> buck2_error::Result<()> {
-    if buck2_env!("BUCK2_TEST_FAIL_PAGE_OUT", bool, applicability = testing).unwrap() {
-        return Err(buck2_error::buck2_error!(
-            ErrorTag::TestOnly,
-            "Injected page-out failure (BUCK2_TEST_FAIL_PAGE_OUT)"
-        ));
+    if matches!(work, PagingWork::PageOut | PagingWork::PageOutAndReclaim) {
+        if buck2_env!("BUCK2_TEST_FAIL_PAGE_OUT", bool, applicability = testing).unwrap() {
+            return Err(buck2_error::buck2_error!(
+                ErrorTag::TestOnly,
+                "Injected page-out failure (BUCK2_TEST_FAIL_PAGE_OUT)"
+            ));
+        }
+        dice.page_out_cancellable(cancelled)
+            .await
+            .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))?;
     }
-    dice.page_out_cancellable(cancelled)
-        .await
-        .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))?;
+    if matches!(work, PagingWork::Reclaim | PagingWork::PageOutAndReclaim) {
+        let evicted = dice.reclaim(ReclaimOptions::default(), cancelled).await;
+        if work == PagingWork::Reclaim && evicted == 0 {
+            return Ok(());
+        }
+    }
 
-    // Waiting for metrics drains the DICE state queue, ensuring evictions have
-    // processed before we purge.
+    // Drain queued state changes before returning freed memory to the OS.
     let _ = dice.metrics();
     memory::purge_jemalloc()?;
     Ok(())
@@ -373,7 +442,8 @@ pub(crate) async fn wait_for_idle_page_out() {
 
 /// Cancel the in-progress idle page-out, if any. Called when a command that
 /// contends for the graph starts (from `run_streaming`, gated by
-/// `triggers_idle_page_out`), and by the manual page-out / page-in subcommands.
+/// `triggers_idle_page_out`), by the manual page-out / page-in subcommands, and by
+/// the page-out itself when its tenant generation is evicted.
 pub(crate) fn cancel_active_page_out() {
     let _ = PAGE_OUT.compare_exchange(RUNNING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
 }
@@ -423,11 +493,12 @@ pub(crate) struct PageOutThresholds {
 /// finish still sees itself as the sole active command, so only it starts one.
 pub(crate) async fn spawn_page_out_on_idle(
     thresholds: Option<PageOutThresholds>,
-    tenant: Arc<TenantState>,
+    tenant: &TenantState,
     dispatcher: EventDispatcher,
     free_disk_bytes: Option<u64>,
-    pagable_candidates: usize,
+    counts: &PagableNodeCounts,
     command_evictions: Option<EvictionSnapshot>,
+    command_page_in: buck2_data::DicePageInKeyTypeStats,
 ) -> buck2_data::PageOutStarted {
     use buck2_data::PageOutStarted;
 
@@ -443,9 +514,14 @@ pub(crate) async fn spawn_page_out_on_idle(
         return PageOutStarted::OtherCommandsActive;
     }
 
-    if let Some(reason) = should_page_out_decision(free_disk_bytes, thresholds) {
-        return reason;
-    }
+    let work = match PagingWork::on_idle(
+        tenant.dice_manager.unsafe_dice().eviction_policy(),
+        counts,
+        should_page_out_decision(free_disk_bytes, thresholds),
+    ) {
+        Ok(work) => work,
+        Err(reason) => return reason,
+    };
 
     let Some(guard) = PageOutGuard::acquire() else {
         return PageOutStarted::AlreadyRunning;
@@ -457,18 +533,26 @@ pub(crate) async fn spawn_page_out_on_idle(
     if !is_only_active_command(dispatcher.trace_id()) {
         return PageOutStarted::OtherCommandsActive;
     }
-    if pagable_candidates == 0 {
+    let Some(work) = work else {
         return PageOutStarted::NothingToPageOut;
-    }
+    };
 
     let context_dispatcher = dispatcher.clone();
+    // The page-out takes the engine and not the tenant: evicting the tenant waits for
+    // everything that holds it, and a page-out is too slow to stop to be waited for. An
+    // evicted tenant's engine may then go with the page-out's reference, which is too much
+    // to free on one of the runtime's threads.
+    let dice_manager = DropOnOwnThread::new(tenant.dice_manager.dupe());
+    let generation = tenant.cancellation.observer();
     tokio::spawn(with_dispatcher_async(context_dispatcher, async move {
-        let _tenant = tenant;
+        let _guard = guard;
         if let Err(e) = page_out_on_idle(
-            guard,
-            _tenant.dice_manager.dupe(),
+            dice_manager.unsafe_dice(),
             dispatcher,
             command_evictions,
+            command_page_in,
+            work,
+            generation,
         )
         .await
         {
@@ -510,24 +594,43 @@ fn should_page_out_decision(
     }
 }
 
+/// `generation` is the liveness of the tenant generation that `dice` serves. Once the
+/// generation is evicted the paging is cancelled, and this returns when it has stopped.
 async fn page_out_on_idle(
-    _guard: PageOutGuard,
-    dice_manager: Arc<ConcurrencyHandler>,
+    dice: &Arc<Dice>,
     dispatcher: EventDispatcher,
     command_evictions: Option<EvictionSnapshot>,
+    command_page_in: buck2_data::DicePageInKeyTypeStats,
+    work: PagingWork,
+    generation: Arc<dyn LivelinessObserverSync>,
 ) -> buck2_error::Result<()> {
-    let dice = dice_manager.unsafe_dice().dupe();
+    let evicted = generation.while_alive();
+    tokio::pin!(evicted);
 
     // Let the residual DICE tasks from the command that triggered this page-out
     // drain first.
-    dice.wait_for_idle().await;
+    tokio::select! {
+        () = dice.wait_for_idle() => {}
+        () = &mut evicted => return Ok(()),
+    }
 
-    // A command may have arrived (and cancelled us) while we waited for idle. That's
-    // rare, so don't check here — `page_out` observes the flag and stops promptly.
-    tracing::info!("Daemon is idle; paging DICE out to reclaim memory");
-    let (result, mut summary) = page_out_measured(&dice, page_out_cancelled, &dispatcher).await;
+    // Both writing and reclaim observe cancellation if a command arrived while
+    // residual work was draining. Neither step takes the command exclusivity lock.
+    tracing::info!(?work, "Daemon is idle; paging DICE to reclaim memory");
+    let paging = paging_measured(dice, page_out_cancelled, &dispatcher, work);
+    tokio::pin!(paging);
+    let (result, mut summary) = tokio::select! {
+        finished = &mut paging => finished,
+        () = &mut evicted => {
+            // Stopped as a starting command stops it, not dropped: the paging has to
+            // drain what it queued before the storage it writes to can go away.
+            cancel_active_page_out();
+            paging.await
+        }
+    };
     summary.page_out_started = Some(buck2_data::PageOutStarted::Started as i32);
     set_command_evictions(&mut summary, command_evictions);
+    set_command_page_in(&mut summary, command_page_in);
     if result.is_err() {
         // Set before this function returns (dropping the single-flight guard) so a
         // `status --wait` that unblocks on guard release already sees the flag.
@@ -552,6 +655,15 @@ pub(crate) async fn page_out_measured(
     cancelled: PageOutCancel,
     dispatcher: &EventDispatcher,
 ) -> (buck2_error::Result<()>, buck2_data::PageOutSummary) {
+    paging_measured(dice, cancelled, dispatcher, PagingWork::PageOut).await
+}
+
+async fn paging_measured(
+    dice: &Arc<Dice>,
+    cancelled: PageOutCancel,
+    dispatcher: &EventDispatcher,
+    work: PagingWork,
+) -> (buck2_error::Result<()>, buck2_data::PageOutSummary) {
     let (resident_bytes_before, allocated_bytes_before, db_size_bytes_before) =
         page_out_memory_snapshot(dice);
     let io_before = dice.storage_io_metrics();
@@ -559,7 +671,7 @@ pub(crate) async fn page_out_measured(
     let nodes_before = dice.paged_out_node_total();
     let evictions_before = dice.eviction_metrics();
     let start = Instant::now();
-    let result = page_out(dice, cancelled).await;
+    let result = run_paging(dice, cancelled, work).await;
     let duration_ms = (Instant::now() - start).as_millis() as u64;
     let (resident_bytes_after, allocated_bytes_after, db_size_bytes_after) =
         page_out_memory_snapshot(dice);
@@ -587,7 +699,7 @@ pub(crate) async fn page_out_measured(
         Ok(()) => None,
         Err(e) => Some(e.into()),
     };
-    // Read after `page_out` has drained the state queue, so every eviction it
+    // Read after `run_paging` has drained the state queue, so every eviction it
     // queued has been applied. A daemon-lifetime total, so differenced like the
     // memory counters beside it.
     let paged_out_count = dice
@@ -616,6 +728,7 @@ pub(crate) async fn page_out_measured(
         data_key_bytes_out: io_delta.map(|d| d.bytes_out),
         data_keys_in: io_delta.map(|d| d.data_keys_in),
         data_key_bytes_in: io_delta.map(|d| d.bytes_in),
+        data_keys_discarded: io_delta.map(|d| d.data_keys_discarded),
         daemon_memory_offloaded_bytes: memory.map(|m| m.bytes_offloaded),
         daemon_memory_restored_bytes: memory.map(|m| m.bytes_restored),
         memory_offloaded_bytes: memory_delta.map(|d| d.bytes_offloaded),
@@ -633,18 +746,23 @@ pub(crate) async fn page_out_measured(
         command_evictions: None,
         command_evicted_count: None,
         command_evicted_bytes: None,
+        command_page_in_count: None,
+        command_page_in_fetch_us: None,
+        command_page_in_deser_us: None,
+        command_page_in_restored_bytes: None,
     };
     (result, summary)
 }
 
-/// The `buck2_page_outs` row for a command that evicted backed values but started no idle
-/// page-out, so that every command's evictions reach the table. `page_out_started` says why no
-/// page-out ran; the page-out fields are left unset.
-fn eviction_only_page_out_summary(
+/// The `buck2_page_outs` row for a command that evicted backed values or paged values in but
+/// started no idle page-out, so that its evictions and page-ins reach the table.
+/// `page_out_started` says why no page-out ran; the page-out fields are left unset.
+fn command_only_page_out_summary(
     dice: &Arc<Dice>,
     dispatcher: &EventDispatcher,
     page_out_started: buck2_data::PageOutStarted,
-    command_evictions: EvictionSnapshot,
+    command_evictions: Option<EvictionSnapshot>,
+    command_page_in: buck2_data::DicePageInKeyTypeStats,
     evictable_bytes: u64,
 ) -> buck2_data::PageOutSummary {
     let daemon = dice.eviction_metrics();
@@ -658,7 +776,8 @@ fn eviction_only_page_out_summary(
         page_out_started: Some(page_out_started as i32),
         ..Default::default()
     };
-    set_command_evictions(&mut summary, Some(command_evictions));
+    set_command_evictions(&mut summary, command_evictions);
+    set_command_page_in(&mut summary, command_page_in);
     summary
 }
 
@@ -671,7 +790,17 @@ fn set_command_evictions(
     summary.command_evicted_bytes = command_evictions.and_then(|e| e.bytes_evicted);
 }
 
-/// Limits a tenant's memory-pressure evictions to one per command. While a command runs, an onset
+fn set_command_page_in(
+    summary: &mut buck2_data::PageOutSummary,
+    command_page_in: buck2_data::DicePageInKeyTypeStats,
+) {
+    summary.command_page_in_count = Some(command_page_in.count);
+    summary.command_page_in_fetch_us = Some(command_page_in.fetch_us);
+    summary.command_page_in_deser_us = Some(command_page_in.deser_us);
+    summary.command_page_in_restored_bytes = Some(command_page_in.restored_bytes);
+}
+
+/// Limits an engine's memory-pressure evictions to one per command. While a command runs, an onset
 /// evicts only if no eviction has run since the most recent command started. With no command
 /// running, every onset evicts.
 #[derive(Default)]
@@ -716,10 +845,9 @@ impl Drop for EvictionGateCommand {
     }
 }
 
-/// Evicts an engine's backed DICE values, those a row already holds, when resource control starts
-/// seeing memory pressure (the default `hydration.eviction_policy`, `on_memory_pressure`, under
-/// which a page-out evicts nothing and these are the only evictions), at most once per command
-/// (see [`EvictionGate`]). Only the onset triggers it. Ends with the engine or the tracker.
+/// Applies the engine's configured eviction policy at each memory-pressure onset, subject to
+/// [`EvictionGate`]. An idle engine can evict again on a later onset; active commands allow only
+/// one sweep since the most recent command started. Ends with the engine or the tracker.
 pub(crate) fn spawn_evict_on_memory_pressure(
     dice: Weak<Dice>,
     gate: Arc<EvictionGate>,
@@ -737,7 +865,7 @@ pub(crate) fn spawn_evict_on_memory_pressure(
                 tracing::debug!("Skipping eviction: this command has already evicted once");
                 continue;
             }
-            evict_backed_measured(&dice).await;
+            measure_eviction(&dice, dice.evict_backed_on_memory_pressure()).await;
         }
     });
 }
@@ -745,17 +873,38 @@ pub(crate) fn spawn_evict_on_memory_pressure(
 /// Evicts backed values and returns the freed memory to the OS, logging what it moved. Returns
 /// how many values were evicted.
 pub(crate) async fn evict_backed_measured(dice: &Arc<Dice>) -> u64 {
+    measure_eviction(dice, dice.evict_backed()).await
+}
+
+pub(crate) async fn evict_lru_measured(dice: &Arc<Dice>) -> buck2_error::Result<u64> {
+    if !dice
+        .eviction_policy()
+        .is_some_and(|policy| policy.strategy() == EvictionStrategy::Lru)
+    {
+        return Err(buck2_error::buck2_error!(
+            ErrorTag::Input,
+            "LRU eviction requires access tracking. Enable \
+             hydration.eviction_policy=on_idle_lru or on_memory_pressure_lru \
+             before building the graph."
+        ));
+    }
+    Ok(measure_eviction(dice, dice.reclaim(ReclaimOptions::default(), || false)).await)
+}
+
+async fn measure_eviction(dice: &Arc<Dice>, eviction: impl Future<Output = u64>) -> u64 {
     let (resident_before, allocated_before, _) = page_out_memory_snapshot(dice);
     let start = Instant::now();
-    let evicted = dice.evict_backed().await;
+    let evicted = eviction.await;
+    let eviction_us = (Instant::now() - start).as_micros() as u64;
     let purge_start = Instant::now();
     if let Err(e) = memory::purge_jemalloc() {
         soft_error_or_panic!("jemalloc_purge_failed", e);
     }
-    let purge_ms = (Instant::now() - purge_start).as_millis() as u64;
+    let purge_us = (Instant::now() - purge_start).as_micros() as u64;
     let (resident_after, allocated_after, _) = page_out_memory_snapshot(dice);
     tracing::info!(
-        purge_ms,
+        eviction_us,
+        purge_us,
         "Evicted {evicted} backed DICE values in {:?}; \
          RSS {resident_before:?} -> {resident_after:?} bytes, \
          allocated {allocated_before:?} -> {allocated_after:?} bytes",
@@ -781,13 +930,19 @@ fn page_out_memory_snapshot(dice: &Arc<Dice>) -> (Option<u64>, Option<u64>, Opti
 mod tests {
     use std::sync::Arc;
 
+    use buck2_data::PageOutStarted;
     use buck2_hash::IntentionallyStdHashMap;
+    use dice::EvictionPolicy;
+    use dice::EvictionStrategy;
+    use dice::PagableNodeCounts;
 
     use super::EvictionGate;
     use super::PageOutGuard;
     use super::PageOutThresholds;
+    use super::PagingWork;
     use super::cancel_active_page_out;
     use super::compute_page_in_delta;
+    use super::page_in_total;
     use super::page_out_cancelled;
     use super::page_out_in_progress;
     use super::should_page_out_decision;
@@ -878,6 +1033,7 @@ mod tests {
             2,
             "only key types with page-ins during the command are kept"
         );
+        assert_eq!(page_in_total(&delta), stat(5, 60, 120, 600, 6000));
         let a = delta.get("A").expect("A had new page-ins");
         assert_eq!(
             (a.count, a.fetch_us, a.deser_us, a.bytes, a.restored_bytes),
@@ -891,6 +1047,62 @@ mod tests {
         assert!(
             !delta.contains_key("C"),
             "a key type with no new page-ins is omitted"
+        );
+    }
+
+    #[test]
+    fn idle_lru_can_reclaim_existing_backing_without_writes() {
+        let counts = PagableNodeCounts {
+            backed: 3,
+            candidates: 0,
+            resident: 3,
+            paged_out: 0,
+            backed_bytes: 0,
+        };
+        let idle_lru = Some(EvictionPolicy::OnIdle(EvictionStrategy::Lru));
+        for blocked in [
+            None,
+            Some(PageOutStarted::InsufficientDiskHeadroom),
+            Some(PageOutStarted::FreeDiskUnknown),
+        ] {
+            assert_eq!(
+                PagingWork::on_idle(idle_lru, &counts, blocked),
+                Ok(Some(PagingWork::Reclaim))
+            );
+            for policy in [
+                EvictionPolicy::OnIdle(EvictionStrategy::Default),
+                EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+                EvictionPolicy::OnMemoryPressure(EvictionStrategy::Lru),
+            ] {
+                assert_eq!(
+                    PagingWork::on_idle(Some(policy), &counts, blocked),
+                    blocked.map_or(Ok(None), Err)
+                );
+            }
+        }
+        let counts = PagableNodeCounts {
+            candidates: 1,
+            ..counts
+        };
+        assert_eq!(
+            PagingWork::on_idle(idle_lru, &counts, None),
+            Ok(Some(PagingWork::PageOutAndReclaim))
+        );
+        assert_eq!(
+            PagingWork::on_idle(Some(EvictionPolicy::default()), &counts, None),
+            Ok(Some(PagingWork::PageOut))
+        );
+        let counts = PagableNodeCounts {
+            backed: 0,
+            ..counts
+        };
+        assert_eq!(
+            PagingWork::on_idle(
+                idle_lru,
+                &counts,
+                Some(PageOutStarted::InsufficientDiskHeadroom)
+            ),
+            Err(PageOutStarted::InsufficientDiskHeadroom)
         );
     }
 

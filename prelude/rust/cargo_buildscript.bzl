@@ -36,14 +36,18 @@ load(
     "RustArchRunInfo",
     "RustToolchainInfo",
     "get_rust_arch_toolchain_info",
+    "multi_arch_toolchain_attr",
     "require_rust_arch_variants",
 )
 load("@prelude//rust:targets.bzl", "targets")
-load("@prelude//rust/buildscript:buildscript_platform.bzl", "transition_alias")
+# Local alias for arch transitions: inlined from
+# `rust/buildscript/buildscript_platform.bzl` so OSS and isolated graphs do
+# not need the `rust/buildscript` package to exist as a BUCK package.
+# Same behavior as the shared rule: forwards providers with an incoming transition.
 load("@prelude//rust/tools:attrs.bzl", "RustInternalToolsInfo")
 load("@prelude//utils:cmd_script.bzl", "cmd_script")
 load("@prelude//utils:selects.bzl", "selects")
-load(":arch_action.bzl", "rust_arch_program_action")
+load(":arch_action.bzl", "rust_arch_program_action", "rust_arch_run_aggregate")
 load(":build.bzl", "dependency_args")
 load(":build_params.bzl", "MetadataKind")
 load(
@@ -58,9 +62,22 @@ load(
     "DEFAULT_STATIC_LINK_STRATEGY",
     "RustProcMacroPlugin",
     "gather_explicit_sysroot_deps",
+    "resolve_crate_deps",
     "resolve_rust_deps_inner",
 )
 load(":rust_toolchain.bzl", "PanicRuntime")
+
+transition_alias = rule(
+    impl = lambda ctx: ctx.attrs.actual.providers,
+    attrs = {
+        "actual": attrs.dep(),
+        "labels": attrs.list(attrs.string(), default = []),
+    },
+    supports_incoming_transition = True,
+)
+_DUAL_ARCH = "fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification[enabled]"
+
+_RUSTC_OPT_LEVELS = ["0", "1", "2", "3", "s", "z"]
 
 def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = None) -> cmd_args:
     # Build scripts expect to receive a `rustc` which "just works." However,
@@ -68,7 +85,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
     # which supplies the sysroot deps if necessary
     toolchain = ctx.attrs._rust_toolchain
     toolchain_info = toolchain[RustToolchainInfo]
-    arch_info = get_rust_arch_toolchain_info(toolchain, ctx.label)
+    arch_info = get_rust_arch_toolchain_info(ctx.attrs.multi_arch_toolchain, ctx.label)
     explicit_sysroot_deps = toolchain_info.explicit_sysroot_deps
     if explicit_sysroot_deps:
         dep_ctx = DepCollectionContext(
@@ -79,26 +96,26 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
             panic_runtime = PanicRuntime("unwind"),  # not actually used
         )
         deps = gather_explicit_sysroot_deps(dep_ctx)
-        deps = resolve_rust_deps_inner(deps)
+        deps = resolve_crate_deps(ctx, resolve_rust_deps_inner(deps))
         dep_args, dep_argsfiles, _ = dependency_args(
             ctx = ctx,
             internal_tools_info = ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo],
             transitive_dependency_dirs = set(),
             toolchain_info = toolchain_info,
-            deps = deps,
+            crate_deps = deps,
             subdir = "any",
             dep_link_strategy = DEFAULT_STATIC_LINK_STRATEGY,
             dep_metadata_kind = MetadataKind("full"),
-            is_rustdoc_test = False,
             arch = arch,
             cwd = cwd,
+            # The build script only probes the compiler with what it is given here.
+            sources = False,
         )
 
         null_path = "nul" if ctx.attrs._exec_os_type[OsLookup].os == Os("windows") else "/dev/null"
         dep_args = cmd_args("--sysroot=" + null_path, dep_args, relative_to = cwd)
-        dep_file, _ = ctx.actions.write(
-            "rustc_dep_file" if arch == None else "rustc_dep_file_{}".format(arch), dep_args, allow_args = True, has_content_based_path = False
-        )
+        dep_file_name = "rustc_dep_file" if arch == None else "rustc_dep_file_{}".format(arch)
+        dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = False)
         sysroot_args = cmd_args(
             cmd_args("@", dep_file, delimiter = "", hidden = dep_args),
             # add dep_argsfiles as a separate argument because rustc does NOT support nested @argsfiles
@@ -120,9 +137,12 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         name = "__rustc_shim" if arch == None else "__rustc_shim_{}".format(arch),
         cmd = cmd_args(compiler, sysroot_args, relative_to = cwd),
         language = ctx.attrs._exec_os_type[OsLookup].script,
+        # Build scripts pass the toolchain's `rustc_flags` back to this rustc in
+        # `CARGO_ENCODED_RUSTFLAGS`, and those flags may need unstable functionality.
+        env = {"RUSTC_BOOTSTRAP": "1"} if toolchain_info.nightly_features else {},
     )
 
-    return cmd_args(shim, relative_to = cwd)
+    return cmd_args(shim, hidden = shim)
 
 def _make_cc_shim(ctx: AnalysisContext, name: str, cmd: cmd_args) -> cmd_args:
     """
@@ -248,7 +268,7 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
     cxx_toolchain_info = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
     rust_toolchain = ctx.attrs._rust_toolchain
     rust_toolchain_info = rust_toolchain[RustToolchainInfo]
-    arch_toolchain_info = get_rust_arch_toolchain_info(rust_toolchain, ctx.label)
+    arch_toolchain_info = get_rust_arch_toolchain_info(ctx.attrs.multi_arch_toolchain, ctx.label)
 
     cwd = ctx.actions.declare_output("cwd", dir = True, has_content_based_path = True)
     out_dir = ctx.actions.declare_output("OUT_DIR", dir = True, has_content_based_path = True)
@@ -278,21 +298,19 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
     rule_env["CARGO_PKG_NAME"] = ctx.attrs.package_name
     rule_env["CARGO_PKG_VERSION"] = ctx.attrs.version
     rule_env["OUT_DIR"] = out_dir.as_output()
-    if arch_toolchain_info == None:
-        rule_env["RUSTC"] = _make_rustc_shim(ctx, cwd)
     rule_env["RUSTC_LINKER"] = "/bin/false"
     rule_env["RUST_BACKTRACE"] = "1"
 
     if rust_toolchain_info.rustc_target_triple:
         rule_env["TARGET"] = rust_toolchain_info.rustc_target_triple
-    else:
+    elif ctx.attrs.rustc_host_tuple != None:
         base_cmd.append(cmd_args("--rustc-host-tuple=", ctx.attrs.rustc_host_tuple[DefaultInfo].default_outputs[0], delimiter = ""))
 
     # \037 == \x1f == the magic delimiter specified in the environment variable
     # reference above.
     rule_env["CARGO_ENCODED_RUSTFLAGS"] = cmd_args(
         rust_toolchain_info.rustc_flags,
-        "-Cunsafe-allow-abi-mismatch=sanitizer",
+        ["-Cunsafe-allow-abi-mismatch=sanitizer"] if rust_toolchain_info.sanitizer != None else [],
         delimiter = "\037",
     )
 
@@ -306,13 +324,15 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
         upper_feature = feature.upper().replace("-", "_")
         rule_env["CARGO_FEATURE_{}".format(upper_feature)] = "1"
 
+    opt_level = "0"
     for flag in rust_toolchain_info.rustc_flags:
         if isinstance(flag, ResolvedStringWithMacros):
             flag = str(flag)[1:-1]
         if flag.startswith("-Copt-level="):
-            opt_level = flag.removeprefix("-Copt-level=")
-            if opt_level.isdigit():
-                rule_env["OPT_LEVEL"] = opt_level
+            value = flag.removeprefix("-Copt-level=")
+            if value in _RUSTC_OPT_LEVELS:
+                opt_level = value
+    rule_env["OPT_LEVEL"] = opt_level
 
     # C and C++ compilers for bindgen.
     target_triple = get_target_triple(ctx)
@@ -377,11 +397,6 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
         cmd = cmd_args(cxx_toolchain_info.linker_info.archiver),
     )
 
-    # Environment variables specified in the target's attributes get priority
-    # over all the above.
-    for k, v in ctx.attrs.env.items():
-        rule_env[k] = cmd_args(v, relative_to = cwd)
-
     # A target that blanks CC leaves cc-rs with a `<target>-gcc` PATH lookup
     # when cross-compiling, which exists nowhere. Re-export the shim as
     # TARGET_CC, which cc-rs only consults when HOST != TARGET, below any
@@ -402,12 +417,16 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
     ):
         rule_env["TARGET_CC"] = cc_shim
 
+    # Artifact paths in `rule_env` are relative to the project root. The single-arch build script
+    # runs in `cwd`, so its RUSTC and target env need to be translated. The dual-arch trampoline
+    # makes paths absolute itself.
     if arch_toolchain_info == None:
         if ctx.attrs.buildscript == None:
             fail("{} scalar build script is missing its executable".format(ctx.label))
+        cwd_env = {"RUSTC": _make_rustc_shim(ctx, cwd)} | ctx.attrs.env
         ctx.actions.run(
             cmd_args(ctx.attrs.runner[RunInfo], cmd_args("--buildscript=", ctx.attrs.buildscript[RunInfo], delimiter = ""), base_cmd),
-            env = rule_env,
+            env = rule_env | {k: cmd_args(v, relative_to = cwd) for k, v in cwd_env.items()},
             category = "buildscript",
         )
     else:
@@ -420,6 +439,7 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
         for arch, variant in arch_toolchain_info.arch_variants.items():
             env = (
                 rule_env
+                | ctx.attrs.env
                 | variant.plain_env
                 | variant.path_env
                 | {
@@ -433,7 +453,7 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
                 ctx.attrs.runner[RunInfo],
                 cmd_args("--buildscript=", buildscript_variants[arch], delimiter = ""),
                 base_cmd,
-                hidden = variant.runtime_and_plugin_inputs,
+                hidden = variant.runtime_and_plugin_inputs + env.values() + [ctx.attrs.runner[RunInfo], buildscript_variants[arch]],
             )
             arch_programs[arch] = RunInfo(args = cmd)
         ctx.actions.run(
@@ -466,12 +486,13 @@ _cargo_buildscript_rule = rule(
         "features": attrs.list(attrs.string(), default = []),
         "filegroup_for_manifest_dir": attrs.option(attrs.dict(key = attrs.string(), value = attrs.source()), default = None),
         "manifest_dir": attrs.option(attrs.dep(), default = None),
+        "multi_arch_toolchain": multi_arch_toolchain_attr(),
         "package_name": attrs.string(),
         "runner": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//rust/tools:buildscript_run")),
         # *IMPORTANT* rustc_cfg must be a `dep` and not an `exec_dep` because
         # we want the `rustc --cfg` for the target platform, not the exec platform.
         "rustc_cfg": attrs.dep(default = "prelude//rust/tools:rustc_cfg"),
-        "rustc_host_tuple": attrs.dep(default = "prelude//rust/tools:rustc_host_tuple"),
+        "rustc_host_tuple": attrs.option(attrs.dep(), default = None),
         "rustc_link_lib": attrs.bool(default = False),
         "rustc_link_search": attrs.bool(default = False),
         "version": attrs.string(),
@@ -486,6 +507,18 @@ _cargo_buildscript_rule = rule(
     uses_plugins = [RustProcMacroPlugin],
 )
 
+def _dual_arch_eligible_for_package() -> bool:
+    if get_cell_name() == "fbcode":
+        return True
+    # Only fbsource third-party/fbcode paths are eligible. OSS and isolated
+    # graphs (different cell) must stay scalar even when their base path
+    # happens to start with `third-party/`, since they lack the
+    # `fbsource//third-party/rust-toolchain/constraints` package.
+    if get_cell_name() != "fbsource":
+        return False
+    base_path = get_base_path()
+    return base_path.startswith("fbcode/") or base_path.startswith("third-party/")
+
 def buildscript_run(
     name,
     buildscript_rule,
@@ -498,9 +531,28 @@ def buildscript_run(
     manifest_dir = None,
     buildscript_compatible_with = None,
     arch_buildscript_rule = None,
+    manifest_files = None,
     **kwargs,
 ):
     kwargs = apply_platform_attrs(platform, kwargs)
+
+    if arch_buildscript_rule == None and _dual_arch_eligible_for_package():
+        arch_variants = {}
+        for arch in ["x86_64", "arm64"]:
+            arch_name = "_{}-dual-arch-buildscript-{}".format(name, arch)
+            transition_alias(
+                name = arch_name,
+                actual = buildscript_rule,
+                incoming_transition = "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch),
+                visibility = [],
+            )
+            arch_variants[arch] = ":" + arch_name
+        aggregate_name = "_{}-dual-arch-buildscript".format(name)
+        rust_arch_run_aggregate(
+            name = aggregate_name,
+            arch_variants = arch_variants,
+        )
+        arch_buildscript_rule = ":" + aggregate_name
 
     if manifest_dir == None and local_manifest_dir == None:
         existing_filegroup_name = "{}-{}.crate".format(package_name, version)
@@ -509,8 +561,8 @@ def buildscript_run(
         else:
             local_manifest_dir = "vendor/{}-{}".format(package_name, version)
 
-    filegroup_for_manifest_dir = None
-    if local_manifest_dir != None:
+    filegroup_for_manifest_dir = manifest_files
+    if local_manifest_dir != None and filegroup_for_manifest_dir == None:
         prefix_with_trailing_slash = "" if local_manifest_dir in ("", ".") else "{}/".format(local_manifest_dir)
         filegroup_for_manifest_dir = {path.removeprefix(prefix_with_trailing_slash): path for path in glob(["{}**".format(prefix_with_trailing_slash)])}
 
@@ -540,13 +592,27 @@ def buildscript_run(
         lambda plat: buildscript_rule if plat == None else ":{}".format(platform_buildscript_build_name(plat)),
     )
 
+    # Scalar build script always available: scalar-only toolchains
+    # (stage1/stage2 sysroot builds) occur under qualification too.
+    # The dual-arch aggregate stays qualification-gated so
+    # default-config graphs stay small. Only gate behind the
+    # fbsource constraint when eligible; OSS and isolated graphs have no
+    # fbsource cell, so referencing it would break them.
+    if _dual_arch_eligible_for_package():
+        buildscript_arch_value = select({
+            "DEFAULT": None,
+            _DUAL_ARCH: arch_buildscript_rule,
+        })
+    else:
+        buildscript_arch_value = arch_buildscript_rule
+
+    rustc_host_tuple = kwargs.pop("rustc_host_tuple", "prelude//rust/tools:rustc_host_tuple")
     _cargo_buildscript_rule(
         name = name,
-        # Single-arch build script by default; arch selection via the
-        # qualification constraint lands later in the stack.
         buildscript = buildscript_rule,
-        buildscript_arch = arch_buildscript_rule,
+        buildscript_arch = buildscript_arch_value,
         package_name = package_name,
+        rustc_host_tuple = select({_DUAL_ARCH: None, "DEFAULT": rustc_host_tuple}) if arch_buildscript_rule != None else rustc_host_tuple,
         version = version,
         filegroup_for_manifest_dir = filegroup_for_manifest_dir,
         manifest_dir = manifest_dir,

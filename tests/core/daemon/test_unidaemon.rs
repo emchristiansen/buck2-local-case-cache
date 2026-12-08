@@ -48,6 +48,7 @@ use common_unidaemon::tenant_generation;
 use common_unidaemon::unidaemon_checkouts;
 use common_unidaemon::wait_for_evicted_generation;
 use common_unidaemon::wait_for_marker;
+use common_unidaemon::wait_for_pending_registrations;
 use regex::Regex;
 use serde_json::Value;
 
@@ -296,7 +297,7 @@ async fn test_unidaemon_proxy_publishes_before_tenant_initializes(
         );
         assert!(!truthy(&spec["constraints"]["extra"]["trace_io_enabled"]));
         second = Some(victim.build(&["//:tenant_value"]).spawn());
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_for_pending_registrations(&tenants[1], "initializing", 2).await?;
         assert!(second.as_mut().unwrap().try_wait().is_none());
         touch(&tmp_path.join("initialization.release"))?;
         wait_within(first.take().unwrap(), THIRTY_SECONDS).await??;
@@ -1283,6 +1284,66 @@ async fn test_unidaemon_concurrent_first_commands_share_a_generation(
     Ok(())
 }
 
+/// DotSlash's cache cleaner removes a stale artifact directory whole, binary included, while
+/// the shared daemon started from it lives on. The daemon must still launch proxies for new
+/// tenants, and clients must be able to work, evict and re-register through them.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_registers_tenants_after_daemon_binary_directory_is_removed(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let artifact_dir = tmp_path.join("artifact");
+    std::fs::create_dir(&artifact_dir)?;
+    let copy = artifact_dir.join("buck2");
+    std::fs::copy(buck.executable(), &copy)?;
+    assert!(
+        std::fs::read(&copy)?.starts_with(b"\x7fELF"),
+        "the test runs buck2 from a copy of the binary, not of a launcher: {}",
+        buck.executable().display()
+    );
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let mut starter = tenants[0].clone();
+    starter.set_executable(&copy);
+    let result = async {
+        starter.build(&["//:tenant_value"]).await?;
+        let daemon = daemon_pid(&starter).await?;
+        std::fs::remove_dir_all(&artifact_dir)?;
+        assert!(!artifact_dir.exists());
+        // From here on only the daemon holds the removed binary; clients run the original, as
+        // DotSlash re-fetches a client's binary on demand.
+
+        // The daemon launches a proxy for the new tenant from its unlinked binary, and the
+        // client builds, queries and evicts through that proxy. The proxy is named after the
+        // binary, not after the `/proc/self/exe` link it was exec'd through.
+        assert_tenant_value(&tenants[1], "two").await?;
+        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        assert_eq!(isolations(&debug_tenants(&tenants[1]).await?)?.len(), 2);
+        let proxy_info: Value = serde_json::from_str(&std::fs::read_to_string(
+            proxy_slot(&tenants[1]).join("buckd.info"),
+        )?)?;
+        let proxy = proxy_info["pid"].as_u64().context("proxy pid")?;
+        assert_eq!(
+            std::fs::read_to_string(format!("/proc/{proxy}/comm"))?.trim_end(),
+            "buck2"
+        );
+        tenants[1].kill().await?;
+        assert_eq!(isolations(&debug_tenants(&tenants[0]).await?)?.len(), 1);
+
+        // Re-registering launches a second proxy after the removal.
+        assert_tenant_value(&tenants[1], "two").await?;
+        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        assert_eq!(isolations(&debug_tenants(&tenants[1]).await?)?.len(), 2);
+
+        // The first tenant's proxy, started before the removal, keeps serving.
+        assert_tenant_value(&tenants[0], "one").await?;
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
 /// A client of the same release stops its tenant through the tenant's proxy, as a released
 /// client does, with its own longer budget: the command returns once the eviction has
 /// completed, and the proxy has removed its connection files.
@@ -1522,7 +1583,7 @@ async fn unidaemon_corruption_recovery_scope(
         std::fs::write(
             &config,
             std::fs::read_to_string(&config)?.replace("execution_platforms = root//:platforms", "")
-                + "\n[buck2]\nrestarter = true\nforkserver = true\n",
+                + "\n[buck2]\nrestarter = true\n",
         )?;
         std::fs::write(tenant.cwd().join("restart-source"), "materializer recovery")?;
         let targets = tenant.cwd().join("TARGETS.fixture");
@@ -2305,17 +2366,13 @@ async fn test_checkout_buckconfig_local_opts_out_of_external_sharing(
     Ok(())
 }
 
-/// Under the disk-state materializer the stash is the daemon's, not the first tenant's: it takes
+/// A shared daemon's stash is the daemon's, not the first tenant's: it takes
 /// the first tenant's outputs under the daemon's state directory, the first tenant's `clean`
 /// leaves it in place for the tenants that remain, and it goes with the daemon. (These checkouts
 /// crawl the filesystem, so their engine shares no baseline and the second tenant computes its
 /// own outputs rather than being served the first's; serving out of the stash is the
 /// materializer suites' to cover.)
-#[buck_test(
-    data_dir = "test_daemon_data",
-    skip_for_os = ["windows", "darwin"],
-    skip_for_materializer = ["deferred"]
-)]
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
 async fn test_unidaemon_disk_state_stash_outlives_its_first_tenant(
     buck: &Buck,
     tmp_path: &Path,

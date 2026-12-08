@@ -34,21 +34,20 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictRef;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::float::StarlarkFloat;
 use starlark::values::int::IntView;
-use starlark::values::list::ListRef;
-use starlark::values::list::ListType;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list::StarlarkList;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
 
 use crate as buck2_build_api;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
-use crate::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use crate::interpreter::rule_defs::command_executor_config::StarlarkCommandExecutorConfig;
 use crate::interpreter::rule_defs::provider::builtin::external_runner_test_info::ExecutorOverrides;
 use crate::interpreter::rule_defs::provider::builtin::external_runner_test_info::LocalResources;
@@ -90,23 +89,23 @@ pub struct InternalRunnerTestInfo<'v> {
     test_type: StringValue<'v>,
 
     /// The command for this test. The test runner is what gives meaning to this command.
-    command: Option<ValueOf<'v, ListOrTupleType<ValueAsCommandLineLike<'v>>>>,
+    command: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkCmdArgsLike>>>,
 
     /// The command used for test discovery (listing). This is the command that runs the test
     /// binary with framework-specific listing flags (e.g., `["binary", "--gtest_list_tests"]`
     /// for GTest). The internal runner uses this for the listing step, while `command` is used
     /// for execution.
-    listing_command: ValueOf<'v, ListOrTupleType<ValueAsCommandLineLike<'v>>>,
+    listing_command: ValueOf<'v, StarlarkListOrTuple<'v, StarlarkCmdArgsLike>>,
 
     /// The environment for this test.
-    env: Option<ValueOf<'v, DictType<StarlarkStr, ValueAsCommandLineLike<'v>>>>,
+    env: Option<ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>>,
 
     /// The labels for this test.
-    labels: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+    labels: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>>,
 
     /// The contacts for this test. This is largely expected to be an oncall, though it's not
     /// validated in any way.
-    contacts: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+    contacts: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>>,
 
     /// Whether this test should use relative paths
     use_project_relative_paths: Option<ValueOf<'v, bool>>,
@@ -133,19 +132,21 @@ pub struct InternalRunnerTestInfo<'v> {
     exec_group: Option<ValueOf<'v, StarlarkExecutionGroupView<'v>>>,
 
     /// Executors that can be used to override the default executor.
-    executor_overrides: Option<ValueOf<'v, DictType<StarlarkStr, StarlarkCommandExecutorConfig>>>,
+    executor_overrides:
+        Option<ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCommandExecutorConfig>>>,
 
     /// Mapping from a local resource type to a target with a corresponding provider.
     /// Required types are passed from test runner.
     /// If the value for a corresponding type is omitted it means local resource
     /// should be ignored when executing tests even if those are passed as required from test runner.
-    local_resources:
-        Option<ValueOf<'v, DictType<StarlarkStr, NoneOr<StarlarkConfiguredProvidersLabel>>>>,
+    local_resources: Option<
+        ValueOf<'v, StarlarkDict<'v, StarlarkStr, NoneOr<StarlarkConfiguredProvidersLabel>>>,
+    >,
 
     /// List of local resource types which should be set up additionally to those which are
     /// passed from test runner. Allows specifying local resources on a per-rule basis.
     required_local_resources:
-        Option<ValueOf<'v, ListOrTupleType<StarlarkRequiredTestLocalResource>>>,
+        Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkRequiredTestLocalResource>>>,
 
     /// Configuration needed to spawn a new worker. This worker will be used to run every single
     /// command related to test execution, including listing.
@@ -163,7 +164,11 @@ pub struct InternalRunnerTestInfo<'v> {
     /// ```
     parse_test_listing: ValueOf<
         'v,
-        StarlarkCallable<'v, (StarlarkStr,), ListType<DictType<StarlarkStr, Value<'static>>>>,
+        StarlarkCallable<
+            'v,
+            (StarlarkStr,),
+            StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
+        >,
     >,
 
     /// A Starlark callable that parses test execution output into structured
@@ -184,7 +189,7 @@ pub struct InternalRunnerTestInfo<'v> {
         StarlarkCallable<
             'v,
             (StarlarkStr, StarlarkStr, IntView<'static>),
-            ListType<DictType<StarlarkStr, Value<'static>>>,
+            StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
         >,
     >,
 }
@@ -299,7 +304,7 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 .eval_function(callback, &[listing_arg], &[])
                 .map_err(|e| buck2_error!(buck2_error::ErrorTag::Input, "{}", e))?;
 
-            let list = ListRef::from_value(result).ok_or_else(|| {
+            let list = StarlarkList::from_value(result).ok_or_else(|| {
                 buck2_error!(
                     buck2_error::ErrorTag::Input,
                     "parse_test_listing must return a list, got: `{}`",
@@ -307,9 +312,9 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 )
             })?;
 
-            list.iter()
+            list.values()
                 .map(|item| {
-                    let dict = DictRef::from_value(item).ok_or_else(|| {
+                    let dict = StarlarkDict::from_value(item).ok_or_else(|| {
                         buck2_error!(
                             buck2_error::ErrorTag::Input,
                             "parse_test_listing items must be dicts, got: `{}`",
@@ -386,7 +391,7 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 .eval_function(callback, &[stdout_arg, stderr_arg, exit_code_arg], &[])
                 .map_err(|e| buck2_error!(buck2_error::ErrorTag::Input, "{}", e))?;
 
-            let list = ListRef::from_value(result).ok_or_else(|| {
+            let list = StarlarkList::from_value(result).ok_or_else(|| {
                 buck2_error!(
                     buck2_error::ErrorTag::Input,
                     "parse_test_result must return a list, got: `{}`",
@@ -394,9 +399,9 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 )
             })?;
 
-            list.iter()
+            list.values()
                 .map(|item| {
-                    let dict = DictRef::from_value(item).ok_or_else(|| {
+                    let dict = StarlarkDict::from_value(item).ok_or_else(|| {
                         buck2_error!(
                             buck2_error::ErrorTag::Input,
                             "parse_test_result items must be dicts, got: `{}`",
@@ -501,38 +506,41 @@ fn validate_internal_runner_test_info<'v>(
 
 #[starlark_module]
 fn internal_runner_test_info_creator(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = InternalRunnerTestInfo<'static>)]
     fn InternalRunnerTestInfo<'v>(
         r#type: StringValue<'v>,
         parse_test_listing: ValueOf<
             'v,
-            StarlarkCallable<'v, (StarlarkStr,), ListType<DictType<StarlarkStr, Value<'static>>>>,
+            StarlarkCallable<
+                'v,
+                (StarlarkStr,),
+                StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
+            >,
         >,
         parse_test_result: ValueOf<
             'v,
             StarlarkCallable<
                 'v,
                 (StarlarkStr, StarlarkStr, IntView<'static>),
-                ListType<DictType<StarlarkStr, Value<'static>>>,
+                StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
             >,
         >,
         listing_command: TestCommand<'v>,
-        #[starlark(default = NoneOr::None)] command: NoneOr<TestCommand<'v>>,
-        #[starlark(default = NoneOr::None)] env: NoneOr<TestEnv<'v>>,
-        #[starlark(default = NoneOr::None)] labels: NoneOr<StrSeq<'v>>,
-        #[starlark(default = NoneOr::None)] contacts: NoneOr<StrSeq<'v>>,
-        #[starlark(default = NoneOr::None)] use_project_relative_paths: NoneOr<ValueOf<'v, bool>>,
-        #[starlark(default = NoneOr::None)] run_from_project_root: NoneOr<ValueOf<'v, bool>>,
-        #[starlark(default = NoneOr::None)] default_executor: NoneOr<
+        #[starlark(default = NoneType)] command: NoneOr<TestCommand<'v>>,
+        #[starlark(default = NoneType)] env: NoneOr<TestEnv<'v>>,
+        #[starlark(default = NoneType)] labels: NoneOr<StrSeq<'v>>,
+        #[starlark(default = NoneType)] contacts: NoneOr<StrSeq<'v>>,
+        #[starlark(default = NoneType)] use_project_relative_paths: NoneOr<ValueOf<'v, bool>>,
+        #[starlark(default = NoneType)] run_from_project_root: NoneOr<ValueOf<'v, bool>>,
+        #[starlark(default = NoneType)] default_executor: NoneOr<
             ValueOf<'v, StarlarkCommandExecutorConfig>,
         >,
-        #[starlark(default = NoneOr::None)] executor_overrides: NoneOr<ExecutorOverrides<'v>>,
-        #[starlark(default = NoneOr::None)] local_resources: NoneOr<LocalResources<'v>>,
-        #[starlark(default = NoneOr::None)] required_local_resources: NoneOr<
+        #[starlark(default = NoneType)] executor_overrides: NoneOr<ExecutorOverrides<'v>>,
+        #[starlark(default = NoneType)] local_resources: NoneOr<LocalResources<'v>>,
+        #[starlark(default = NoneType)] required_local_resources: NoneOr<
             RequiredLocalResources<'v>,
         >,
-        #[starlark(default = NoneOr::None)] worker: NoneOr<ValueOf<'v, WorkerInfo<'v>>>,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(default = NoneType)] worker: NoneOr<ValueOf<'v, WorkerInfo<'v>>>,
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             ValueOf<'v, StarlarkExecutionGroupView<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,

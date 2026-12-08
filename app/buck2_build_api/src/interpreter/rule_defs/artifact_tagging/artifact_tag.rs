@@ -23,7 +23,6 @@ use pagable::Pagable;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::Heap;
@@ -39,7 +38,7 @@ use strong_hash::StrongHash;
 
 use crate::interpreter::rule_defs::artifact_tagging::StarlarkTaggedCommandLine;
 use crate::interpreter::rule_defs::artifact_tagging::StarlarkTaggedValue;
-use crate::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
+use crate::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 
 /// ArtifactTag allows wrapping input and output artifacts in a command line with tags. Those tags
 /// will be made visible to artifact visitors. The tags themselves don't have meaning on their own,
@@ -104,24 +103,14 @@ impl fmt::Display for ArtifactTag {
 
 starlark_simple_value!(ArtifactTag);
 
-starlark::methods_static!(ARTIFACT_TAG_METHODS = artifact_tag_methods);
-
-#[starlark_value(type = "ArtifactTag")]
+#[starlark_value(type = "ArtifactTag", methods = artifact_tag_methods)]
 impl<'v> StarlarkValue<'v> for ArtifactTag {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ARTIFACT_TAG_METHODS.methods())
+    fn equals(this: &Self, other: &Self) -> bool {
+        this == other
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        Ok(match other.downcast_ref::<Self>() {
-            Some(other) => self == other,
-            None => false,
-        })
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        Hash::hash(self, hasher);
-        Ok(())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        Hash::hash(this, hasher);
     }
 }
 
@@ -130,7 +119,7 @@ impl<'v> StarlarkValue<'v> for ArtifactTag {
 /// during action execution, enabling more accurate incremental builds.
 ///
 /// For complete documentation including examples and the full workflow, see
-/// [`ctx.actions.artifact_tag()`](../AnalysisActions#analysisactionsartifact_tag).
+/// [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
 #[starlark_module]
 fn artifact_tag_methods(_: &mut MethodsBuilder) {
     /// Tag both input and output artifacts with this tag.
@@ -141,7 +130,8 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     ///
     /// Args:
     ///     inner: The artifact(s) or command line arguments. Can be a single artifact,
-    ///            a list of artifacts, or cmd_args containing artifacts.
+    ///            a list of artifacts, or cmd_args containing artifacts. A list is not
+    ///            command-line-like: wrap it in `cmd_args` to use the result in a command line.
     ///
     /// Returns:
     ///     The tagged value. If `inner` is command-line-like, returns a tagged command line;
@@ -155,11 +145,13 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     > {
         let value = StarlarkTaggedValue::new(inner, this.dupe());
 
-        Ok(if ValueAsCommandLineLike::unpack_value(inner)?.is_some() {
-            Either::Right(heap.alloc(StarlarkTaggedCommandLine::new(value)))
-        } else {
-            Either::Left(heap.alloc(value))
-        })
+        Ok(
+            if <&dyn CommandLineArgLike>::unpack_value(inner)?.is_some() {
+                Either::Right(heap.alloc(StarlarkTaggedCommandLine::new(value)))
+            } else {
+                Either::Left(heap.alloc(value))
+            },
+        )
     }
 
     /// Tag only input artifacts with this tag (outputs are not tagged).
@@ -169,7 +161,8 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     ///
     /// Args:
     ///     inner: The artifact(s) or command line arguments. Can be a single artifact,
-    ///            a list of artifacts, or cmd_args containing artifacts.
+    ///            a list of artifacts, or cmd_args containing artifacts. A list is not
+    ///            command-line-like: wrap it in `cmd_args` to use the result in a command line.
     ///
     /// Returns:
     ///     The tagged value with tags applied only to inputs. If `inner` is command-line-like,
@@ -183,17 +176,19 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     > {
         let value = StarlarkTaggedValue::inputs_only(inner, this.dupe());
 
-        Ok(if ValueAsCommandLineLike::unpack_value(inner)?.is_some() {
-            Either::Right(heap.alloc(StarlarkTaggedCommandLine::new(value)))
-        } else {
-            Either::Left(heap.alloc(value))
-        })
+        Ok(
+            if <&dyn CommandLineArgLike>::unpack_value(inner)?.is_some() {
+                Either::Right(heap.alloc(StarlarkTaggedCommandLine::new(value)))
+            } else {
+                Either::Left(heap.alloc(value))
+            },
+        )
     }
 }
 
-#[starlark_module]
-#[starlark_types(ArtifactTag as ArtifactTag)]
-pub(crate) fn register_artifact_tag(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_artifact_tag(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<ArtifactTag>();
+}
 
 #[cfg(test)]
 mod tests {

@@ -43,6 +43,7 @@ use common_unidaemon::tenant_entry;
 use common_unidaemon::tenant_generation;
 use common_unidaemon::wait_for_evicted_generation;
 use common_unidaemon::wait_for_marker;
+use common_unidaemon::wait_for_pending_registrations;
 use regex::Regex;
 use serde_json::Value;
 use serde_json::json;
@@ -411,6 +412,29 @@ async fn test_recovers_when_daemon_pid_cannot_be_killed(buck: &Buck) -> anyhow::
     // Recovers by starting a new daemon; this used to fail to connect entirely.
     let result = buck.targets(&["//:rule"]).await?;
     assert!(result.stderr.contains("Failed to kill buckd"));
+    Ok(())
+}
+
+#[buck_test]
+async fn test_dead_daemon_port_reused(buck: &Buck) -> anyhow::Result<()> {
+    buck.targets(&["//:rule"]).await?;
+    let daemon_dir = buck.daemon_dir().await?;
+    let mut info: Value =
+        serde_json::from_str(&std::fs::read_to_string(daemon_dir.join("buckd.info"))?)?;
+    buck.kill().await?;
+
+    // Stands in for an unrelated process that took over the dead daemon's port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    info["pid"] = json!(i32::MAX);
+    info["endpoint"] = json!(format!("tcp:{port}"));
+    std::fs::write(daemon_dir.join("buckd.info"), serde_json::to_string(&info)?)?;
+
+    buck.targets(&["//:rule"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Error obtaining daemon status");
     Ok(())
 }
 
@@ -916,11 +940,18 @@ async fn test_inactivity_shutdown_exits_with_a_command_in_flight(
         anyhow::Ok(())
     }
     .await;
-    // Exiting tears the stream down under the subscriber, so it reports a
-    // broken connection. That is the deliberate trade: the command is
-    // terminated rather than the daemon being left alive and unusable.
-    let _ignored = subscriber.close().await;
-    result
+    // Exiting tears the stream down under the subscriber. That is the deliberate
+    // trade: the command is terminated rather than the daemon being left alive and
+    // unusable, and it is told why.
+    let closed = subscriber.close().await;
+    result?;
+    let error = closed.expect_err("the subscriber outlived its daemon");
+    assert!(
+        error.stderr.contains("inactivity timeout elapsed"),
+        "{}",
+        error.stderr
+    );
+    Ok(())
 }
 
 /// A new daemon waits within the startup deadline for whatever still owns its tenant's
@@ -962,13 +993,16 @@ async fn test_daemon_start_waits_for_tenant_outputs(buck: &Buck) -> anyhow::Resu
 async fn test_unshared_forkserver_state_lives_in_buck_out(buck: &mut Buck) -> anyhow::Result<()> {
     buck.set_daemon_routing(false)?;
     buck.targets(&["//:rule"]).await?;
-    assert!(
-        buck.cwd()
-            .join("buck-out")
-            .join("v2")
-            .join("forkserver")
-            .is_dir()
-    );
+    // The forkserver makes its state directory when it starts, which a command does not wait
+    // for.
+    let state = buck.cwd().join("buck-out").join("v2").join("forkserver");
+    tokio::time::timeout(THIRTY_SECONDS, async {
+        while !state.is_dir() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("The forkserver did not make its state directory")?;
     Ok(())
 }
 
@@ -1247,7 +1281,7 @@ async fn client_killed_during_tenant_initialization_leaves_the_tenant_usable(
         let generation = tenant_generation(&debug_tenants(buck).await?, "initializing")?;
         if joined {
             joiner = Some(tenant.targets(&["//:rule"]).spawn());
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            wait_for_pending_registrations(buck, "initializing", 2).await?;
         }
         let _killed = first
             .take()
@@ -1421,6 +1455,34 @@ async fn test_isolated_tenants_report_tenant_telemetry(buck: &Buck) -> anyhow::R
     let pid = result?;
     killed?;
     assert_daemon_exits(pid).await;
+    Ok(())
+}
+
+/// A shared daemon runs the disk-state materializer whatever the materializer rollout says; an
+/// unshared daemon of the same checkout follows the rollout.
+#[buck_test(write_invocation_record = true, skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_shared_daemon_runs_disk_state_materializer(buck: &Buck) -> anyhow::Result<()> {
+    // A version above every binary's `ROLLOUT_VERSION` rolls the disk-state materializer back.
+    std::fs::write(
+        buck.cwd().join(".buckconfig.local"),
+        format!("[buck2]\nmaterializer_v2_version = {}\n", u32::MAX),
+    )?;
+    let shared = isolated_buck(buck, "tenant-one");
+    let result = tenant_telemetry(&shared).await;
+    let killed = shared.kill().await;
+    let telemetry = result?;
+    killed?;
+    assert_eq!(telemetry["daemon_routing"], "shared");
+    assert_eq!(telemetry["materializer"], "v2");
+
+    let mut unshared = isolated_buck(buck, "tenant-two");
+    unshared.set_daemon_routing(false)?;
+    let result = tenant_telemetry(&unshared).await;
+    let killed = unshared.kill().await;
+    let telemetry = result?;
+    killed?;
+    assert_eq!(telemetry["daemon_routing"], "unshared");
+    assert_eq!(telemetry["materializer"], "deferred");
     Ok(())
 }
 
@@ -1660,6 +1722,39 @@ async fn test_host_killall_isolation_filter_preserves_other_daemons(
         tenant.kill().await?;
     }
     result
+}
+
+/// The tenant's disk lock can still be held once the client has seen the checkout's daemon go:
+/// the process is reported gone when its leader exits, while its other threads are still
+/// releasing the file table. The first shared command waits for the lock rather than starting a
+/// daemon that gives up on it. Skipped on macOS, where the harness never shares daemons.
+#[buck_test(skip_for_os = ["windows", "darwin"])]
+async fn test_shared_routing_waits_for_the_tenants_disk(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    buck.set_env("BUCK2_TEST_HOME_DIR", tmp_path.join("home"));
+    buck.build(&["//:rule"]).await?;
+    buck.kill().await?;
+    // Stands in for the exited daemon's last threads, for longer than the shared daemon waits for
+    // the lock by itself.
+    let lock = std::fs::File::open(
+        proxy_slot(buck)
+            .parent()
+            .context("The slot has no parent")?
+            .join("._buck2_tenant_locks")
+            .join(buck.isolation_prefix().unwrap_or("v2")),
+    )?;
+    lock.lock()?;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        drop(lock);
+    });
+    buck.set_daemon_routing(true)?;
+    let result = buck.build(&["//:rule"]).await;
+    release.await?;
+    result?;
+    Ok(())
 }
 
 #[buck_test(skip_for_os = ["windows"], share_daemon = true)]

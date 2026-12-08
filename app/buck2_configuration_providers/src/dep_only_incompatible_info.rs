@@ -29,8 +29,8 @@ use starlark::values::StarlarkPagable;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
 use starlark::values::string::StarlarkStr;
 
 use crate::dep_only_incompatible_rollout::DepOnlyIncompatibleRollout;
@@ -57,8 +57,8 @@ use crate::dep_only_incompatible_rollout::DepOnlyIncompatibleRollout;
 ///    ]
 /// ```
 ///
-/// Then register a target of this rule in root .buckconfig under `buck2.dep_only_incompatible_info`
-/// buckconfig key. Once registered, soft errors will be fired under category "dep_only_incompatible_foo"
+/// Then register a target of this rule as the `target_compatibility.dep_only_incompatible_info`
+/// setting. Once registered, soft errors will be fired under category "dep_only_incompatible_foo"
 /// when a target in `root//foo/...` is dep-only incompatible and likewise `dep_only_incompatible_bar` for
 /// a target in `root//bar/...`.
 #[internal_provider(dep_only_incompatible_info_creator)]
@@ -73,16 +73,16 @@ use crate::dep_only_incompatible_rollout::DepOnlyIncompatibleRollout;
 )]
 #[repr(C)]
 pub struct DepOnlyIncompatibleInfo<'v> {
-    pub custom_soft_errors: ValueOf<'v, DictType<StarlarkStr, DepOnlyIncompatibleRollout<'v>>>,
+    pub custom_soft_errors:
+        ValueOf<'v, StarlarkDict<'v, StarlarkStr, DepOnlyIncompatibleRollout<'v>>>,
 }
 
 #[starlark_module]
 fn dep_only_incompatible_info_creator(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = DepOnlyIncompatibleInfo<'static>)]
     fn DepOnlyIncompatibleInfo<'v>(
         #[starlark(require = named)] custom_soft_errors: ValueOf<
             'v,
-            DictType<StarlarkStr, DepOnlyIncompatibleRollout<'v>>,
+            StarlarkDict<'v, StarlarkStr, DepOnlyIncompatibleRollout<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, DepOnlyIncompatibleInfo<'v>>> {
@@ -132,7 +132,7 @@ impl<'v> DepOnlyIncompatibleInfo<'v> {
         cell_resolver: &CellResolver,
         cell_alias_resolver: &CellAliasResolver,
     ) -> buck2_error::Result<DepOnlyIncompatibleCustomSoftErrors> {
-        let patterns = |patterns: ValueOf<'v, ListType<StarlarkStr>>| {
+        let patterns = |patterns: ValueOf<'v, StarlarkList<'v, StarlarkStr>>| {
             patterns
                 .iter()
                 .map(|pattern| {

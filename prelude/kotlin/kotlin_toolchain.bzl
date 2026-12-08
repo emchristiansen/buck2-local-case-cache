@@ -14,12 +14,20 @@ KotlinToolchainInfo = provider(
         "annotation_processing_jar": provider_field(typing.Any, default = None),
         "class_loader_bootstrapper": provider_field(typing.Any, default = None),
         "compile_kotlin": provider_field(typing.Any, default = None),
+        # The Kotlin compiles' counterpart of `JavaToolchainInfo.compile_time_read_marker`.
+        "compile_time_read_marker": provider_field(Dependency | None, default = None),
         "dep_files": provider_field(typing.Any, default = None),
         "enable_incremental_compilation": provider_field(typing.Any, default = None),
+        # Whether incremental kotlinc rounds compile in full when the compiler arguments change
+        # and have the incremental compiler compute classpath changes when the classpath order
+        # changes. Off restores the behaviour that tracks neither.
+        "incremental_input_tracking": provider_field(bool, default = True),
         "java_binary_for_kotlincd": provider_field(typing.Any, default = None),
         "jvm_abi_gen_plugin": provider_field(typing.Any, default = None),
         "kapt_base64_encoder": provider_field(typing.Any, default = None),
         "kosabi_abi_validation_mode": provider_field(str, default = "off"),
+        # Lets source_only library actions compile incrementally while the applicability plugin runs.
+        "kosabi_applicability_incremental": provider_field(bool, default = False),
         "kosabi_applicability_plugin": provider_field(typing.Any, default = None),
         # Reduces the applicability classpath to class names and Kotlin facade metadata; see
         # AvailabilityJars. Without it, the full compile reads the dependencies' ABI jars.
@@ -49,9 +57,17 @@ KotlinToolchainInfo = provider(
         "kotlincd_small_action_jvm_args": provider_field(list[str], default = []),
         "kotlincd_small_action_max_srcs": provider_field(int, default = 0),
         "kotlincd_worker": provider_field(typing.Any, default = None),
+        # The same for a target's library action only (`library_ksp_options`). Empty by default.
+        "library_ksp_options": provider_field(dict[str, list[str]], default = {}),
+        # Whether kotlincd replaces read-only outputs before an incremental round: Buck2 leaves a failed
+        # run's outputs read-only under `buck2.readonly_outputs`.
+        "reclaim_read_only_outputs": provider_field(bool, default = False),
         "rokoko_stubgen_so": provider_field(typing.Any, default = None),
         "semanticdb_kotlinc": provider_field(typing.Any, default = None),
         "semanticdb_sourceroot": provider_field(typing.Any, default = None),
+        # KSP processor name (`KSP:<provider class>`) -> `option=value` pairs given to KSP only in the
+        # source-only ABI action of a target that runs that processor. Empty by default.
+        "source_only_abi_ksp_options": provider_field(dict[str, list[str]], default = {}),
         "track_class_usage_plugin": provider_field(typing.Any, default = None),
         "track_files_which_skipped_compilation": provider_field(bool, default = False),
         "typechecker_cli": provider_field(typing.Any, default = None),

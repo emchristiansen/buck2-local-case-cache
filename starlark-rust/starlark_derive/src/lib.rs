@@ -24,7 +24,9 @@ use proc_macro::TokenStream;
 
 mod any_lifetime;
 mod bc;
+mod constructor;
 mod freeze;
+mod membership;
 mod module;
 mod pagable_brand;
 mod representations;
@@ -36,6 +38,7 @@ mod starlark_pagable_via_pagable;
 mod starlark_value;
 mod trace;
 mod type_matcher;
+mod typed_behaviour;
 mod union_input;
 mod unpack_value;
 mod util;
@@ -56,16 +59,21 @@ mod vtable;
 /// }
 /// ```
 ///
-/// Parameters operate as named parameters of a given type. Each parameter will be unpacked with `UnpackValue`, unless:
-///
-/// * It is type `Option`, in which case it will be considered optional.
-/// * It is a single argument of type `Arguments`, in which case all arguments will be passed together with minimal interpretation.
+/// Parameters operate as named parameters of a given type. Each parameter will be unpacked with `UnpackValue`,
+/// and is required unless it says a default. A single argument of type `Arguments` is the exception: all
+/// arguments are passed together with minimal interpretation.
 ///
 /// There are a number of attributes that can be add to each parameter by writing attributes before the
 /// parameter name:
 ///
-/// * `#[starlark(default = "a default")]` - provide a default for the parameter if it is omitted -- the value given here must
-///    be the exact same Rust type as the Rust argument
+/// * `#[starlark(default = "a default")]` - the default of the parameter: leaving the argument out is passing this value.
+///   It is a Starlark value that exists without a heap, written as any `starlark::values::ParamDefault`:
+///   `true`, `3`, `NoneType`, a string literal, `EmptyList`, or a static value. It has to be of the
+///   parameter's type, or the function does not compile.
+/// * `#[starlark(default = Absent)]` on a parameter of type `Option<T>` - leaving the argument out is passing
+///   nothing: the parameter is `None`, and an argument, `None` included, is `Some`. It is the last choice for an
+///   optional parameter, after a real default and after `default = NoneType` on a `NoneOr<T>`:
+///   `starlark::values::Absent` says when it is the right one.
 /// * `#[starlark(require = pos)]` - require the parameter to be passed by position, not named.
 /// * `#[starlark(require = named)]` - require the parameter to be passed by name, not by position.
 /// * `#[starlark(args)]` - treat the argument as `*args` in Starlark, receiving all additional positional arguments as a tuple.
@@ -189,7 +197,7 @@ pub fn derive_unpack_value(input: proc_macro::TokenStream) -> proc_macro::TokenS
 /// Derive the glue of a Starlark type's view over its representations: an enum with one
 /// `ValueTyped<'v, Rep>` variant per representation. Generates `ProvidesStaticType`, `Display`,
 /// `From` of each variant's `ValueTyped` (which `#[starlark_value]` builds a representation's
-/// `with_type` on), the view's `get` (the representations tried in order), and `UnpackValue`
+/// `get_typed` on), the view's `get` (the representations tried in order), and `UnpackValue`
 /// of the view as itself. The first variant's representation is the canonical one, whose type
 /// id is the type's.
 #[proc_macro_derive(StarlarkRepresentations)]
@@ -216,9 +224,19 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 ///   is `complex` (the unfrozen heap; both with `frozen_vtable`), `frozen_vtable` alone is
 ///   `frozen` (the frozen heap). `by_hand` writes nothing, for a representation that is built
 ///   from a recipe rather than by value.
+/// - `type_expr = by_hand`: do not write the type's `StarlarkTypeExpr` and
+///   `StarlarkTypeExprStable` impls, nor make it a union payload. For a type that writes them
+///   itself because its Rust type is generic and only one instantiation is the `StarlarkType`:
+///   `StarlarkList<'v, T>` is `list[T]` for every `T` and the type `list` at `T = Value<'v>`.
 ///
 /// At most one of `skip_vtable`, `no_freeze`, `frozen_vtable` may be given, and at most one
 /// of `no_freeze` and `alloc`.
+///
+/// `equals`, `compare`, `write_hash`, `at`, `is_in`, `length` and the operators (`add`, `mul`,
+/// `minus` and the rest) may be written in the block with a typed signature, in which case
+/// the trait's method is derived from the one written, and its typing too where the
+/// typechecker has one. The typed forms are documented on those methods of `StarlarkType`,
+/// with `add` for the operators.
 #[proc_macro_attribute]
 pub fn starlark_value(
     attr: proc_macro::TokenStream,

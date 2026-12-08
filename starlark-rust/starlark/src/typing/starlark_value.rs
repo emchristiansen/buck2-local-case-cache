@@ -28,6 +28,7 @@ use allocative::Allocative;
 use dupe::Dupe;
 #[cfg(feature = "pagable")]
 use pagable::StaticValue;
+use starlark_map::Hashed;
 use starlark_syntax::codemap::Span;
 
 use crate::typing::Ty;
@@ -37,13 +38,18 @@ use crate::typing::TypingOracleCtx;
 use crate::typing::TypingUnOp;
 use crate::typing::error::TypingError;
 use crate::typing::error::TypingNoContextError;
-use crate::typing::ty::TypeRenderConfig;
+use crate::typing::error::TypingNoContextOrInternalError;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::dict::value::FrozenDict;
 use crate::values::float::StarlarkFloat;
 use crate::values::list::value::FrozenList;
 use crate::values::none::NoneType;
+use crate::values::predicate::AnyRepresentation;
+use crate::values::predicate::Membership;
+use crate::values::predicate::Memberships;
+use crate::values::predicate::Predicate;
+use crate::values::predicate::is_predicate;
 use crate::values::set::value::FrozenSet;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::string::str_type::StarlarkStr;
@@ -68,6 +74,9 @@ pub struct TyStarlarkValueVTable {
     type_name: &'static str,
     vtable: StarlarkTypeVTable,
     starlark_type_id: StarlarkTypeId,
+    /// What the vtable of a representation holds: the typechecker reads the list that the
+    /// runtime check reads.
+    memberships: &'static [Membership<AnyRepresentation>],
 }
 
 // `StarlarkTypeVTable` contains function pointers which don't implement `Ord`,
@@ -130,12 +139,14 @@ impl<T: ?Sized> HasTyVTable for T {}
 pub struct TyStarlarkValueVTableGet<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
 
 impl<'v, T: StarlarkValue<'v>> TyStarlarkValueVTableGet<'v, T> {
-    /// Everything here is the type's, so the representations of a type hold equal vtables.
+    /// Everything here is the type's, so the representations of a type hold equal vtables,
+    /// but for the conversions of `memberships`, which nothing calls from here.
     #[doc(hidden)]
     pub const VTABLE: TyStarlarkValueVTable = TyStarlarkValueVTable {
         type_name: <T::Type as StarlarkType<'v>>::TYPE,
         vtable: StarlarkTypeVTableGet::<T::Type>::VTABLE,
         starlark_type_id: StarlarkTypeId::of::<T>(),
+        memberships: Membership::in_vtable(<T::Type as Memberships<'v, T>>::MEMBERSHIPS),
     };
 }
 
@@ -235,7 +246,11 @@ impl Debug for TyStarlarkValue {
 
 impl Display for TyStarlarkValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        self.fmt_with_config(f, &TypeRenderConfig::Default)
+        f.write_str(match self.vtable.type_name {
+            "string" => "str",
+            "NoneType" => "None",
+            name => name,
+        })
     }
 }
 
@@ -368,42 +383,39 @@ impl TyStarlarkValue {
     }
 
     /// Result of applying unary operator to this type.
-    pub(crate) fn un_op(self, un_op: TypingUnOp) -> Result<TyStarlarkValue, TypingNoContextError> {
-        let has = match un_op {
-            TypingUnOp::Plus => self.vtable.vtable.HAS_plus,
-            TypingUnOp::Minus => self.vtable.vtable.HAS_minus,
-            TypingUnOp::BitNot => self.vtable.vtable.HAS_bit_not,
-        };
-        if has {
-            Ok(self)
-        } else {
-            Err(TypingNoContextError)
-        }
+    pub(crate) fn un_op(self, un_op: TypingUnOp) -> Result<Ty, TypingNoContextError> {
+        (self.vtable.vtable.un_op_result)(un_op).ok_or(TypingNoContextError)
     }
 
-    pub(crate) fn bin_op(self, op: TypingBinOp, rhs: &TyBasic) -> Result<Ty, TypingNoContextError> {
-        match (self.vtable.vtable.bin_op_ty)(op, rhs) {
-            Some(ty) => Ok(ty),
-            None => Err(TypingNoContextError),
-        }
+    /// The type of `self op rhs`.
+    pub(crate) fn bin_op(
+        self,
+        op: TypingBinOp,
+        rhs: &TyBasic,
+        oracle: &TypingOracleCtx,
+    ) -> Result<Ty, TypingNoContextOrInternalError> {
+        oracle.operator_result((self.vtable.vtable.bin_op_signatures)(op), rhs)
     }
 
+    /// The type of `lhs op self`, when `lhs` does not have the operator for `self`.
     pub(crate) fn rbin_op(
         self,
         op: TypingBinOp,
         lhs: &TyBasic,
-    ) -> Result<Ty, TypingNoContextError> {
-        match (self.vtable.vtable.rbin_op_ty)(lhs, op) {
-            Some(ty) => Ok(ty),
-            None => Err(TypingNoContextError),
-        }
+        oracle: &TypingOracleCtx,
+    ) -> Result<Ty, TypingNoContextOrInternalError> {
+        oracle.operator_result((self.vtable.vtable.rbin_op_signatures)(op), lhs)
     }
 
-    pub(crate) fn index(self, _index: &TyBasic) -> Result<Ty, TypingNoContextError> {
-        if self.vtable.vtable.HAS_at {
-            Ok(Ty::any())
-        } else {
-            Err(TypingNoContextError)
+    /// The type of `self[index]`.
+    pub(crate) fn index(
+        self,
+        index: &TyBasic,
+        oracle: &TypingOracleCtx,
+    ) -> Result<Ty, TypingNoContextOrInternalError> {
+        match (self.vtable.vtable.at_signature)() {
+            Some(signature) => oracle.operator_result(vec![signature], index),
+            None => Err(TypingNoContextOrInternalError::Typing),
         }
     }
 
@@ -421,10 +433,27 @@ impl TyStarlarkValue {
         self.vtable.vtable.HAS_at
     }
 
+    /// The predicate types the type says it is a member of.
+    pub(crate) fn implemented_predicates(self) -> Vec<Predicate> {
+        self.vtable
+            .memberships
+            .iter()
+            .map(|membership| membership.predicate())
+            .collect()
+    }
+
+    /// Whether the type says it is a member of the predicate type.
+    pub(crate) fn implements(self, predicate: Predicate) -> bool {
+        self.vtable
+            .memberships
+            .iter()
+            .any(|membership| is_predicate(membership.predicate(), predicate))
+    }
+
     pub(crate) fn attr_from_methods(self, name: &str) -> Result<Ty, TypingNoContextError> {
-        if let Some(methods) = (self.vtable.vtable.get_methods)() {
-            if let Some(ty) = methods.get_ty(name) {
-                return Ok(ty);
+        if let Some(members) = self.vtable.vtable.members {
+            if let Some(member) = members.table().get_str(Hashed::new(name)) {
+                return Ok(member.ty());
             }
         }
         Err(TypingNoContextError)
@@ -493,26 +522,6 @@ impl TyStarlarkValue {
             matcher.str()
         } else {
             matcher.alloc(StarlarkTypeIdMatcher::new(self))
-        }
-    }
-
-    pub(crate) fn fmt_with_config(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        config: &TypeRenderConfig,
-    ) -> fmt::Result {
-        let type_name = match self.vtable.type_name {
-            "string" => "str",
-            "NoneType" => "None",
-            name => name,
-        };
-        match config {
-            TypeRenderConfig::Default => write!(f, "{type_name}"),
-            TypeRenderConfig::LinkedType {
-                render_linked_ty_starlark_value,
-            } => {
-                write!(f, "{}", render_linked_ty_starlark_value(self))
-            }
         }
     }
 }

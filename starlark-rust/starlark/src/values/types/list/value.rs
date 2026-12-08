@@ -29,33 +29,39 @@ use std::slice;
 
 use allocative::Allocative;
 use display_container::fmt_container;
+use dupe::Dupe;
 use serde::Serialize;
-use starlark_derive::StarlarkRepresentations;
 use starlark_derive::Trace;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::Methods;
 use crate::hint::likely;
 use crate::hint::unlikely;
 use crate::private::Private;
 use crate::static_starlark_value;
 use crate::typing::Ty;
+use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
+use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::array::Array;
 use crate::values::comparison::compare_slice;
 use crate::values::comparison::equals_slice;
 use crate::values::error::ValueError;
+use crate::values::function::SpecialBuiltinFunction;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
-use crate::values::list::ListRef;
+use crate::values::list::AllocList;
+use crate::values::list::StarlarkList;
+use crate::values::list::globals::ListFunctionTy;
+use crate::values::none::NoneOr;
+use crate::values::typing::StarlarkIter;
 
 #[derive(Clone, Default, Trace, Debug, ProvidesStaticType, Allocative)]
 #[repr(transparent)]
@@ -137,7 +143,8 @@ impl<'v> ListData<'v> {
     }
 
     /// Return an error if there's at least one iterator over the list.
-    fn check_can_mutate(&self) -> anyhow::Result<()> {
+    #[inline]
+    pub(crate) fn check_can_mutate(&self) -> anyhow::Result<()> {
         if unlikely(self.content.get().as_ref().iter_count_is_non_zero()) {
             return Err(ValueError::MutationDuringIteration.into());
         }
@@ -365,24 +372,22 @@ pub(crate) fn display_list(xs: &[Value], f: &mut fmt::Formatter<'_>) -> fmt::Res
     fmt_container(f, "[", "]", xs.iter())
 }
 
-starlark::methods_static!(LIST_METHODS = crate::values::types::list::methods::list_methods);
-
-/// A `list` in either of its representations.
-#[derive(Debug, Clone, Copy, StarlarkRepresentations)]
-pub(crate) enum ListView<'v> {
+/// Which of its representations a list is, with the representation.
+#[derive(Debug, Clone, Copy, Dupe)]
+pub(crate) enum ListRepr<'v> {
     Frozen(ValueTyped<'v, ListGen<FrozenListData<'v>>>),
     Unfrozen(ValueTyped<'v, ListGen<ListData<'v>>>),
 }
 
 /// `$e` with `$x` bound to the representation's `ListLike`.
 macro_rules! with_list {
-    ($self:expr, |$x:ident| $e:expr) => {
-        match $self {
-            ListView::Frozen($x) => {
+    ($repr:expr, |$x:ident| $e:expr) => {
+        match $repr {
+            ListRepr::Frozen($x) => {
                 let $x = &$x.as_ref().0;
                 $e
             }
-            ListView::Unfrozen($x) => {
+            ListRepr::Unfrozen($x) => {
                 let $x = &$x.as_ref().0;
                 $e
             }
@@ -390,23 +395,92 @@ macro_rules! with_list {
     };
 }
 
-impl<'v> ListView<'v> {
+impl<'v> ListRepr<'v> {
+    /// `value` as a list, if it is one. The representation is told by whether the value is
+    /// frozen, so one representation is tested, not both in turn.
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
+    pub(crate) fn of_value(value: Value<'v>) -> Option<Self> {
+        if value.is_frozen() {
+            ValueTyped::new(value).map(ListRepr::Frozen)
+        } else {
+            ValueTyped::new(value).map(ListRepr::Unfrozen)
+        }
+    }
+
     #[inline]
-    fn content(self) -> &'v [Value<'v>] {
+    pub(crate) fn to_value(self) -> Value<'v> {
+        match self {
+            ListRepr::Frozen(x) => x.to_value(),
+            ListRepr::Unfrozen(x) => x.to_value(),
+        }
+    }
+
+    /// The items as they are now. The slice does not follow a list that changes: what holds
+    /// it across code that can change the list reads stale items.
+    #[inline]
+    pub(crate) fn content(self) -> &'v [Value<'v>] {
         with_list!(self, |l| l.content())
     }
 }
 
-#[starlark_value(type = ListData::TYPE)]
-impl<'v> StarlarkType<'v> for ListView<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(LIST_METHODS.methods())
+/// A list of the items of `list` `times` times over: `list * times` and `times * list`.
+// Inlined into `mul` and `rmul`, as `Tuple::repeated` is.
+#[inline(always)]
+fn repeated<'v>(
+    list: StarlarkList<'v>,
+    times: i32,
+    heap: Heap<'v>,
+) -> ValueOf<'v, StarlarkList<'v>> {
+    let content = list.content();
+    let mut result = Vec::with_capacity(content.len() * cmp::max(0, times) as usize);
+    for _ in 0..times {
+        result.extend(content.iter());
+    }
+    heap.alloc_list(&result)
+}
+
+#[starlark_value(type = ListData::TYPE, type_expr = by_hand, methods = crate::values::types::list::methods::list_methods)]
+impl<'v> StarlarkType<'v> for StarlarkList<'v> {
+    /// [list](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list
+    /// ): construct a list.
+    ///
+    /// `list(x)` returns a new list containing the elements of the
+    /// iterable sequence x.
+    ///
+    /// With no argument, `list()` returns a new empty list.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// list()        == []
+    /// list((1,2,3)) == [1, 2, 3]
+    /// # "#);
+    /// # starlark::assert::fail(r#"
+    /// list("strings are not iterable") # error: expected `typing.Iterable`
+    /// # "#, r#"expected `typing.Iterable`"#);
+    /// ```
+    #[starlark(
+        constructor,
+        speculative_exec_safe,
+        special_builtin_function = SpecialBuiltinFunction::List,
+        ty_custom_function = ListFunctionTy,
+    )]
+    fn list(
+        #[starlark(require = pos, default = EmptyList)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
+        Ok(if let Some(xs) = StarlarkList::from_value(a.to_value()) {
+            heap.alloc_list(xs.content())
+        } else {
+            let it = a.to_value().iterate(heap)?;
+            heap.alloc(AllocList(it))
+        })
     }
 
-    fn collect_repr(&self, s: &mut String) {
+    fn collect_repr(this: Self, s: &mut String) {
         // Fast path as repr() for lists is quite hot
         s.push('[');
-        for (i, v) in self.content().iter().enumerate() {
+        for (i, v) in this.content().iter().enumerate() {
             if i != 0 {
                 s.push_str(", ");
             }
@@ -415,40 +489,39 @@ impl<'v> StarlarkType<'v> for ListView<'v> {
         s.push(']');
     }
 
-    fn collect_repr_cycle(&self, collector: &mut String) {
+    fn collect_repr_cycle(_this: Self, collector: &mut String) {
         collector.push_str("[...]");
     }
 
-    fn to_bool(&self) -> bool {
-        !self.content().is_empty()
+    fn to_bool(this: Self) -> bool {
+        !this.is_empty()
     }
 
-    fn equals(&self, other: Value<'v>) -> crate::Result<bool> {
-        match ListRef::from_value(other) {
-            None => Ok(false),
-            Some(other) => equals_slice(self.content(), &other.content, |x, y| x.equals(*y)),
-        }
+    // The operand's items are read before the list's own, here and in `compare` and `add`: the
+    // compiler then tells the operand's representations apart once, where its type is tested,
+    // and not again after the list is read (measured: 2 instructions).
+    fn equals(this: Self, other: Self) -> crate::Result<bool> {
+        let other = other.content();
+        equals_slice(this.content(), other, |x, y| x.equals(*y))
     }
 
-    fn compare(&self, other: Value<'v>) -> crate::Result<Ordering> {
-        match ListRef::from_value(other) {
-            None => ValueError::unsupported_with(self, "cmp()", other),
-            Some(other) => compare_slice(self.content(), &other.content, |x, y| x.compare(*y)),
-        }
+    fn compare(this: Self, other: Self) -> crate::Result<Ordering> {
+        let other = other.content();
+        compare_slice(this.content(), other, |x, y| x.compare(*y))
     }
 
-    fn at(&self, index: Value, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        let content = self.content();
+    fn at(this: Self, index: i32) -> crate::Result<Value<'v>> {
+        let content = this.content();
         let i = convert_index(index, content.len() as i32)? as usize;
         Ok(content[i])
     }
 
-    fn length(&self) -> crate::Result<i32> {
-        Ok(self.content().len() as i32)
+    fn length(this: Self) -> i32 {
+        this.len() as i32
     }
 
-    fn is_in(&self, other: Value<'v>) -> crate::Result<bool> {
-        for x in self.content().iter() {
+    fn is_in(this: Self, other: Value<'v>) -> crate::Result<bool> {
+        for x in this.content().iter() {
             if x.equals(other)? {
                 return Ok(true);
             }
@@ -457,59 +530,54 @@ impl<'v> StarlarkType<'v> for ListView<'v> {
     }
 
     fn slice(
-        &self,
-        start: Option<Value>,
-        stop: Option<Value>,
-        stride: Option<Value>,
+        this: Self,
+        start: NoneOr<i32>,
+        stop: NoneOr<i32>,
+        stride: NoneOr<i32>,
         heap: Heap<'v>,
-    ) -> crate::Result<Value<'v>> {
-        let xs = self.content();
-        let res = apply_slice(xs, start, stop, stride)?;
+    ) -> crate::Result<ValueOf<'v, StarlarkList<'v>>> {
+        let res = apply_slice(
+            this.content(),
+            start.into_option(),
+            stop.into_option(),
+            stride.into_option(),
+        )?;
         Ok(heap.alloc_list(&res))
     }
 
-    unsafe fn iterate(&self, me: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        unsafe { Ok(with_list!(self, |l| l.new_iter(me))) }
+    unsafe fn iterate(this: Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        unsafe { Ok(with_list!(this.repr(), |l| l.new_iter(this.to_value()))) }
     }
 
-    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
-        unsafe { with_list!(self, |l| l.iter_size_hint(index)) }
+    unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
+        unsafe { with_list!(this.repr(), |l| l.iter_size_hint(index)) }
     }
 
-    unsafe fn iter_next(&self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
-        unsafe { with_list!(self, |l| l.iter_next(index)) }
+    unsafe fn iter_next(this: Self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
+        unsafe { with_list!(this.repr(), |l| l.iter_next(index)) }
     }
 
-    unsafe fn iter_stop(&self) {
-        unsafe { with_list!(self, |l| l.iter_stop()) }
+    unsafe fn iter_stop(this: Self) {
+        unsafe { with_list!(this.repr(), |l| l.iter_stop()) }
     }
 
-    fn add(&self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        ListRef::from_value(other)
-            .map(|other| Ok(heap.alloc_list_concat(self.content(), other.content())))
+    fn add(this: Self, other: Self, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
+        let other = other.content();
+        heap.alloc_list_concat(this.content(), other)
     }
 
-    fn mul(&self, other: Value, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        let l = match i32::unpack_value(other) {
-            Ok(Some(l)) => l,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        let content = self.content();
-        let mut result = Vec::with_capacity(content.len() * cmp::max(0, l) as usize);
-        for _ in 0..l {
-            result.extend(content.iter());
-        }
-        Some(Ok(heap.alloc_list(&result)))
+    fn mul(this: Self, times: i32, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
+        repeated(this, times, heap)
     }
 
-    fn rmul(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        self.mul(lhs, heap)
+    fn rmul(this: Self, times: i32, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
+        repeated(this, times, heap)
     }
 
-    fn set_at(&self, index: Value<'v>, alloc_value: Value<'v>) -> crate::Result<()> {
-        let i = convert_index(index, self.content().len() as i32)? as usize;
-        with_list!(self, |l| l.set_at(i, alloc_value))
+    fn set_at(this: Self, index: Value<'v>, alloc_value: Value<'v>) -> crate::Result<()> {
+        let index = i32::unpack_value_err(index)?;
+        let i = convert_index(index, this.len() as i32)? as usize;
+        with_list!(this.repr(), |l| l.set_at(i, alloc_value))
     }
 
     fn get_type_starlark_repr() -> Ty {
@@ -519,7 +587,7 @@ impl<'v> StarlarkType<'v> for ListView<'v> {
 
 #[starlark_value]
 impl<'v> StarlarkValue<'v> for ListGen<ListData<'v>> {
-    type Type = ListView<'v>;
+    type Type = StarlarkList<'v>;
 
     fn is_special(_: Private) -> bool
     where
@@ -531,7 +599,7 @@ impl<'v> StarlarkValue<'v> for ListGen<ListData<'v>> {
 
 #[starlark_value]
 impl<'v> StarlarkValue<'v> for ListGen<FrozenListData<'v>> {
-    type Type = ListView<'v>;
+    type Type = StarlarkList<'v>;
 
     fn is_special(_: Private) -> bool
     where

@@ -45,8 +45,11 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
         buck.cwd().join(".bucksettings.toml"),
         "[analysis]\nrecord_requested_anon_targets = false\n",
     )?;
-    let home_local = buck.settings_home_dir().join(".bucksettings.local.toml");
-    std::fs::write(&home_local, "[log_download]\nlog_url = \"https://home/\"\n")?;
+    let repo_local = buck.cwd().join(".bucksettings.local.toml");
+    std::fs::write(
+        &repo_local,
+        "[log_download]\nlog_url = \"https://repo-local/\"\n",
+    )?;
     std::fs::File::options()
         .append(true)
         .open(buck.cwd().join(".buckconfig"))?
@@ -85,11 +88,11 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
     assert_eq!(anon["internal_default"], true);
 
     let log_url = entries["log_download.log_url"];
-    assert_eq!(log_url["value"], "https://home/");
+    assert_eq!(log_url["value"], "https://repo-local/");
     assert_eq!(log_url["origin"]["kind"], "local");
     assert_eq!(
         log_url["origin"]["path"],
-        home_local.to_string_lossy().as_ref()
+        repo_local.to_string_lossy().as_ref()
     );
 
     let enabled = entries["agent_materialization.enabled"];
@@ -152,5 +155,28 @@ async fn test_text_report(buck: &Buck) -> anyhow::Result<()> {
     assert!(result.stdout.contains("defer_field_reads = true"));
     assert!(result.stdout.contains("(default)"));
     assert!(result.stdout.contains("overridable in:"));
+    Ok(())
+}
+
+#[buck_test(
+    meta_only = "open source builds allow every override, so there is no policy to enforce"
+)]
+async fn test_non_overridable_setting_rejected_from_setting(buck: &Buck) -> anyhow::Result<()> {
+    // `default_intersection` allows no overrides.
+    let failed = buck
+        .audit(&[
+            "settings",
+            "--setting",
+            "package_visibility.default_intersection=enforce",
+        ])
+        .await
+        .expect_failure();
+    assert!(
+        failed
+            .stderr
+            .contains("cannot be overridden from `--setting`"),
+        "unexpected stderr: {}",
+        failed.stderr
+    );
     Ok(())
 }

@@ -195,6 +195,16 @@ def python_executable_attrs() -> dict[str, Attr]:
             "bolt_profile": attrs.option(attrs.source(), default = None),
             "compiler_flags": attrs.list(attrs.arg(anon_target_compatible = True), default = []),
             "cxx_main": attrs.source(default = "prelude//python/tools:embedded_main.cpp"),
+            "debuginfo_beside_par": attrs.bool(
+                default = True,
+                doc = """
+            Copy the PAR's separate debug info (debug info extracted under `strip_libpar = "extract"`,
+            the `.dwp` files packaged beside the PAR under `extract`, and HIP device sidecars) into a
+            `#debuginfo` directory beside the PAR. This makes the debug info an input of the PAR
+            action. When `False`, the debug info is still available through the `par-debuginfo`
+            subtarget.
+        """,
+            ),
             "enable_distributed_thinlto": attrs.bool(default = False),
             "exe_allow_cache_upload": attrs.bool(
                 default = False,
@@ -204,7 +214,13 @@ def python_executable_attrs() -> dict[str, Attr]:
             ),
             "executable_name": attrs.option(attrs.string(), default = None),
             "inplace_build_args": attrs.list(attrs.arg(), default = []),
-            "interpreter_args": attrs.list(attrs.string(), default = []),
+            "interpreter_args": attrs.list(
+                attrs.string(),
+                default = [],
+                doc = """
+                Options to pass to the Python interpreter when the executable starts, for example `-O`.
+            """,
+            ),
             "lazy_imports_analyzer": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
             "link_group": attrs.option(attrs.string(), default = None),
             "link_group_map": LINK_GROUP_MAP_ATTR,
@@ -253,11 +269,30 @@ def python_executable_attrs() -> dict[str, Attr]:
             "optimize_for_action_throughput": attrs.bool(default = False),
             "package_split_dwarf_dwp": attrs.bool(default = False),
             "par_style": attrs.option(attrs.string(), default = None),
-            "resources": attrs.named_set(attrs.one_of(attrs.dep(), attrs.source(allow_directory = True)), sorted = True, default = []),
+            "resources": attrs.named_set(
+                attrs.one_of(attrs.dep(), attrs.source(allow_directory = True)),
+                sorted = True,
+                default = [],
+                doc = """
+                Static files to package with the executable, next to the resources of the libraries it depends
+                on. Each entry is a file or a target whose output is used. It is placed under `base_module`,
+                which defaults to the directory of the package, at its path relative to the package, or for a
+                target at the path of its output. To choose the part after `base_module`, use a dictionary
+                from that path to the file. The files can be read at runtime with the
+                [importlib.resources](https://docs.python.org/3/library/importlib.resources.html) module.
+            """,
+            ),
             "run_with_inplace": attrs.bool(default = False),
             "runtime_bundle": attrs.option(attrs.dep(providers = [PythonRuntimeBundleInfo]), default = None),
             "runtime_bundle_full": attrs.bool(default = False),
-            "runtime_env": attrs.option(attrs.dict(key = attrs.string(), value = attrs.string()), default = None),
+            "runtime_env": attrs.option(
+                attrs.dict(key = attrs.string(), value = attrs.string()),
+                default = None,
+                doc = """
+                Environment variables to set when the executable starts, as a dictionary from the name of a
+                variable to its value.
+            """,
+            ),
             "runtime_libs": attrs.dict(
                 key = attrs.string(),
                 value = attrs.dep(),
@@ -286,6 +321,15 @@ def python_executable_attrs() -> dict[str, Attr]:
             "_cxx_toolchain": toolchains_common.cxx(),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_gen_build_info": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
+            # Stable build-info generation ignores per-build `-c build_info.*`
+            # overrides, so the placeholder DSO is generated with the bare
+            # tool: the config-baked tool would re-run on every host change
+            # with identical outputs.
+            "_gen_build_info_no_config": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
+            # Generate the build-info DSO after the native link (which
+            # links a stable-mode placeholder instead). Off by default until
+            # the late build-info patch plumbing is in place everywhere.
+            "_generate_build_info_after_link": attrs.bool(default = False),
             "_generated_build_info_enabled": attrs.bool(default = False),
             "_generated_build_info_mode": attrs.enum(["full", "stable"], default = "stable"),
             "_generated_build_info_spec": BUILD_INFO_ATTR,

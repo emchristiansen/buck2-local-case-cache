@@ -57,23 +57,20 @@ use crate::execute::result::CommandExecutionMetadata;
 use crate::execute::result::CommandExecutionResult;
 use crate::execute::write_action_cache::WriteActionCache;
 
-#[derive(Copy, Dupe, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Dupe, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActionExecutionTimingData {
     pub wall_time: Duration,
-}
-
-impl Default for ActionExecutionTimingData {
-    fn default() -> Self {
-        Self {
-            wall_time: Duration::ZERO,
-        }
-    }
+    /// For `run` actions, time spent before checking caches.
+    pub prepare_command: Option<Duration>,
+    /// For `run` actions, time spent after the result arrived.
+    pub finish_action: Option<Duration>,
 }
 
 impl From<CommandExecutionMetadata> for ActionExecutionTimingData {
     fn from(command: CommandExecutionMetadata) -> Self {
         Self {
             wall_time: command.time_span.duration(),
+            ..Default::default()
         }
     }
 }
@@ -214,10 +211,7 @@ impl CommandExecutor {
                 && let Some(worker) = request.worker()
                 && let Some(key) = worker.remote_key.as_ref()
             {
-                platform.properties.push(RE::Property {
-                    name: "persistentWorkerKey".to_owned(),
-                    value: key.to_string(),
-                });
+                set_persistent_worker_key(&mut platform, key.to_string());
                 // TODO[AH] Ideally, Buck2 could generate an argfile on the fly.
                 for arg in request.args() {
                     if !(arg.starts_with("@")
@@ -274,6 +268,29 @@ impl CommandExecutor {
             buck2_error::Ok(action)
         })
     }
+}
+
+/// Routes the action to the remote persistent worker for `key`.
+///
+/// REAPI requires the properties of a platform to be sorted by name, and servers such as
+/// Buildbarn reject a platform where they are not.
+fn set_persistent_worker_key(platform: &mut RE::Platform, key: String) {
+    const NAME: &str = "persistentWorkerKey";
+    // BuildBuddy ignores the case of a name and takes the last value, so a
+    // `persistentworkerkey` of the platform's own would win over this one.
+    platform
+        .properties
+        .retain(|p| !p.name.eq_ignore_ascii_case(NAME));
+    let index = platform
+        .properties
+        .partition_point(|p| p.name.as_str() < NAME);
+    platform.properties.insert(
+        index,
+        RE::Property {
+            name: NAME.to_owned(),
+            value: key,
+        },
+    );
 }
 
 fn re_create_action(
@@ -420,6 +437,17 @@ fn re_create_action(
         ..Default::default()
     };
 
+    // REAPI 2.2 moved the platform from the `Command` to the `Action`. Servers differ in which
+    // one they read, so both carry it. Meta RE's `Action` has no platform field.
+    #[cfg(not(fbcode_build))]
+    #[expect(
+        deprecated,
+        reason = "`Command.platform` is still sent, for servers that read it"
+    )]
+    {
+        action.platform = command.platform.clone();
+    }
+
     #[cfg(fbcode_build)]
     if let Some(custom_image) = remote_execution_custom_image {
         action.caf_image_fbpkg = Some(RE::CafImageFbpkg {
@@ -518,4 +546,120 @@ fn set_action_network_access(
         ExecutorNetworkAccess::Loopback => RE::NetworkIsolationType::Loopback,
         ExecutorNetworkAccess::Private => RE::NetworkIsolationType::Private,
     } as i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    fn property(name: &str, value: &str) -> RE::Property {
+        RE::Property {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_persistent_worker_key_is_inserted_in_order() {
+        let mut platform = RE::Platform {
+            properties: vec![
+                property("OSFamily", "linux"),
+                property("recycle-runner", "true"),
+            ],
+        };
+
+        set_persistent_worker_key(&mut platform, "key".to_owned());
+
+        assert_eq!(
+            platform.properties,
+            vec![
+                property("OSFamily", "linux"),
+                property("persistentWorkerKey", "key"),
+                property("recycle-runner", "true"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_persistent_worker_key_replaces_the_platforms_own() {
+        let mut platform = RE::Platform {
+            properties: vec![
+                property("OSFamily", "linux"),
+                property("persistentWorkerKey", "from the platform"),
+                property("persistentworkerkey", "from the platform"),
+                property("recycle-runner", "true"),
+            ],
+        };
+
+        set_persistent_worker_key(&mut platform, "key".to_owned());
+
+        assert_eq!(
+            platform.properties,
+            vec![
+                property("OSFamily", "linux"),
+                property("persistentWorkerKey", "key"),
+                property("recycle-runner", "true"),
+            ]
+        );
+    }
+
+    fn decode<M: Message + Default>(prepared: &ActionDigestAndBlobs, digest: &RE::Digest) -> M {
+        let (_, blob) = prepared
+            .blobs
+            .iter()
+            .find(|(blob_digest, _)| blob_digest.to_grpc() == *digest)
+            .expect("the message should be among the blobs");
+        M::decode(blob.0.as_slice()).expect("the blob should decode")
+    }
+
+    #[test]
+    fn test_platform_is_on_the_command_and_the_action() {
+        let digest_config = DigestConfig::testing_default();
+        let platform = RE::Platform {
+            properties: vec![property("OSFamily", "linux")],
+        };
+        let prepared = re_create_action(
+            Vec::new(),
+            vec!["true".to_owned()],
+            &[],
+            ProjectRelativePath::empty(),
+            &BuckFixedSortedMap::default(),
+            &TrackedFileDigest::empty(digest_config.cas_digest_config()),
+            None,
+            platform.clone(),
+            false,
+            digest_config,
+            OutputPathsBehavior::Compatibility,
+            None,
+            false,
+            &Vec::new(),
+            &Vec::new(),
+            &None,
+            &[],
+            &None,
+            false,
+            false,
+            None,
+        )
+        .expect("the action should be created")
+        .action_and_blobs;
+
+        let action: RE::Action = decode(&prepared, &prepared.action.to_grpc());
+        let command_digest = action.command_digest.as_ref().expect("a command digest");
+        let command: RE::Command = decode(&prepared, command_digest);
+
+        #[cfg_attr(
+            not(fbcode_build),
+            expect(
+                deprecated,
+                reason = "`Command.platform` is still sent, for servers that read it"
+            )
+        )]
+        let command_platform = command.platform.as_ref();
+        assert_eq!(command_platform, Some(&platform));
+        #[cfg(not(fbcode_build))]
+        assert_eq!(action.platform.as_ref(), Some(&platform));
+    }
 }

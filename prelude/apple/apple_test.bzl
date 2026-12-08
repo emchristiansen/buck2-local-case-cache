@@ -54,7 +54,7 @@ load(
     "get_apple_dsym_info_json",
     "get_deps_debuggable_infos",
 )
-load(":apple_entitlements.bzl", "entitlements_link_flags")
+load(":apple_entitlements.bzl", "embeds_entitlements_in_binary", "entitlements_link_flags")
 load(":apple_rpaths.bzl", "get_rpath_flags_for_tests")
 load(":apple_sdk.bzl", "get_apple_sdk_name")
 load(":apple_sdk_metadata.bzl", "WatchSimulatorSdkMetadata")
@@ -73,17 +73,6 @@ def apple_test_impl(ctx: AnalysisContext) -> [list[Provider], Promise]:
         test_host_app_binary = _get_test_host_app_binary(ctx, test_host_app_bundle)
         ui_test_target_app_bundle = _get_ui_test_target_app_bundle(ctx)
 
-        objc_bridging_header_flags = (
-            [
-                # Disable bridging header -> PCH compilation to mitigate an issue in Xcode 13 beta.
-                "-disable-bridging-pch",
-                "-import-objc-header",
-                cmd_args(ctx.attrs.bridging_header),
-            ]
-            if ctx.attrs.bridging_header
-            else []
-        )
-
         shared_library_flags = ["-bundle"]
 
         # Embedding entitlements (if present) means that we can skip adhoc codesigning
@@ -99,7 +88,7 @@ def apple_test_impl(ctx: AnalysisContext) -> [list[Provider], Promise]:
             AppleLibraryAdditionalParams(
                 rule_type = "apple_test",
                 extra_exported_link_flags = get_test_framework_linker_flags(ctx) + _get_bundle_loader_flags(test_host_app_binary),
-                extra_swift_compiler_flags = _get_test_framework_search_paths_flags(ctx) + objc_bridging_header_flags,
+                extra_swift_compiler_flags = _get_test_framework_search_paths_flags(ctx),
                 shared_library_flags = SharedLibraryFlagOverrides(
                     # When `-bundle` is used we can't use the `-install_name` args, thus we keep this field empty.
                     shared_library_name_linker_flags_format = [],
@@ -383,6 +372,7 @@ def _xcode_populate_attributes(
 ) -> dict[str, typing.Any]:
     data = apple_populate_xcode_attributes(ctx = ctx, srcs = srcs, argsfiles = argsfiles, product_name = ctx.attrs.name)
     data[XcodeDataInfoKeys.OUTPUT] = xctest_bundle
+    data[XcodeDataInfoKeys.ENTITLEMENTS_IN_BINARY] = embeds_entitlements_in_binary(ctx)
 
     # TODO: We should be able to extract this information in BXL. XcodeData is primarily necessary for derived data from the rules.
     if ctx.attrs.ui_test_target_app:

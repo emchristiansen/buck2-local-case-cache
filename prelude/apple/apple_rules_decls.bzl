@@ -974,7 +974,9 @@ apple_resource = prelude_rule(
                 doc = """
                 Specifies the destination in the final application bundle where resource will be copied. Possible
                  values: "resources", "frameworks", "executables", "plugins", "xpcservices", "loginitems",
-                 "launchagents" (macOS `Contents/Library/LaunchAgents`), "extensionkit_extensions".
+                 "launchagents" (macOS `Contents/Library/LaunchAgents`), "launchdaemons" (macOS
+                 `Contents/Library/LaunchDaemons`), "systemextensions" (macOS `Contents/Library/SystemExtensions`),
+                 "extensionkit_extensions".
             """,
             ),
             "codesign_on_copy": attrs.bool(
@@ -1105,7 +1107,6 @@ apple_test = prelude_rule(
         | apple_common.uses_modules_arg()
         | apple_common.xcode_product_type_arg()
         | {
-            "bridging_header": attrs.option(attrs.source(), default = None),
             "can_be_asset": attrs.option(attrs.bool(), default = None),
             "cxx_runtime_type": attrs.option(attrs.enum(CxxRuntimeType), default = None),
             "destination_specifier": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),

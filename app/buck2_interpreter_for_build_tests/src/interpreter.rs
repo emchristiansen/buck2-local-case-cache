@@ -13,23 +13,25 @@ use buck2_build_api::interpreter::rule_defs::register_rule_defs;
 use buck2_common::legacy_configs::cells::BuckConfigBasedCells;
 use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::configs::testing::TestConfigParserFileOps;
+use buck2_common::legacy_configs::configs::testing::parse_with_config_args;
 use buck2_common::package_listing::listing::PackageListing;
 use buck2_common::package_listing::listing::testing::PackageListingExt;
 use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::bzl::ImportPath;
+use buck2_core::cells::CellAliasResolver;
+use buck2_core::cells::CellResolver;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::cell_path_with_allowed_relative_dir::CellPathWithAllowedRelativeDir;
+use buck2_core::cells::cell_root_path::CellRootPathBuf;
+use buck2_core::cells::name::CellName;
 use buck2_interpreter::file_loader::LoadedModules;
 use buck2_interpreter::paths::module::OwnedStarlarkModulePath;
 use buck2_interpreter::paths::path::StarlarkPath;
 use buck2_interpreter_for_build::interpreter::testing::CellsData;
 use buck2_interpreter_for_build::interpreter::testing::Tester;
 use buck2_interpreter_for_build::interpreter::testing::run_simple_starlark_test;
-use buck2_node::attrs::inspect_options::AttrInspectOptions;
-use buck2_node::nodes::unconfigured::testing::targets_to_json;
 use dupe::Dupe;
 use indoc::indoc;
-use serde_json::json;
 
 #[test]
 fn test_eval_import() {
@@ -387,70 +389,6 @@ fn prelude_is_included() -> buck2_error::Result<()> {
 }
 
 #[test]
-fn test_package_import() -> buck2_error::Result<()> {
-    let mut tester = Tester::with_cells(buck2_interpreter_for_build::interpreter::testing::cells(
-        Some(indoc!(
-            r#"
-            [buildfile]
-                package_includes = src=>//include.bzl::func_alias=some_func
-        "#
-        )),
-    )?)?;
-
-    let import_path = ImportPath::testing_new("root//:include.bzl");
-    tester.add_import(
-        &import_path,
-        indoc!(
-            r#"
-            def _impl(ctx):
-                pass
-            export_file = rule(impl=_impl, attrs = {})
-
-            def some_func(name):
-                export_file(name = name)
-        "#
-        ),
-    )?;
-
-    let build_path = BuildFilePath::testing_new("root//src/package:BUCK");
-    let eval_result = tester.eval_build_file(
-        &build_path,
-        indoc!(
-            r#"
-                implicit_package_symbol("func_alias")(
-                    implicit_package_symbol("missing", "DEFAULT")
-                )
-                "#
-        ),
-        PackageListing::testing_files(&["file1.java", "file2.java"]),
-    )?;
-    assert_eq!(build_path.package(), eval_result.package());
-    assert_eq!(
-        json!({
-                "DEFAULT": {
-                    "__type__": "root//include.bzl:export_file",
-                    "compatible_with": [],
-                    "default_target_platform": null,
-                    "exec_compatible_with": [],
-                    "name": "DEFAULT",
-                    "target_compatible_with": [],
-                    "modifiers": [],
-                    "tests": [],
-                    "visibility": [],
-                    "within_view": ["PUBLIC"],
-                    "metadata": {},
-                },
-        }),
-        targets_to_json(
-            eval_result.targets(),
-            build_path.package(),
-            AttrInspectOptions::All
-        )?
-    );
-    Ok(())
-}
-
-#[test]
 fn eval() -> buck2_error::Result<()> {
     let mut tester = Tester::new()?;
     let content = indoc!(
@@ -468,6 +406,9 @@ fn eval() -> buck2_error::Result<()> {
 
                 assert_eq(package_name(), get_base_path())
 
+                assert_eq("root", get_cell_name())
+                assert_eq("root", get_root_cell_name())
+
                 export_file(name = "rule_name")
                 assert_eq(True, rule_exists("rule_name"))
                 assert_eq(False, rule_exists("not_rule_name"))
@@ -477,6 +418,73 @@ fn eval() -> buck2_error::Result<()> {
             "#
     );
     tester.run_starlark_test(content)?;
+    Ok(())
+}
+
+fn multi_cell_tester() -> buck2_error::Result<Tester> {
+    let resolver = CellResolver::testing_with_names_and_paths(&[
+        (
+            CellName::testing_new("root"),
+            CellRootPathBuf::testing_new(""),
+        ),
+        (
+            CellName::testing_new("foo"),
+            CellRootPathBuf::testing_new("foo"),
+        ),
+    ]);
+    let config = parse_with_config_args(
+        &[(
+            "root",
+            indoc!(
+                r#"
+                    [section]
+                        key = value
+                "#
+            ),
+        )],
+        "root",
+        &[],
+    )?;
+    let cell_alias_resolver = CellAliasResolver::new_for_non_root_cell(
+        CellName::testing_new("foo"),
+        resolver.root_cell_cell_alias_resolver(),
+        [],
+    )?;
+    Tester::with_cells((
+        cell_alias_resolver,
+        resolver,
+        config,
+        CellPathWithAllowedRelativeDir::new(CellPath::testing_new("foo//some/package"), None),
+    ))
+}
+
+#[test]
+fn multi_cell_names() -> buck2_error::Result<()> {
+    let mut tester = multi_cell_tester()?;
+    tester.add_import(
+        &ImportPath::testing_new("foo//some/package:defs.bzl"),
+        indoc!(
+            r#"
+            def assert_eq(a, b):
+                if a != b:
+                    fail("expected: %s got %s" % (a, b))
+
+            def test():
+                assert_eq("foo", get_cell_name())
+                assert_eq("root", get_root_cell_name())
+            "#
+        ),
+    )?;
+    tester.eval_build_file(
+        &BuildFilePath::testing_new("foo//some/package:BUCK"),
+        indoc!(
+            r#"
+            load(":defs.bzl", "test")
+            test()
+            "#
+        ),
+        PackageListing::testing_files(&["file1.java"]),
+    )?;
     Ok(())
 }
 

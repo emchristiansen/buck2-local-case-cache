@@ -29,7 +29,6 @@ use buck2_artifact::artifact::artifact_dyn::ArtifactDyn;
 use buck2_cli_proto::CommonBuildOptions;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::legacy_configs::dice::HasLegacyConfigs;
-use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_core::cells::CellResolver;
 use buck2_core::configuration::compatibility::MaybeCompatible;
 use buck2_core::configuration::data::ConfigurationData;
@@ -60,6 +59,7 @@ use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
+use buck2_settings::dice::HasInvocationBuckSettings;
 use buck2_sketches::DependencyGraphSketch;
 use buck2_wrapper_common::invocation_id::TraceId;
 use derivative::Derivative;
@@ -136,6 +136,9 @@ pub struct BuildReport {
     total_configured_graph_sketch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_category: Option<String>,
+    /// The test verdict before build errors take precedence in the CLI exit status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_exit_code: Option<i32>,
 }
 
 /// The fields that stored in the unconfigured `BuildReportEntry` for buck1 backcompat.
@@ -689,6 +692,7 @@ impl<'a> BuildReportCollector<'a> {
                 .map(|m| Self::convert_all_target_build_metrics(&m.all_targets_build_metrics)),
             total_configured_graph_sketch,
             error_category,
+            test_exit_code: None,
         })
     }
 
@@ -1168,7 +1172,7 @@ fn update_artifact_info(
 fn report_providers_name(label: &ConfiguredProvidersLabel) -> String {
     match label.name() {
         ProvidersName::Default => "DEFAULT".to_owned(),
-        ProvidersName::NonDefault(flavor) => match flavor.as_ref() {
+        ProvidersName::NonDefault(non_default) => match non_default.as_ref() {
             NonDefaultProvidersName::Named(names) => names.iter().join("|"),
         },
     }
@@ -1176,22 +1180,16 @@ fn report_providers_name(label: &ConfiguredProvidersLabel) -> String {
 
 pub async fn build_report_opts<'a>(
     ctx: &mut DiceComputations<'a>,
-    cell_resolver: &CellResolver,
     build_opts: &CommonBuildOptions,
     graph_properties_opts: GraphPropertiesOptions,
 ) -> buck2_error::Result<BuildReportOpts> {
     let esto = &build_opts.unstable_build_report_filename;
+    let settings = ctx.per_transaction_data().get_invocation_buck_settings();
+    let root_config = ctx.get_legacy_root_config_on_dice().await?;
     let build_report_opts = BuildReportOpts {
-        print_unconfigured_section: ctx
-            .parse_legacy_config_property(
-                cell_resolver.root_cell(),
-                BuckconfigKeyRef {
-                    section: "build_report",
-                    property: "print_unconfigured_section",
-                },
-            )
-            .await?
-            .unwrap_or(true),
+        print_unconfigured_section: settings
+            .build_report
+            .print_unconfigured_section(&mut root_config.view(ctx))?,
         unstable_include_failures_build_report: build_opts.unstable_include_failures_build_report,
         unstable_include_package_project_relative_paths: build_opts
             .unstable_include_package_project_relative_paths,
@@ -1248,8 +1246,9 @@ pub fn write_build_report(
     detailed_metrics: Option<DetailedAggregatedMetrics>,
     action_graph_sketch_result: Option<ActionGraphSketchResult>,
     artifact_path_sketch_result: Option<ArtifactPathSketchResult>,
+    test_exit_code: Option<i32>,
 ) -> Result<Option<String>, buck2_error::Error> {
-    let build_report = BuildReportCollector::convert(
+    let mut build_report = BuildReportCollector::convert(
         trace_id,
         artifact_fs,
         cell_resolver,
@@ -1269,6 +1268,7 @@ pub fn write_build_report(
         artifact_path_sketch_result,
         opts.graph_properties_opts,
     )?;
+    build_report.test_exit_code = test_exit_code;
 
     write_or_serialize_build_report(
         &build_report,
@@ -1406,13 +1406,8 @@ async fn process_streaming_build_result(
     let cell_resolver = ctx.ctx().get_cell_resolver().await?;
     let artifact_fs = ctx.ctx().get_artifact_fs().await?;
 
-    let build_report_opts = build_report_opts(
-        &mut ctx.ctx(),
-        &cell_resolver,
-        build_opts,
-        graph_properties_opts,
-    )
-    .await?;
+    let build_report_opts =
+        build_report_opts(&mut ctx.ctx(), build_opts, graph_properties_opts).await?;
 
     stream_build_report(
         build_report_opts,
@@ -1440,15 +1435,8 @@ async fn init_streaming_build_report(
     build_opts: &CommonBuildOptions,
     graph_properties_opts: GraphPropertiesOptions,
 ) -> buck2_error::Result<()> {
-    let cell_resolver = ctx.ctx().get_cell_resolver().await?;
-
-    let build_report_opts = build_report_opts(
-        &mut ctx.ctx(),
-        &cell_resolver,
-        build_opts,
-        graph_properties_opts,
-    )
-    .await?;
+    let build_report_opts =
+        build_report_opts(&mut ctx.ctx(), build_opts, graph_properties_opts).await?;
 
     initialize_streaming_build_report(build_report_opts, project_root, cwd)?;
 

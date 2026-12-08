@@ -48,6 +48,7 @@ use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 
 use crate::actions::impls::dep_file_fingerprint::DepFileFingerprintFormat;
 use crate::actions::impls::dep_file_fingerprint::StarlarkDepFileFingerprint;
@@ -183,10 +184,10 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
         dep_files_fingerprint_using_canonical_paths: bool,
         #[starlark(require = named, default = false)] pretty: bool,
         #[starlark(require = named, default = false)] absolute: bool,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
         #[starlark(require = named, default = false)]
         use_dep_files_placeholder_for_content_based_paths: bool,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -274,8 +275,8 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
         #[starlark(require = pos)] content: ValueOf<'v, HmapMappings<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -327,7 +328,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     ///   such as the path separator. Pass the group of the actions that read the output. Defaults
     ///   to the default execution group.
     ///
-    /// The content is often a string, but can be any `ArgLike` value. This is occasionally useful
+    /// The content is often a string, but can be any `CmdArgsLike` value. This is occasionally useful
     /// for generating scripts to run as a part of another action. `cmd_args` in the content are
     /// newline separated unless another delimiter is explicitly specified.
     fn write<'v>(
@@ -341,10 +342,10 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
         #[starlark(require = named, default = false)]
         dep_files_fingerprint_using_canonical_paths: bool,
         #[starlark(require = named, default = false)] absolute: bool,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
         #[starlark(require = named, default = false)]
         use_dep_files_placeholder_for_content_based_paths: bool,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -418,7 +419,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
 
         let (content_cli, written_macro_count, mut associated_artifacts) = match content {
             WriteContentArg::CommandLineArg(content) => {
-                let content_arg = content.get().0;
+                let content_arg = content.get();
                 let count = count_write_to_file_macros(allow_args, content_arg)?;
                 let associated_artifacts = get_cli_inputs(with_inputs, content_arg)?;
                 (content, count, associated_artifacts)

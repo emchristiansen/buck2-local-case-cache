@@ -12,27 +12,30 @@ use allocative::Allocative;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_dynamic_actions::dynamic_value::StarlarkDynamicValue;
+use buck2_node::metadata::key::MetadataKeyRef;
 use derivative::Derivative;
 use derive_more::Display;
 use dupe::Dupe;
 use lazy_cquery_ctx::StarlarkLazyCqueryCtx;
 use operation::StarlarkLazy;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
 use crate::bxl::starlark_defs::artifacts::LazyBuildArtifact;
 use crate::bxl::starlark_defs::context::BxlContext;
+use crate::bxl::starlark_defs::functions::PackagePathArg;
 use crate::bxl::starlark_defs::lazy_ctx::lazy_uquery_ctx::StarlarkLazyUqueryCtx;
 use crate::bxl::starlark_defs::providers_expr::ConfiguredProvidersLabelArg;
 use crate::bxl::starlark_defs::target_list_expr::ConfiguredTargetNodeArg;
@@ -89,20 +92,45 @@ impl<'v> StarlarkLazyCtx<'v> {
     }
 }
 
-starlark::methods_static!(LAZY_CTX_METHODS = lazy_ctx_methods);
-
-#[starlark_value(type = "bxl.LazyContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(LAZY_CTX_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.LazyContext", no_freeze, methods = lazy_ctx_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {}
 
 /// Context for lazy/batch/error handling operations.
 ///
 /// Available as [`bxl.Context.lazy`](../Context#contextlazy).
 #[starlark_module]
 fn lazy_ctx_methods(builder: &mut MethodsBuilder) {
+    /// Read PACKAGE metadata lazily, including inherited values.
+    ///
+    /// Accepts a `PackagePath` or a cell-qualified string, as in
+    /// `bxl.read_package_value()`. Missing keys resolve to `None`. Evaluates
+    /// PACKAGE files without loading BUCK files or configuring targets.
+    ///
+    /// Use `.catch()` to capture errors in the PACKAGE or its ancestors:
+    /// ```python
+    /// def _impl(ctx):
+    ///     result = ctx.lazy.read_package_value("root//project", "test.key").catch().resolve()
+    ///     if result.is_ok():
+    ///         ctx.output.print(result.unwrap())
+    ///     else:
+    ///         ctx.output.print(result.unwrap_err().message)
+    /// ```
+    fn read_package_value<'v>(
+        #[starlark(this)] this: &'v StarlarkLazyCtx<'v>,
+        #[starlark(require = pos)] package_path: PackagePathArg<'v>,
+        #[starlark(require = pos)] key: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
+        let package = package_path.pkg(this.ctx.cell_alias_resolver())?;
+        let key = MetadataKeyRef::new(key)
+            .map_err(buck2_error::Error::from)?
+            .to_owned();
+        Ok(ValueOf::alloc(
+            heap,
+            StarlarkLazy::new_read_package_value(package, key),
+        ))
+    }
+
     /// Join two lazy operations into a single operation that can be evaluated.
     ///
     /// Example:
@@ -140,7 +168,7 @@ fn lazy_ctx_methods(builder: &mut MethodsBuilder) {
     /// ```
     fn join_all<'v>(
         #[starlark(this)] _this: &'v StarlarkLazyCtx,
-        #[starlark(require = pos)] operations: ValueOf<'v, ListType<StarlarkLazy>>,
+        #[starlark(require = pos)] operations: ValueOf<'v, StarlarkList<'v, StarlarkLazy>>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let operations = operations
@@ -250,11 +278,11 @@ fn lazy_ctx_methods(builder: &mut MethodsBuilder) {
     fn configured_target_node<'v>(
         #[starlark(this)] this: &'v StarlarkLazyCtx,
         #[starlark(require = pos)] expr: ConfiguredTargetNodeArg<'v>,
-        #[starlark(require = named, default = ValueAsStarlarkTargetLabel::NONE)]
+        #[starlark(require = named, default = NoneType)]
         target_platform: ValueAsStarlarkTargetLabel<'v>,
-        #[starlark(require = named, default = ValueOf::empty_list())] modifiers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] modifiers: ValueOf<
             'v,
-            ListType<StarlarkStr>,
+            StarlarkList<'v, StarlarkStr>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
@@ -357,11 +385,11 @@ fn lazy_ctx_methods(builder: &mut MethodsBuilder) {
     /// Gets the lazy cquery context.
     fn cquery<'v>(
         this: &'v StarlarkLazyCtx,
-        #[starlark(require = named, default = ValueAsStarlarkTargetLabel::NONE)]
+        #[starlark(require = named, default = NoneType)]
         target_platform: ValueAsStarlarkTargetLabel<'v>,
-        #[starlark(require = named, default = ValueOf::empty_list())] modifiers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] modifiers: ValueOf<
             'v,
-            ListType<StarlarkStr>,
+            StarlarkList<'v, StarlarkStr>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazyCqueryCtx>> {

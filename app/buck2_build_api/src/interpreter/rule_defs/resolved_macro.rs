@@ -20,20 +20,18 @@ use buck2_node::attrs::attr_type::arg::ConfiguredStringWithMacros;
 use buck2_util::arc_str::ArcStr;
 use buck2_util::size_assert;
 use dupe::Dupe;
+use either::Either;
 use mini_vec::MiniBoxSlice;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::values::Demand;
 use starlark::values::Freeze;
 use starlark::values::FrozenValueTyped;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
-use starlark::values::Value;
 use starlark::values::starlark_value;
 
 use crate::artifact_groups::ArtifactGroup;
@@ -45,7 +43,7 @@ use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
 use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
 use crate::interpreter::rule_defs::cmd_args::InputProperties;
 use crate::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
-use crate::interpreter::rule_defs::cmd_args::command_line_arg_like_type::command_line_arg_like_impl;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use crate::interpreter::rule_defs::cmd_args::value::CommandLineArg;
 use crate::interpreter::rule_defs::provider::builtin::default_info::DefaultInfo;
 use crate::interpreter::rule_defs::resolve_query_macro::ResolvedQueryMacro;
@@ -123,7 +121,7 @@ impl<'v> ResolvedMacro<'v> {
             }
             Self::ArgLike(command_line_like) => {
                 fmt.push_scope_delimiter(" ");
-                command_line_like.get().0.add_to_command_line(fmt)?;
+                command_line_like.get().add_to_command_line(fmt)?;
                 fmt.pop_scope();
             }
             Self::Query(value) => value.add_to_arg(fmt)?,
@@ -154,7 +152,7 @@ impl<'v> ResolvedMacro<'v> {
                 }
             }
             Self::ArgLike(command_line_like) => {
-                command_line_like.get().0.visit_artifacts(visitor)?;
+                command_line_like.get().visit_artifacts(visitor)?;
             }
             Self::Query(value) => value.visit_artifacts(visitor)?,
             Self::Source(artifact) => visitor.visit_input(
@@ -253,10 +251,6 @@ impl<'v> ResolvedStringWithMacros<'v> {
 }
 
 impl<'v> CommandLineArgLike<'v> for ResolvedStringWithMacros<'v> {
-    fn register_me(&self) {
-        command_line_arg_like_impl!(ResolvedStringWithMacros::get_type_starlark_repr());
-    }
-
     fn add_to_command_line(&self, fmt: &mut CommandLineBuilder<'v, '_>) -> buck2_error::Result<()> {
         fmt.push_scope_delimiter("");
         for part in &*self.parts {
@@ -320,28 +314,18 @@ impl<'v> CommandLineArgLike<'v> for ResolvedStringWithMacros<'v> {
     }
 }
 
-starlark::methods_static!(
-    RESOLVED_STRING_WITH_MACROS_METHODS = resolved_string_with_macros_methods
-);
-
-#[starlark_value(type = "ResolvedStringWithMacros")]
+#[starlark_value(type = "ResolvedStringWithMacros", methods = resolved_string_with_macros_methods)]
 impl<'v> StarlarkValue<'v> for ResolvedStringWithMacros<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(RESOLVED_STRING_WITH_MACROS_METHODS.methods())
-    }
-
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        if let Some(other) = ResolvedStringWithMacros::from_value(other) {
-            Ok(*self == *other)
-        } else if let Some(s) = other.unpack_str() {
-            Ok(self.downcast_str() == Some(s))
-        } else {
-            Ok(false)
+    fn equals(this: &Self, other: Either<&Self, &str>) -> bool {
+        match other {
+            Either::Left(other) => *this == *other,
+            Either::Right(s) => this.downcast_str() == Some(s),
         }
     }
 
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_value::<&dyn CommandLineArgLike>(self);
+    #[starlark(implements = StarlarkCmdArgsLike)]
+    fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+        this
     }
 }
 
@@ -358,17 +342,14 @@ fn resolved_string_with_macros_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    ResolvedStringWithMacros<'static> as ResolvedStringWithMacros
-)]
-pub(crate) fn register_string_with_macros(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_string_with_macros(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<ResolvedStringWithMacros>();
+}
 
 #[cfg(test)]
 mod tests {
 
     use starlark::values::Heap;
-    use starlark::values::StarlarkType;
 
     use super::*;
 
@@ -382,7 +363,9 @@ mod tests {
     #[test]
     fn test_equals_matching_string() {
         Heap::temp(|heap| {
-            let resolved = make_string_resolved("-matching-flag");
+            let resolved = heap
+                .alloc(make_string_resolved("-matching-flag"))
+                .to_value();
             let str_val = heap.alloc("-matching-flag").to_value();
             assert_eq!(resolved.equals(str_val).unwrap(), true);
         });
@@ -391,7 +374,9 @@ mod tests {
     #[test]
     fn test_equals_non_matching_string() {
         Heap::temp(|heap| {
-            let resolved = make_string_resolved("-resolved-flag");
+            let resolved = heap
+                .alloc(make_string_resolved("-resolved-flag"))
+                .to_value();
             let str_val = heap.alloc("-str-flag").to_value();
             assert_eq!(resolved.equals(str_val).unwrap(), false);
         });
@@ -400,7 +385,9 @@ mod tests {
     #[test]
     fn test_equals_resolved_string_vs_resolved_string() {
         Heap::temp(|heap| {
-            let resolved = make_string_resolved("-resolved-flag");
+            let resolved = heap
+                .alloc(make_string_resolved("-resolved-flag"))
+                .to_value();
             let other_val = heap
                 .alloc(make_string_resolved("-resolved-flag"))
                 .to_value();
@@ -411,7 +398,7 @@ mod tests {
     #[test]
     fn test_equals_resolved_string_vs_non_string_value() {
         Heap::temp(|heap| {
-            let resolved = make_string_resolved("-Wno-error");
+            let resolved = heap.alloc(make_string_resolved("-Wno-error")).to_value();
             let int_val = heap.alloc(42i32).to_value();
             assert_eq!(resolved.equals(int_val).unwrap(), false);
         });
@@ -420,13 +407,15 @@ mod tests {
     #[test]
     fn test_equals_resolved_macro_vs_non_string_value() {
         Heap::temp(|heap| {
-            let resolved = ResolvedStringWithMacros::new(
-                vec![ResolvedStringWithMacrosPart::Macro(
-                    false,
-                    ResolvedMacro::Query(ResolvedQueryMacro::Targets(Default::default())),
-                )],
-                None,
-            );
+            let resolved = heap
+                .alloc(ResolvedStringWithMacros::new(
+                    vec![ResolvedStringWithMacrosPart::Macro(
+                        false,
+                        ResolvedMacro::Query(ResolvedQueryMacro::Targets(Default::default())),
+                    )],
+                    None,
+                ))
+                .to_value();
             let int_val = heap.alloc(42i32).to_value();
             assert_eq!(resolved.equals(int_val).unwrap(), false);
         });

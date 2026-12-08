@@ -167,6 +167,11 @@ def _get_re_executors(
     missing_props = [name for name in ("capabilities", "use_case") if name not in re_props_copy]
     if missing_props:
         fail("{}: re props are missing required fields: {}".format(ctx.label, ", ".join(missing_props)))
+    re_toolchain = getattr(ctx.attrs, "_remote_test_execution_toolchain", None)
+    if re_toolchain != None:
+        prepare_re_properties = getattr(re_toolchain[RemoteTestExecutionToolchainInfo], "prepare_re_properties", None)
+        if prepare_re_properties != None:
+            re_props_copy = prepare_re_properties(re_props_copy)
     capabilities = re_props_copy.pop("capabilities")
     use_case = re_props_copy.pop("use_case")
     listing_capabilities = re_props_copy.pop("listing_capabilities", None)
@@ -179,6 +184,7 @@ def _get_re_executors(
     local_listing_enabled = re_props_copy.pop("local_listing_enabled", None)
     if re_props_copy.pop("disable_local_listing", False):
         local_listing_enabled = False
+    listing_network_access = re_props_copy.pop("listing_network_access", None)
     re_resource_units = re_props_copy.pop("resource_units", None)
     re_listing_resource_units = re_props_copy.pop("listing_resource_units", re_resource_units)
     re_dynamic_image = re_props_copy.pop("remote_execution_dynamic_image", None)
@@ -210,7 +216,7 @@ def _get_re_executors(
     )
 
     listing_executor = default_executor
-    if listing_capabilities != None or local_listing_enabled != None:
+    if listing_capabilities != None or local_listing_enabled != None or listing_network_access != None:
         listing_executor = CommandExecutorConfig(
             local_enabled = local_listing_enabled if local_listing_enabled != None else local_enabled,
             remote_enabled = remote_enabled,
@@ -220,7 +226,7 @@ def _get_re_executors(
             remote_execution_resource_units = re_listing_resource_units,
             remote_execution_dynamic_image = re_dynamic_image,
             meta_internal_extra_params = meta_internal_extra_params,
-            network_access = network_access,
+            network_access = listing_network_access if listing_network_access != None else network_access,
         )
     return RemoteTestExecutorConfig(
         default_executor = default_executor,

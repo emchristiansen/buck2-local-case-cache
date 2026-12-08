@@ -5,8 +5,6 @@ load(":transition.bzl", "buck2_client_transition_alias")
 
 oncall("build_infra")
 
-prelude = native
-
 # Opt-in allocation-site fragmentation profiler (facebook/mem_frag). Enable with
 # `-c buck2_dev.memfrag=true`; off by default so normal builds are unaffected.
 _memfrag = read_config("buck2_dev", "memfrag", "") == "true"
@@ -32,7 +30,9 @@ rust_library(
                     },
                 },
             },
-            "extra_check_cfgs": ["cfg(buck2_memfrag)"],
+            "extra_check_cfgs": [
+                "cfg(buck2_memfrag)",
+            ],
         },
     },
     rustc_flags = select({
@@ -101,12 +101,6 @@ buck_rust_binary(
     allow_cache_upload = True,
     crate = "buck2",
     crate_root = "bin/buck2.rs",
-    elf_sections = select({
-        "DEFAULT": {},
-        "ovr_config//os:linux": {
-            # @oss-disable[end= ]: "buck2_miniperf": "//buck2/app/buck2_miniperf:embedded_section",
-        },
-    }),
     env = {
         # This is only set for release builds.
         "BUCK2_RELEASE_TIMESTAMP": read_config("buck", "release_timestamp", ""),
@@ -117,9 +111,6 @@ buck_rust_binary(
         # This config value is set by the upload script, and controls the output of `--internal-version` on windows
         "BUCK2_WIN_INTERNAL_VERSION": read_config("buck", "win_internal_version", ""),
     },
-    # Set via -c buck2.emit_relocs=true in the deploy script to produce a
-    # binary with ELF relocations for BOLT post-link optimization.
-    linker_flags = ["-Wl,--emit-relocs"] if read_config("buck2", "emit_relocs", "") == "true" else [],
     # @oss-disable[end= ]: pgo = "//buck2/facebook/pgo:pgo",
     rustc_flags = (["--cfg=buck2_memfrag"] if _memfrag else [])
     + select({
@@ -165,6 +156,7 @@ buck_rust_binary(
             "//buck2/app/buck2_cmd_starlark_server:buck2_cmd_starlark_server",
             "//buck2/app/buck2_cmd_targets_server:buck2_cmd_targets_server",
             "//buck2/app/buck2_configured:buck2_configured",
+            "//buck2/app/buck2_event_forwarding:buck2_event_forwarding",
             "//buck2/app/buck2_external_cells:buck2_external_cells",
             "//buck2/app/buck2_interpreter_for_build:buck2_interpreter_for_build",
             "//buck2/app/buck2_query_impls:buck2_query_impls",
@@ -185,8 +177,6 @@ buck_rust_binary(
 
 platform_utils = None # @oss-enable
 
-_dtp = platform_utils.get_cxx_platform_for_base_path(prelude.package_name()).target_platform if platform_utils else None
-
 constraint(
     name = "buck2_client_only_setting",
     default = "unspecified",
@@ -200,6 +190,6 @@ constraint(
 buck2_client_transition_alias(
     name = "buck2_client-bin",
     actual = ":buck2-bin",
-    default_target_platform = _dtp,
+    default_target_platform = platform_utils.get_cxx_platform_for_base_path(package_name()).target_platform if platform_utils else None,
     visibility = ["PUBLIC"],
 )

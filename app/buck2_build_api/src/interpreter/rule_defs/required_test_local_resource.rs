@@ -12,7 +12,6 @@ use allocative::Allocative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -47,21 +46,10 @@ pub struct StarlarkRequiredTestLocalResource {
 
 starlark_simple_value!(StarlarkRequiredTestLocalResource);
 
-starlark::methods_static!(
-    REQUIRED_TEST_LOCAL_RESOURCE_METHODS = required_test_local_resource_methods
-);
-
-#[starlark_value(type = "RequiredTestLocalResource")]
+#[starlark_value(type = "RequiredTestLocalResource", methods = required_test_local_resource_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkRequiredTestLocalResource {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(REQUIRED_TEST_LOCAL_RESOURCE_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
-    #[starlark(as_type = StarlarkRequiredTestLocalResource)]
-    fn RequiredTestLocalResource<'v>(
+    #[starlark(constructor)]
+    fn RequiredTestLocalResource(
         #[starlark(require = pos)] name: &str,
         #[starlark(require = named, default = true)] listing: bool,
         #[starlark(require = named, default = true)] execution: bool,
@@ -82,6 +70,10 @@ pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
             },
         ))
     }
+}
+
+pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
+    builder.type_symbol::<StarlarkRequiredTestLocalResource>();
 }
 
 #[starlark_module]

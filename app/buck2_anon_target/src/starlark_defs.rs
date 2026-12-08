@@ -16,7 +16,7 @@ use allocative::Allocative;
 use buck2_build_api::artifact_groups::promise::PromiseArtifact;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_promise_artifact::StarlarkPromiseArtifact;
-use buck2_build_api::interpreter::rule_defs::context::ANALYSIS_ACTIONS_METHODS_ANON_TARGET;
+use buck2_build_api::interpreter::rule_defs::context::ANALYSIS_ACTIONS_MEMBERS;
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
@@ -29,7 +29,6 @@ use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::codemap::FileSpan;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
@@ -42,10 +41,11 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -108,14 +108,8 @@ impl Display for StarlarkAnonTarget<'_> {
     }
 }
 
-starlark::methods_static!(ANON_TARGET_METHODS = anon_target_methods);
-
-#[starlark_value(type = "AnonTarget", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkAnonTarget<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ANON_TARGET_METHODS.methods())
-    }
-}
+#[starlark_value(type = "AnonTarget", no_freeze, methods = anon_target_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkAnonTarget<'v> {}
 
 /// Accessors to the promise of the anon rule and the promised artifacts associated with the rule.
 #[starlark_module]
@@ -206,14 +200,8 @@ impl Display for StarlarkAnonTargets<'_> {
     }
 }
 
-starlark::methods_static!(ANON_TARGETS_METHODS = anon_targets_methods);
-
-#[starlark_value(type = "AnonTargets", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkAnonTargets<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ANON_TARGETS_METHODS.methods())
-    }
-}
+#[starlark_value(type = "AnonTargets", no_freeze, methods = anon_targets_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkAnonTargets<'v> {}
 
 /// Accessors to the all the anon targets created, as well as the joined promise of these targets.
 #[starlark_module]
@@ -242,9 +230,10 @@ fn anon_targets_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkAnonTarget<'_> as AnonTarget, StarlarkAnonTargets<'_> as AnonTargets)]
-pub(crate) fn register_anon_target_types(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_anon_target_types(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkAnonTarget>();
+    globals.type_symbol::<StarlarkAnonTargets>();
+}
 
 pub(crate) fn init_register_anon_target_types() {
     REGISTER_BUCK2_ANON_TARGETS_GLOBALS.init(register_anon_target_types);
@@ -272,8 +261,8 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
         rule: StarlarkRuleCallableView<'v>,
-        attrs: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -307,12 +296,15 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
         // TODO(nga): this should be either positional or named, not both.
         rules: ValueOf<
             'v,
-            ListOrTupleType<(
-                StarlarkRuleCallableView<'v>,
-                DictType<StarlarkStr, Value<'v>>,
-            )>,
+            StarlarkListOrTuple<
+                'v,
+                (
+                    StarlarkRuleCallableView<'v>,
+                    StarlarkDict<'v, StarlarkStr, Value<'v>>,
+                ),
+            >,
         >,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -334,8 +326,12 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
             .map(|rule| {
                 let (rule, attributes) = rule?.try_get()?;
                 let rule = rule.frozen()?;
-                let key =
-                    registry.anon_target_key(rule, attributes, owner_key, exec_group.as_ref())?;
+                let key = registry.anon_target_key(
+                    rule,
+                    attributes.handle(),
+                    owner_key,
+                    exec_group.as_ref(),
+                )?;
                 let anon_target_promise =
                     eval.heap().alloc(StarlarkPromise::new_unresolved()).get();
 
@@ -417,5 +413,8 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
 }
 
 pub(crate) fn init_analysis_actions_methods_anon_target() {
-    ANALYSIS_ACTIONS_METHODS_ANON_TARGET.init(analysis_actions_methods_anon_target);
+    // SAFETY: Late bindings are set as the program starts, before anything is evaluated.
+    unsafe {
+        ANALYSIS_ACTIONS_MEMBERS.extend(&ANALYSIS_ACTIONS_METHODS_ANON_TARGET_MEMBERS);
+    }
 }

@@ -23,8 +23,6 @@ use dupe::Dupe;
 use dupe::OptionDupedExt;
 use starlark::any::ProvidesStaticType;
 use starlark::codemap::FileSpan;
-use starlark::environment::GlobalsBuilder;
-use starlark::values::Demand;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
@@ -32,7 +30,7 @@ use starlark::values::StringValue;
 use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 
 use crate::artifact_groups::ArtifactGroup;
@@ -52,7 +50,6 @@ use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
 use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
 use crate::interpreter::rule_defs::cmd_args::InputProperties;
 use crate::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
-use crate::interpreter::rule_defs::cmd_args::command_line_arg_like_type::command_line_arg_like_impl;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -252,7 +249,7 @@ impl<'v> StarlarkInputArtifactLike<'v> for StarlarkPromiseArtifact {
 
     fn with_associated_artifacts(
         &'v self,
-        artifacts: ValueOf<'v, ListType<StarlarkArtifactView<'v>>>,
+        artifacts: ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>,
     ) -> buck2_error::Result<EitherStarlarkInputArtifact<'v>> {
         let _unused = artifacts;
         Err(PromiseArtifactError::CannotAddAssociatedArtifacts.into())
@@ -260,10 +257,6 @@ impl<'v> StarlarkInputArtifactLike<'v> for StarlarkPromiseArtifact {
 }
 
 impl<'v> CommandLineArgLike<'v> for StarlarkPromiseArtifact {
-    fn register_me(&self) {
-        command_line_arg_like_impl!(StarlarkPromiseArtifact::get_type_starlark_repr());
-    }
-
     fn add_to_command_line(&self, fmt: &mut CommandLineBuilder<'v, '_>) -> buck2_error::Result<()> {
         match self.artifact.get() {
             Some(v) => {
@@ -298,14 +291,4 @@ impl<'v> CommandLineArgLike<'v> for StarlarkPromiseArtifact {
 #[starlark_value]
 impl<'v> StarlarkValue<'v> for StarlarkPromiseArtifact {
     type Type = StarlarkArtifactView<'v>;
-
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_value::<&dyn CommandLineArgLike>(self);
-    }
 }
-
-#[starlark_module]
-#[starlark_types(
-    StarlarkPromiseArtifact as PromiseArtifact
-)]
-pub(crate) fn register_promise_artifact(globals: &mut GlobalsBuilder) {}

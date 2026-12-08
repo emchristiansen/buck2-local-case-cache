@@ -9,10 +9,8 @@
  */
 
 use std::fs;
-use std::future::Future;
 use std::path::Path;
 
-use anyhow::Context;
 use buck2_e2e::golden::sanitize_stderr;
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::is_open_source;
@@ -44,25 +42,10 @@ fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<
     }
 }
 
-/// Passes if `test` fails, as `unittest.expectedFailure` does: the test describes a check buck does
-/// not perform yet, and closing the gap makes it fail. `test` fails by an error, not a panic: the
-/// test runner counts every panic as a failure.
-async fn expected_failure(test: impl Future<Output = anyhow::Result<()>>) {
-    match test.await {
-        Err(e) => eprintln!("Expected failure: {e:#}"),
-        Ok(()) => panic!(
-            "Unexpected success: buck performs this check now, so the test is no longer an expected failure"
-        ),
-    }
-}
-
 // These tests assert that buck2 refuses to read source files when a path element
 // along the way is "invalid" in some sense: wrong-case, a symlink, ignored, or
 // crossing a cell boundary. Each test sets up a `TARGETS.fixture` reachable via
 // such a path and asks buck to read it; the assertion is that buck rejects.
-//
-// A test wrapped in `expected_failure` describes a check buck does not perform yet;
-// closing the gap makes the wrapper fail and it can be dropped.
 
 #[buck_test]
 async fn test_target_pattern_wrong_case(buck: &Buck) {
@@ -75,56 +58,60 @@ async fn test_target_pattern_wrong_case(buck: &Buck) {
     );
 }
 
-// Symlinks in a target pattern's path are read through.
-#[buck_test(allow_soft_errors = true)]
-async fn test_target_pattern_symlink(buck: &Buck) {
-    expected_failure(async {
-        symlink("realdir", buck.cwd().join("linkdir"))?;
-        buck.targets(&["//linkdir:"])
-            .await
-            .err()
-            .context("buck2 was expected to fail but succeeded")?;
-        Ok(())
-    })
-    .await;
+#[buck_test]
+async fn test_target_pattern_symlink(buck: &Buck) -> anyhow::Result<()> {
+    symlink("realdir", buck.cwd().join("linkdir"))?;
+    let res = buck.targets(&["//linkdir:", "-v0"]).await.expect_failure();
+    golden(
+        &sanitize_stderr(&res.stderr),
+        "golden/target_pattern_symlink.golden.stderr",
+    );
+    Ok(())
 }
 
-// Reads through a symlink out of the repo and through one into it are counted
-// apart: a report is printed for the kind the filter names and not the other.
-#[buck_test(allow_soft_errors = true)]
+// A symlink out of the repo is no different from one into it.
+#[buck_test]
 async fn test_target_pattern_external_symlink(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
     let outside = tmp_path;
     fs::write(outside.join("TARGETS.fixture"), "stub(name = \"ext\")\n")?;
     symlink(outside, buck.cwd().join("extlink"))?;
-    symlink("realdir", buck.cwd().join("linkdir"))?;
-    let res = buck
-        .targets(&["//extlink:", "//linkdir:"])
-        .env(
-            "BUCK2_SHOW_SOFT_ERRORS",
-            "only=path_check_external_symlink_in_parent,path_check_external_symlink_at_path",
-        )
-        .await?;
-    assert!(res.stdout.contains("root//extlink:ext"), "{}", res.stdout);
-    assert!(res.stderr.contains("symlink `extlink`"), "{}", res.stderr);
-    assert!(!res.stderr.contains("`linkdir`"), "{}", res.stderr);
+    buck.targets(&["//extlink:"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("path `root//extlink` is a symlink, which buck2 does not follow");
     Ok(())
 }
 
-#[buck_test(allow_soft_errors = true)]
-async fn test_target_pattern_in_repo_symlink(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
+// A symlink is a leaf of the package it is in: a file behind one belongs to that
+// package, not to a build file that following the symlink would find.
+#[buck_test]
+async fn test_owner_behind_symlink(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
     let outside = tmp_path;
-    fs::write(outside.join("TARGETS.fixture"), "stub(name = \"ext\")\n")?;
+    fs::write(outside.join("f"), "")?;
     symlink(outside, buck.cwd().join("extlink"))?;
     symlink("realdir", buck.cwd().join("linkdir"))?;
-    let res = buck
-        .targets(&["//extlink:", "//linkdir:"])
-        .env(
-            "BUCK2_SHOW_SOFT_ERRORS",
-            "only=path_check_symlink_in_parent,path_check_symlink_at_path",
-        )
-        .await?;
-    assert!(res.stderr.contains("symlink `linkdir`"), "{}", res.stderr);
-    assert!(!res.stderr.contains("`extlink`"), "{}", res.stderr);
+    fs::write(buck.cwd().join("defs.bzl"), CP_DEFS)?;
+    fs::write(
+        buck.cwd().join("TARGETS.fixture"),
+        concat!(
+            "load(\":defs.bzl\", \"cp\")\n",
+            "cp(name = \"in_repo\", src = \"linkdir/f\")\n",
+            "cp(name = \"out_of_repo\", src = \"extlink/f\")\n",
+        ),
+    )?;
+    // The directory behind `linkdir` is a package with a target of its own for the file.
+    fs::write(buck.cwd().join("realdir").join("f"), "")?;
+    fs::write(
+        buck.cwd().join("realdir").join("TARGETS.fixture"),
+        "load(\"//:defs.bzl\", \"cp\")\ncp(name = \"inner\", src = \"f\")\n",
+    )?;
+
+    let owners = async |path: &str| -> anyhow::Result<String> {
+        Ok(buck.uquery(&["owner(%s)", path]).await?.stdout)
+    };
+    assert_eq!(owners("linkdir/f").await?, "root//:in_repo\n");
+    assert_eq!(owners("extlink/f").await?, "root//:out_of_repo\n");
+    assert_eq!(owners("realdir/f").await?, "root//realdir:inner\n");
     Ok(())
 }
 
@@ -253,21 +240,18 @@ async fn test_load_cell_traverse(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-// Symlinks in a `load()` path are read through.
-#[buck_test(allow_soft_errors = true)]
-async fn test_load_symlink(buck: &Buck) {
-    expected_failure(async {
-        symlink("realdir", buck.cwd().join("linkdir"))?;
-        fs::create_dir(buck.cwd().join("loader"))?;
-        fs::write(
-            buck.cwd().join("loader").join("TARGETS.fixture"),
-            "load(\"//linkdir:lib.bzl\", \"value\")\nstub(name = \"loader_\" + value)\n",
-        )?;
-        buck.targets(&["//loader:"])
-            .await
-            .err()
-            .context("buck2 was expected to fail but succeeded")?;
-        Ok(())
-    })
-    .await;
+#[buck_test]
+async fn test_load_symlink(buck: &Buck) -> anyhow::Result<()> {
+    symlink("realdir", buck.cwd().join("linkdir"))?;
+    fs::create_dir(buck.cwd().join("loader"))?;
+    fs::write(
+        buck.cwd().join("loader").join("TARGETS.fixture"),
+        "load(\"//linkdir:lib.bzl\", \"value\")\nstub(name = \"loader_\" + value)\n",
+    )?;
+    let res = buck.targets(&["//loader:", "-v0"]).await.expect_failure();
+    golden(
+        &sanitize_stderr(&res.stderr),
+        "golden/load_symlink.golden.stderr",
+    );
+    Ok(())
 }

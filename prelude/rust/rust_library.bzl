@@ -8,7 +8,6 @@
 
 load(
     "@prelude//:artifact_tset.bzl",
-    "ArtifactTSet",  # @unused Used as a type
     "make_artifact_tset",
 )
 load("@prelude//:prelude_rule.bzl", "prelude_rule")
@@ -61,7 +60,6 @@ load(
 )
 load(
     "@prelude//linking:shared_libraries.bzl",
-    "SharedLibraryInfo",  # @unused Used as a type
     "create_shared_libraries",
     "merge_shared_libraries",
 )
@@ -69,6 +67,10 @@ load("@prelude//linking:types.bzl", "Linkage")
 load("@prelude//os_lookup:defs.bzl", "OsLookup")
 load("@prelude//rust:attrs.bzl", "rust_analyzer_target_kind", "rust_binary_attrs_group", "rust_common", "rust_common_attributes")
 load("@prelude//rust:link_info.bzl", "RustProcMacroPlugin")
+# Local alias for arch transitions: inlined from
+# `rust/buildscript/buildscript_platform.bzl` so OSS and isolated graphs do
+# not need the `rust/buildscript` package to exist as a BUCK package.
+# Same behavior as the shared rule: forwards providers with an incoming transition.
 load("@prelude//rust/rust-analyzer:provider.bzl", "rust_analyzer_provider")
 load(
     "@prelude//tests:re_utils.bzl",
@@ -81,7 +83,6 @@ load(
 )
 load(
     "@prelude//third-party:providers.bzl",
-    "ThirdPartyBuildInfo",  # @unused Used as a type
     "third_party_build_info",
 )
 load("@prelude//unix:providers.bzl", "UnixEnv", "create_unix_env_info")
@@ -114,27 +115,16 @@ load(
     ":link_info.bzl",
     "DEFAULT_STATIC_LIB_OUTPUT_STYLE",
     "DEFAULT_STATIC_LINK_STRATEGY",
-    "RustExportedLinkDeps",  # @unused Used as a type
     "RustLinkInfo",
     "RustLinkStrategyInfo",
-    "RustLinkableGraphs",
-    "RustNativeLinkDeps",
-    "RustProcMacroArchInfo",
     "RustProcMacroInfo",
-    "TransitiveDeps",
     "attr_crate",
-    "dfs_dedupe_by_label",
-    "inherited_exported_link_deps",
+    "crate_graph",
     "inherited_link_group_lib_infos",
-    "inherited_linkable_graphs",
-    "inherited_merged_link_infos",
-    "inherited_native_link_deps",
     "inherited_rust_external_debug_info",
     "inherited_shared_libs",
     "inherited_third_party_builds",
     "resolve_deps",
-    "resolve_rust_deps",
-    "strategy_info",
 )
 load(":named_deps.bzl", "write_named_deps_names")
 load(
@@ -143,17 +133,21 @@ load(
     "RustcOutput",  # @unused Used as a type
     "output_as_diag_subtargets",
 )
-load(":proc_macro_alias.bzl", "rust_proc_macro_alias")
+load(":proc_macro_alias.bzl", "rust_proc_macro_alias", "rust_proc_macro_arch_aggregate")
 load(":profile.bzl", "make_profile_providers")
 load(":resources.bzl", "rust_attr_resources")
 load(":rust_toolchain.bzl", "RustToolchainInfo", "toolchain_supports_miri")
-load(
-    ":sources.bzl",
-    "RustSources",
-    "RustSourcesTSet",
-)
+load(":sources.bzl", "RustSources")
 load(":targets.bzl", "targets")
 
+transition_alias = rule(
+    impl = lambda ctx: ctx.attrs.actual.providers,
+    attrs = {
+        "actual": attrs.dep(),
+        "labels": attrs.list(attrs.string(), default = []),
+    },
+    supports_incoming_transition = True,
+)
 _DEFAULT_ROOTS = ["lib.rs"]
 
 # Add provider for default output, and for each lib output style...
@@ -526,7 +520,6 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
         check_artifacts = output_as_diag_subtargets(diag_artifacts[incr_enabled], clippy_artifacts[incr_enabled]),
         expand = expand,
         sources = compile_ctx.symlinked_srcs,
-        transitive_srcs = compile_ctx.transitive_srcs,
         rustdoc_coverage = rustdoc_coverage,
         named_deps_names = write_named_deps_names(ctx, compile_ctx),
         profiles = profiles,
@@ -775,12 +768,7 @@ def _rust_artifacts(
 def _handle_rust_artifact(
     ctx: AnalysisContext, dep_ctx: DepCollectionContext, link_strategy: LinkStrategy, outputs: dict[MetadataKind, RustcOutput]
 ) -> RustLinkStrategyInfo:
-    """
-    Return the RustLinkStrategyInfo for a given set of artifacts. The main consideration
-    is computing the right set of dependencies.
-    """
     link_output = outputs[MetadataKind("link")]
-    tdeps, rust_debug_info, tprocmacrodeps = _compute_transitive_deps(ctx, dep_ctx, link_strategy)
 
     toolchain_info = ctx.attrs._rust_toolchain[RustToolchainInfo]
     if toolchain_info.advanced_unstable_linking:
@@ -790,13 +778,10 @@ def _handle_rust_artifact(
             actions = ctx.actions,
             label = ctx.label,
             artifacts = filter(None, [link_output.compile_output.dwo_output_directory]),
-            children = rust_debug_info,
+            children = inherited_rust_external_debug_info(ctx, dep_ctx, link_strategy),
         )
     return RustLinkStrategyInfo(
         outputs = {m: x.product.output for m, x in outputs.items()},
-        singleton_tset = {m: x.product.singleton_tset for m, x in outputs.items()},
-        transitive_deps = tdeps,
-        transitive_proc_macro_deps = tprocmacrodeps,
         rust_debug_info = rust_debug_info,
     )
 
@@ -815,7 +800,6 @@ def _default_providers(
     check_artifacts: dict[str, Artifact | None],
     expand: Artifact | None,
     sources: Artifact,
-    transitive_srcs: RustSourcesTSet,
     rustdoc_coverage: Artifact | None,
     named_deps_names: Artifact | None,
     profiles: list[Provider],
@@ -897,11 +881,7 @@ def _default_providers(
         )
     )
 
-    providers.append(
-        RustSources(
-            tset = transitive_srcs,
-        )
-    )
+    providers.append(RustSources(srcs = sources))
 
     return providers
 
@@ -921,7 +901,6 @@ def _proc_macro_link_providers(ctx: AnalysisContext, link: RustcOutput) -> list[
         RustProcMacroInfo(
             crate = attr_crate(ctx),
             dylib = link.product.output,
-            singleton_tset = link.product.singleton_tset,
         ),
     ]
 
@@ -947,21 +926,18 @@ def _advanced_unstable_link_providers(
 
     dep_ctx = compile_ctx.dep_ctx
 
-    inherited_link_infos = inherited_merged_link_infos(ctx, dep_ctx)
+    inherited = compile_ctx.crate_deps
+    inherited_graphs = inherited.linkable_graphs
+    inherited_exported_deps = inherited.exported_deps
     inherited_shlibs = inherited_shared_libs(ctx, dep_ctx)
-    inherited_graphs_tset = inherited_linkable_graphs(ctx, dep_ctx)
-    inherited_exported_deps_tset = inherited_exported_link_deps(ctx, dep_ctx)
     inherited_third_party = inherited_third_party_builds(ctx, dep_ctx)
-
-    inherited_graphs = dfs_dedupe_by_label(inherited_graphs_tset)
-    inherited_exported_deps = dfs_dedupe_by_label(inherited_exported_deps_tset)
 
     # Native link provider.
     merged_link_info = create_merged_link_info(
         ctx,
         pic_behavior,
         link_infos,
-        deps = inherited_link_infos,
+        deps = inherited.merged_link_infos,
         exported_deps = filter(None, [d.get(MergedLinkInfo) for d in inherited_exported_deps]),
         preferred_linkage = preferred_linkage,
     )
@@ -1045,28 +1021,9 @@ def _advanced_unstable_link_providers(
         RustLinkInfo(
             crate = crate,
             strategies = rust_artifacts,
-            native_link_deps = ctx.actions.tset(
-                RustNativeLinkDeps,
-                children = [
-                    inherited_native_link_deps(ctx, dep_ctx),
-                    # Must be visited after inherited_native_link_deps in dfs order.
-                    ctx.actions.tset(
-                        RustNativeLinkDeps,
-                        value = [(ctx.label.configured_target(), merged_link_info)],
-                    ),
-                ],
-            ),
-            exported_link_deps = inherited_exported_deps_tset,
+            graph = crate_graph(ctx, compile_ctx.crate_deps, rust_artifacts, compile_ctx.symlinked_srcs, merged_link_info, linkable_graph),
             shared_libs = shared_library_info,
             third_party_build_info = third_party_build_info,
-            linkable_graphs = ctx.actions.tset(
-                RustLinkableGraphs,
-                children = [
-                    inherited_graphs_tset,
-                    # Must be visited after inherited_graphs_tset in dfs order.
-                    ctx.actions.tset(RustLinkableGraphs, value = [linkable_graph]),
-                ],
-            ),
         )
     )
 
@@ -1094,46 +1051,26 @@ def _stable_link_providers(
 
     crate = attr_crate(ctx)
 
-    native_link_deps, shared_libs, linkable_graphs, exported_link_deps, third_party_builds = _rust_link_providers(ctx, compile_ctx.dep_ctx)
+    dep_ctx = compile_ctx.dep_ctx
 
     # Create rust library provider.
     rust_link_info = RustLinkInfo(
         crate = crate,
         strategies = rust_artifacts,
-        native_link_deps = native_link_deps,
-        exported_link_deps = exported_link_deps,
-        shared_libs = shared_libs,
+        graph = crate_graph(ctx, compile_ctx.crate_deps, rust_artifacts, compile_ctx.symlinked_srcs),
+        shared_libs = merge_shared_libraries(
+            ctx.actions,
+            deps = inherited_shared_libs(ctx, dep_ctx),
+        ),
         third_party_build_info = third_party_build_info(
             actions = ctx.actions,
-            children = third_party_builds,
+            children = inherited_third_party_builds(ctx, dep_ctx),
         ),
-        linkable_graphs = linkable_graphs,
     )
 
     providers.append(rust_link_info)
     providers += _native_link_providers(ctx, compile_ctx, link_infos, linked_object, rust_link_info)
     return providers
-
-def _rust_link_providers(
-    ctx: AnalysisContext, dep_ctx: DepCollectionContext
-) -> (
-    RustNativeLinkDeps,
-    SharedLibraryInfo,
-    RustLinkableGraphs,
-    RustExportedLinkDeps,
-    list[ThirdPartyBuildInfo],
-):
-    native_link_deps = inherited_native_link_deps(ctx, dep_ctx)
-    inherited_shlibs = inherited_shared_libs(ctx, dep_ctx)
-    inherited_graphs = inherited_linkable_graphs(ctx, dep_ctx)
-    inherited_exported_deps = inherited_exported_link_deps(ctx, dep_ctx)
-    inherited_third_party = inherited_third_party_builds(ctx, dep_ctx)
-
-    shared_libs = merge_shared_libraries(
-        ctx.actions,
-        deps = inherited_shlibs,
-    )
-    return (native_link_deps, shared_libs, inherited_graphs, inherited_exported_deps, inherited_third_party)
 
 def _native_link_providers(
     ctx: AnalysisContext,
@@ -1151,9 +1088,9 @@ def _native_link_providers(
     inherited_shlibs = [rust_link_info.shared_libs]
     inherited_third_party = rust_link_info.third_party_build_info
 
-    inherited_link_infos = dfs_dedupe_by_label(rust_link_info.native_link_deps)
-    inherited_link_graphs = dfs_dedupe_by_label(rust_link_info.linkable_graphs)
-    inherited_exported_deps = dfs_dedupe_by_label(rust_link_info.exported_link_deps)
+    inherited_link_infos = compile_ctx.crate_deps.merged_link_infos
+    inherited_link_graphs = compile_ctx.crate_deps.linkable_graphs
+    inherited_exported_deps = compile_ctx.crate_deps.exported_deps
 
     providers = []
 
@@ -1251,59 +1188,65 @@ def _native_link_providers(
 
     return providers
 
-# Compute transitive deps. Caller decides whether this is necessary.
-def _compute_transitive_deps(
-    ctx: AnalysisContext, dep_ctx: DepCollectionContext, dep_link_strategy: LinkStrategy
-) -> (
-    dict[MetadataKind, TransitiveDeps],
-    list[ArtifactTSet],
-    set[TargetLabel],
-):
-    toolchain_info = ctx.attrs._rust_toolchain[RustToolchainInfo]
-    transitive_deps = {m: [] for m in MetadataKind}
-    rust_debug_info = []
-    transitive_proc_macro_deps = set()
-
-    for dep in resolve_rust_deps(ctx, dep_ctx):
-        if isinstance(dep.info, RustProcMacroInfo) or isinstance(dep.info, RustProcMacroArchInfo):
-            transitive_proc_macro_deps.add(dep.dep.label.raw_target())
-
-            # We don't want to propagate proc macros directly, and they have no transitive deps
-            continue
-        strategy = strategy_info(toolchain_info, dep.info, dep_link_strategy)
-        for m in MetadataKind:
-            # The `miri` kind is absent when the toolchain provides no
-            # Miri artifacts; every other kind is always built.
-            if m in strategy.singleton_tset:
-                transitive_deps[m].append(strategy.singleton_tset[m])
-                transitive_deps[m].append(strategy.transitive_deps[m])
-
-        if strategy.rust_debug_info:
-            rust_debug_info.append(strategy.rust_debug_info)
-
-        transitive_proc_macro_deps.update(strategy.transitive_proc_macro_deps)
-
-    transitive_deps = {m: ctx.actions.tset(TransitiveDeps, children = children) for m, children in transitive_deps.items()}
-
-    return transitive_deps, rust_debug_info, transitive_proc_macro_deps
+def _dual_arch_eligible_for_package() -> bool:
+    if get_cell_name() == "fbcode":
+        return True
+    # Only fbsource third-party/fbcode paths are eligible. OSS and isolated
+    # graphs (different cell) must stay scalar even when their base path
+    # happens to start with `third-party/`, since they lack the
+    # `fbsource//third-party/rust-toolchain/constraints` package.
+    if get_cell_name() != "fbsource":
+        return False
+    base_path = get_base_path()
+    return base_path.startswith("fbcode/") or base_path.startswith("third-party/")
 
 def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable:
     def wrapper(proc_macro_alias_actual = None, **kwargs):
         if kwargs.get("proc_macro") == True:
             name = kwargs["name"]
+            explicit_variants = kwargs.pop("_create_dual_arch_proc_macro_variants", None)
+            create_arch_variants = explicit_variants if explicit_variants != None else _dual_arch_eligible_for_package()
             if kwargs.get("crate", None) == None and kwargs.get("crate_dynamic", None) == None:
                 kwargs["crate"] = name.replace("-", "_")
 
-            if proc_macro_alias_actual == None:
-                proc_macro_alias_actual = ":_" + name
+            raw_target = ":_" + name
+            if proc_macro_alias_actual != None:
+                # Reindeer-generated toolchain rules already select stage,
+                # workspace, and arch routing; honor the caller's value.
+                actual = proc_macro_alias_actual
+            elif create_arch_variants:
+                arch_variants = {}
+                for arch in ["x86_64", "arm64"]:
+                    arch_name = "_{}-dual-arch-{}".format(name, arch)
+                    transition_alias(
+                        name = arch_name,
+                        actual = raw_target,
+                        incoming_transition = "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch),
+                        visibility = [],
+                    )
+                    arch_variants[arch] = ":" + arch_name
+                aggregate_name = "_{}-dual-arch".format(name)
+                rust_proc_macro_arch_aggregate(
+                    name = aggregate_name,
+                    arch_variants = arch_variants,
+                )
+                actual = select({
+                    "DEFAULT": raw_target,
+                    "fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification[enabled]": ":" + aggregate_name,
+                })
+            else:
+                actual = raw_target
 
             rust_proc_macro_alias(
                 name = name,
-                actual_exec = proc_macro_alias_actual,
-                actual_plugin = proc_macro_alias_actual,
+                actual = select({
+                    "prelude//rust/constraints:proc_macro_alias_top_level[false]": None,
+                    "prelude//rust/constraints:proc_macro_alias_top_level[true]": actual,
+                }),
+                actual_plugin = actual,
                 default_target_platform = kwargs.get("default_target_platform", None),
+                modifiers = (kwargs.get("modifiers") or []) + ["prelude//rust/constraints:proc_macro_alias_top_level[true]"],
                 visibility = kwargs.pop("visibility", []),
-                _rust_toolchain = kwargs.get("_rust_toolchain", None),
             )
             kwargs["name"] = "_" + name
 
@@ -1361,22 +1304,65 @@ rust_library = prelude_rule(
         rust_common.linker_flags_arg()
         | rust_common.exported_linker_flags_arg()
         | rust_common.env_arg()
-        | rust_common.crate(crate_type = attrs.option(attrs.string(), default = None))
+        | rust_common.crate(
+            crate_type = attrs.option(
+                attrs.string(),
+                default = None,
+                doc = """
+                The name of the crate, which is the name that other crates use to refer to this library.
+                Defaults to the name of the target. Hyphens are replaced with underscores.
+            """,
+            ),
+        )
         | rust_common.crate_root()
         | native_common.preferred_linkage(preferred_linkage_type = attrs.enum(Linkage.values(), default = "any"))
         | native_common.soname()
         | native_common.link_style()
-        | native_common.link_whole(link_whole_type = attrs.option(attrs.bool(), default = None))
+        | native_common.link_whole(
+            link_whole_type = attrs.option(
+                attrs.bool(),
+                default = None,
+                doc = """
+                If `True`, a native link that takes this library as a static library, such as the link of a
+                `cxx_binary`, takes every object file in it, including the object files that nothing refers
+                to (for example with `--whole-archive`). By default the linker only takes the object files
+                that it needs.
+            """,
+            ),
+        )
         | rust_common_attributes(is_binary = False)
         | rust_analyzer_target_kind("lib")
         # Muninn: a doctest result is reused by default; an opt-out needs its reason.
         | test_execution_caching_attrs(prefix = "doc_")
         | {
-            "crate_dynamic": attrs.option(attrs.dep(), default = None),
+            "crate_dynamic": attrs.option(
+                attrs.dep(),
+                default = None,
+                doc = """
+                The label of a target whose output is a file that contains the name of the crate, for a crate
+                whose name is only known once the build runs. Other crates refer to this library by the name in
+                that file. The output files of the library are still named after `crate` or the name of its
+                target.
+            """,
+            ),
             "doc_env": rust_common.env_arg()["env"],
-            "doctests": attrs.option(attrs.bool(), default = None),
+            "doctests": attrs.option(
+                attrs.bool(),
+                default = None,
+                doc = """
+                Whether the documentation tests of this library are run as a test of this target. Defaults to
+                the `doctests` setting of the Rust toolchain. Documentation tests are not run when
+                cross-compiling, or with a Rust toolchain that does not set `nightly_features`.
+            """,
+            ),
             "include_in_android_merge_map_output": attrs.bool(default = True),
-            "proc_macro": attrs.bool(default = False),
+            "proc_macro": attrs.bool(
+                default = False,
+                doc = """
+                If `True`, this library is a procedural macro crate. It is compiled with
+                `--crate-type=proc-macro`, and the crates that depend on it can use the macros that it defines.
+            """,
+            ),
             "full_metadata_from_link": attrs.bool(default = False, doc = """
                 Use the link output as full metadata. Nondeterministic proc-macro
                 expansion can otherwise produce different SVHs across pipelined

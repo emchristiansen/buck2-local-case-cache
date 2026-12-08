@@ -12,32 +12,35 @@ use std::time::Instant;
 
 use buck2_build_api::actions::query::ActionQueryNode;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
-use buck2_build_api::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
+use buck2_build_api::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 use buck2_core::cells::CellAliasResolver;
 use buck2_core::package::PackageLabel;
 use buck2_core::pattern::parse_package::parse_package;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
 use buck2_interpreter_for_build::interpreter::package_file_calculation::EvalPackageFile;
+use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_interpreter_for_build::super_package::package_value::SuperPackageValuesImpl;
 use buck2_node::metadata::key::MetadataKeyRef;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_node::super_package::SuperPackage;
+use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::StringValue;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 
 use super::artifacts::visit_artifact_path_without_associated_deduped;
 use super::context::output::get_artifact_path_display;
@@ -64,13 +67,13 @@ pub(crate) fn register_target_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(len(targets))
     /// ```
     fn ctarget_set<'v>(
-        nodes: Option<ValueOf<'v, ListType<StarlarkConfiguredTargetNode>>>,
+        #[starlark(default = EmptyList)] nodes: ValueOf<
+            'v,
+            StarlarkList<'v, StarlarkConfiguredTargetNode>,
+        >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
-        let nodes = match nodes {
-            Some(nodes) => nodes.try_to_vec::<StarlarkConfiguredTargetNode>()?,
-            None => Vec::new(),
-        };
+        let nodes = nodes.try_to_vec::<StarlarkConfiguredTargetNode>()?;
         Ok(heap.alloc(StarlarkTargetSet::from_iter(
             nodes.into_iter().map(|node| node.0),
         )))
@@ -88,13 +91,10 @@ pub(crate) fn register_target_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(len(targets))
     /// ```
     fn utarget_set<'v>(
-        nodes: Option<ValueOf<'v, ListType<StarlarkTargetNode>>>,
+        #[starlark(default = EmptyList)] nodes: ValueOf<'v, StarlarkList<'v, StarlarkTargetNode>>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
-        let nodes = match nodes {
-            Some(nodes) => nodes.try_to_vec::<StarlarkTargetNode>()?,
-            None => Vec::new(),
-        };
+        let nodes = nodes.try_to_vec::<StarlarkTargetNode>()?;
         Ok(heap.alloc(StarlarkTargetSet::from_iter(
             nodes.into_iter().map(|node| node.0),
         )))
@@ -111,13 +111,13 @@ pub(crate) fn register_target_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(len(remaining))
     /// ```
     fn atarget_set<'v>(
-        nodes: Option<ValueOf<'v, ListType<StarlarkActionQueryNode>>>,
+        #[starlark(default = EmptyList)] nodes: ValueOf<
+            'v,
+            StarlarkList<'v, StarlarkActionQueryNode>,
+        >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
-        let nodes = match nodes {
-            Some(nodes) => nodes.try_to_vec::<StarlarkActionQueryNode>()?,
-            None => Vec::new(),
-        };
+        let nodes = nodes.try_to_vec::<StarlarkActionQueryNode>()?;
         Ok(heap.alloc(StarlarkTargetSet::from_iter(
             nodes.into_iter().map(|node| node.0),
         )))
@@ -203,12 +203,12 @@ pub(crate) fn register_artifact_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(path)
     /// ```
     fn get_paths_without_materialization<'v>(
-        #[starlark(require=pos)] cmd_line: ValueAsCommandLineLike<'v>,
+        #[starlark(require=pos)] cmd_line: &'v dyn CommandLineArgLike<'v>,
         #[starlark(require=pos)] ctx: ValueOf<'v, BxlContext<'v>>,
         #[starlark(require = named, default = false)] abs: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let inputs = get_cmd_line_inputs(cmd_line.0)?;
+        let inputs = get_cmd_line_inputs(cmd_line)?;
         let mut result = Vec::new();
 
         for artifact_group in &inputs.inputs {
@@ -282,7 +282,7 @@ impl std::error::Error for BxlErrorWithoutStacktrace {}
 #[starlark_module]
 pub(crate) fn register_error_handling_function(builder: &mut GlobalsBuilder) {
     fn fail_no_stacktrace<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
     ) -> anyhow::Result<NoneType> {
         let mut s = String::new();
         for x in args.items() {
@@ -303,7 +303,10 @@ pub(crate) enum PackagePathArg<'v> {
 }
 
 impl<'v> PackagePathArg<'v> {
-    fn pkg(&self, cell_alias_resolver: &CellAliasResolver) -> buck2_error::Result<PackageLabel> {
+    pub(crate) fn pkg(
+        &self,
+        cell_alias_resolver: &CellAliasResolver,
+    ) -> buck2_error::Result<PackageLabel> {
         match self {
             PackagePathArg::PackagePath(package_path) => Ok(package_path.pkg().dupe()),
             PackagePathArg::Str(pkg_str) => {
@@ -312,6 +315,19 @@ impl<'v> PackagePathArg<'v> {
             }
         }
     }
+}
+
+pub(crate) async fn read_package_value_impl(
+    dice: &mut DiceComputations<'_>,
+    package: PackageLabel,
+    key: &MetadataKeyRef,
+) -> buck2_error::Result<Option<OwnedFrozenStarlarkPackageValue>> {
+    let super_package = dice.eval_package_file(package).await?;
+    Ok(
+        SuperPackageValuesImpl::get(&**super_package.package_values())?
+            .get_package_value(key)
+            .cloned(),
+    )
 }
 
 /// Resolve `package_path` and evaluate its `PACKAGE` file, returning the merged
@@ -361,17 +377,12 @@ pub(crate) fn register_read_package_value_function(builder: &mut GlobalsBuilder)
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let metadata_key = MetadataKeyRef::new(key).map_err(buck2_error::Error::from)?;
-
-        let super_package = read_super_package(package_path, eval)?;
-
-        // Use this instead of `get_package_value_json()`` to get the native Starlark value directly,
-        // rather than converting the Starlark value to JSON first
-        match SuperPackageValuesImpl::get(&**super_package.package_values())?
-            .get_package_value(metadata_key)
-        {
-            Some(value) => Ok(value.add_to_heap(eval.heap())),
-            None => Ok(Value::new_none()),
-        }
+        let bxl_eval_extra = BxlEvalExtra::from_context(eval)?;
+        let package = package_path.pkg(bxl_eval_extra.core.cell_alias_resolver())?;
+        let value = bxl_eval_extra.dice.via(|dice| {
+            async { read_package_value_impl(dice, package, metadata_key).await }.boxed_local()
+        })?;
+        Ok(value.map_or_else(Value::new_none, |value| value.add_to_heap(eval.heap())))
     }
 }
 

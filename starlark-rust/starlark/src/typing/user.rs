@@ -34,6 +34,7 @@ use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
 use crate::typing::custom::TyCustomDyn;
 use crate::typing::custom::TyCustomImpl;
+use crate::typing::error::InternalError;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
@@ -193,6 +194,13 @@ impl TyUser {
     }
 }
 
+impl TyUser {
+    /// The type whose values this type's are.
+    pub(crate) fn base(&self) -> TyStarlarkValue {
+        self.base
+    }
+}
+
 impl PartialEq for TyUser {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -252,7 +260,7 @@ impl TyCustomImpl for TyUser {
             }
             Ok(index.result.dupe())
         } else {
-            Ok(self.base.index(item)?)
+            self.base.index(item, ctx)
         }
     }
 
@@ -268,9 +276,9 @@ impl TyCustomImpl for TyUser {
         &self,
         bin_op: TypingBinOp,
         rhs: &TyBasic,
-        _ctx: &TypingOracleCtx,
+        ctx: &TypingOracleCtx,
     ) -> Result<Ty, TypingNoContextOrInternalError> {
-        Ok(self.base.bin_op(bin_op, rhs)?)
+        self.base.bin_op(bin_op, rhs, ctx)
     }
 
     fn as_callable(&self) -> Option<TyCallable> {
@@ -305,13 +313,17 @@ impl TyCustomImpl for TyUser {
         x == y
     }
 
-    fn intersects_with(&self, other: &TyBasic) -> bool {
+    fn intersects_with(
+        &self,
+        other: &TyBasic,
+        _ctx: TypingOracleCtx,
+    ) -> Result<bool, InternalError> {
         if let TyBasic::StarlarkValue(other) = other {
             if self.base == *other {
-                return true;
+                return Ok(true);
             }
         }
-        self.supertypes.iter().any(|x| x == other)
+        Ok(self.supertypes.iter().any(|x| x == other))
     }
 }
 
@@ -384,17 +396,16 @@ mod tests {
             Ty::starlark_value::<Self>()
         }
 
-        fn typechecker_ty(&self) -> Option<Ty> {
-            Some(self.ty_fruit_callable.dupe())
+        fn typechecker_ty(this: &Self) -> Option<Ty> {
+            Some(this.ty_fruit_callable.dupe())
         }
 
-        fn eval_type(&self) -> Option<Ty> {
-            Some(self.ty_fruit.dupe())
+        fn eval_type(this: &Self) -> Option<Ty> {
+            Some(this.ty_fruit.dupe())
         }
 
         fn invoke(
-            &self,
-            _me: Value<'v>,
+            _this: &Self,
             _args: &Arguments<'v, '_>,
             _eval: &mut Evaluator<'v, '_, '_>,
         ) -> crate::Result<Value<'v>> {
@@ -421,7 +432,8 @@ mod tests {
         }
     }
 
-    /// Value whose static type is a `TyUser`, and whose base only supports `+`.
+    /// Value whose static type is a `TyUser`, and whose base only supports `+`, with a value
+    /// of the same type.
     #[derive(
         Debug,
         derive_more::Display,
@@ -447,13 +459,12 @@ mod tests {
             )
         }
 
-        fn add(&self, _other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+        fn add(_this: &Self, _other: &Self) -> Coin {
             unreachable!("only typechecked in tests")
         }
     }
 
     #[starlark_module]
-    #[starlark_types(AbstractPlant as Plant)]
     fn globals(globals: &mut GlobalsBuilder) {
         fn fruit<'v>(name: &str, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, FruitCallable>> {
             let ty_fruit = Ty::custom(TyUser::new(
@@ -494,6 +505,8 @@ mod tests {
         fn mk_coin<'v>() -> anyhow::Result<ValueOf<'v, Coin>> {
             panic!("not needed in test")
         }
+
+        globals.type_symbol_as::<AbstractPlant>("Plant");
     }
 
     #[test]
@@ -549,6 +562,44 @@ def test():
     mk_coin() - mk_coin()
 "#,
             "Binary operator `-` is not available on the types `Coin` and `Coin`",
+        );
+    }
+
+    /// The base's `+` is written with its operand and result, which are the base's type, and
+    /// that is the `TyUser`: a value of the user type or of unknown type is taken, a value of
+    /// another type is not, and the result is of the user type.
+    #[test]
+    fn test_ty_user_typed_bin_op() {
+        let mut a = Assert::new();
+        a.globals_add(globals);
+        a.pass(
+            r#"
+def test(x):
+    mk_coin() + x
+"#,
+        );
+        a.fail(
+            r#"
+def test():
+    mk_coin() + mk_fruit()
+"#,
+            "Binary operator `+` is not available on the types `Coin` and `fruit`",
+        );
+        a.fail(
+            r#"
+Pear = fruit("pear")
+
+def test(pear: Pear):
+    mk_coin() + pear
+"#,
+            "Binary operator `+` is not available on the types `Coin` and `pear`",
+        );
+        a.fail(
+            r#"
+def test() -> str:
+    return mk_coin() + mk_coin()
+"#,
+            "Expected type `str` but got `Coin`",
         );
     }
 }

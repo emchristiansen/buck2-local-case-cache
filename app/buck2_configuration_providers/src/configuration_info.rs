@@ -25,16 +25,16 @@ use starlark::environment::GlobalsBuilder;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
+use starlark::values::EmptyDict;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::Trace;
-use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::none::NoneOr;
 use starlark::values::string::StarlarkStr;
 
@@ -51,13 +51,13 @@ use crate::constraint_value_info::ConstraintValueInfo;
 #[derive(Debug, Trace, Freeze, ProvidesStaticType, Allocative, StarlarkPagable)]
 #[repr(C)]
 pub struct ConfigurationInfo<'v> {
-    constraints: ValueOf<'v, DictType<StarlarkTargetLabel, ConstraintValueInfo<'v>>>,
-    values: ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>,
-    root_values: ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>,
+    constraints: ValueOf<'v, StarlarkDict<'v, StarlarkTargetLabel, ConstraintValueInfo<'v>>>,
+    values: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
+    root_values: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
 }
 
-type Constraints<'v> = ValueOf<'v, DictType<StarlarkTargetLabel, ConstraintValueInfo<'v>>>;
-type Buckconfigs<'v> = ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>;
+type Constraints<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkTargetLabel, ConstraintValueInfo<'v>>>;
+type Buckconfigs<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>;
 
 impl<'v> ConfigurationInfo<'v> {
     pub fn to_config_setting_data(&self) -> buck2_error::Result<ConfigSettingData> {
@@ -169,9 +169,9 @@ fn copy_constraints<'v>(
 }
 
 fn copy_dict<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>>(
-    dict: ValueOf<'v, DictType<K, V>>,
+    dict: ValueOf<'v, StarlarkDict<'v, K, V>>,
     heap: Heap<'v>,
-) -> starlark::Result<ValueOf<'v, DictType<K, V>>> {
+) -> starlark::Result<ValueOf<'v, StarlarkDict<'v, K, V>>> {
     Ok(heap.alloc(AllocDict(
         dict.iter().collect::<starlark::Result<Vec<_>>>()?,
     )))
@@ -179,12 +179,10 @@ fn copy_dict<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>>(
 
 #[starlark_module]
 fn configuration_info_creator(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = ConfigurationInfo<'static>)]
     fn ConfigurationInfo<'v>(
         #[starlark(require = named)] constraints: Constraints<'v>,
         #[starlark(require = named)] values: Buckconfigs<'v>,
-        #[starlark(require = named, default = ValueOf::new_unchecked(Value::new_empty_dict()))]
-        root_values: Buckconfigs<'v>,
+        #[starlark(require = named, default = EmptyDict)] root_values: Buckconfigs<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, ConfigurationInfo<'v>>> {
         let constraints = copy_constraints(constraints, eval.heap())?;
@@ -304,15 +302,7 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
         let setting_info = value.setting();
         let label = setting_info.label();
 
-        let mut constraints = this.constraints.dict_mut()?;
-
-        let previous = constraints.aref.insert_hashed(
-            label
-                .to_value()
-                .get_hashed()
-                .expect("StarlarkTargetLabel is hashable"),
-            value.to_value(),
-        );
+        let previous = this.constraints.dict().insert(label, value)?;
 
         match previous {
             Some(v) => Ok(NoneOr::Other(ValueTyped::new_err(v)?)),
@@ -352,15 +342,8 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueTyped<'v, ConstraintValueInfo<'v>>>> {
         let label = key.label();
-        let mut constraints = this.constraints.dict_mut()?;
-
         // Remove and return the value
-        let removed = constraints.aref.remove_hashed(
-            label
-                .to_value()
-                .get_hashed()
-                .expect("StarlarkTargetLabel is hashable"),
-        );
+        let removed = this.constraints.dict().remove(label.to_value())?;
 
         match removed {
             Some(v) => Ok(NoneOr::Other(ValueTyped::new_err(v)?)),

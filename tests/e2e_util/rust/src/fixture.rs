@@ -28,6 +28,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::buck::Buck;
+use crate::buck::BuckOptions;
 use crate::buck::daemon_routing_config;
 use crate::eden::Eden;
 use crate::eden::run;
@@ -395,6 +396,9 @@ impl BuckTest {
             set("BUCK2_TEST_DISABLE_DAEMON_CGROUP", "true");
         }
         set("BUCK2_TEST_SKIP_DEFAULT_EXTERNAL_CONFIG", "true");
+        // Isolated settings defaults with no home settings and no rollout
+        // cache. The previous home override stays until the version bump.
+        set("BUCK2_TEST_E2E_DEFAULTS", "true");
         // The buck2 running this test exports its own daemon to the test's environment; the
         // clients a test runs are not run by that daemon's actions and must not be nested in it.
         env.remove(OsStr::new("BUCK2_DAEMON_UUID"));
@@ -437,6 +441,7 @@ impl BuckTest {
             extra_config.push_str("[buildfile]\nextra_for_test = TARGETS.test\n");
             (cell_root()?, Some(self.isolation_prefix()?))
         } else {
+            tokio::fs::write(base_dir.join(".buckroot"), b"").await?;
             if let Some(data) = self.data_source()? {
                 copy_tree(&data, &project_dir)
                     .with_context(|| format!("Copying the test data from `{}`", data.display()))?;
@@ -463,7 +468,7 @@ impl BuckTest {
         // Core tests run with read-only outputs, under either materializer.
         extra_config.push_str("[buck2]\nreadonly_outputs = true\n");
         // Each test gets its own daemons unless it opts into sharing with `share_daemon`.
-        extra_config.push_str(&daemon_routing_config(false));
+        extra_config.push_str(&daemon_routing_config(false, self.strict_leases));
         // A target variant can run its suite against another materializer implementation; see
         // `buck2_core_tests`.
         let disk_state_materializer = match std::env::var("BUCK2_TEST_MATERIALIZER").ok().as_deref()
@@ -500,8 +505,11 @@ impl BuckTest {
             PathBuf::from(executable),
             cwd,
             env,
-            self.write_invocation_record,
-            disk_state_materializer,
+            BuckOptions {
+                write_invocation_record: self.write_invocation_record,
+                disk_state_materializer,
+                strict_leases: self.strict_leases,
+            },
         );
         if let Some(isolation_prefix) = isolation_prefix {
             buck.set_isolation_prefix(isolation_prefix);

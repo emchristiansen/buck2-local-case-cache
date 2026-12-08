@@ -24,6 +24,8 @@ use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 use buck2_env::soft_error::soft_error_or_panic;
 use buck2_error::BuckErrorContext;
@@ -917,6 +919,14 @@ pub fn set_permissions<P: AsRef<AbsPath>>(path: P, perm: fs::Permissions) -> Res
         })
 }
 
+/// Unix only: Windows does not open a directory as a plain file.
+#[cfg(unix)]
+pub fn set_modified<P: AsRef<AbsPath>>(path: P, time: SystemTime) -> Result<(), IoError> {
+    let _guard = IoCounterKey::Chmod.guard();
+    with_retries(|| File::open(path.as_ref().as_maybe_relativized())?.set_modified(time))
+        .map_err(|e| IoError::new_with_path("set_modified", path, e))
+}
+
 pub fn set_executable<P: AsRef<AbsPath>>(path: P, executable: bool) -> Result<(), IoError> {
     let path = path.as_ref();
 
@@ -1543,13 +1553,13 @@ pub mod uncategorized {
 // Exercises the real filesystem, which Miri's isolation has none of.
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use std::assert_matches;
     use std::fs;
     use std::fs::File;
     use std::io;
     use std::path::Path;
     use std::path::PathBuf;
 
-    use assert_matches::assert_matches;
     use buck2_error::ErrorTag;
     use buck2_hash::BuckMutMap;
 

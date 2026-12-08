@@ -53,11 +53,13 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::HashMap;
+use crate::core::graph::BackedSnapshot;
 use crate::core::state::CoreStateHandle;
 use crate::dice::PageOutCancel;
 use crate::dice::StorageIoSnapshot;
 use crate::key::DiceKey;
 use crate::key::DiceKeyErased;
+use crate::key_index::AccessCutoff;
 use crate::key_index::DiceKeyIndex;
 use crate::metrics::AllocWindow;
 use crate::metrics::EvictionSnapshot;
@@ -116,29 +118,187 @@ pub enum PageOutPolicy {
     OncePerValue,
 }
 
-/// When the values a page-out writes leave memory, from `hydration.eviction_policy`.
+/// How an eviction trigger selects resident values with committed backing.
+#[derive(Allocative, Clone, Copy, Debug, Default, Dupe, PartialEq, Eq)]
+pub enum EvictionStrategy {
+    /// Use the trigger's built-in rules: eviction on the first write for idle,
+    /// or all backed values in the snapshot for memory pressure.
+    #[default]
+    Default,
+    /// Prefer older transaction demand batches and protect recent demand. Recency is
+    /// per key, so demand on any branch protects every retained value of that key.
+    Lru,
+}
+
+/// When to release resident values and how to select them.
 #[derive(
     Allocative,
     Clone,
     Copy,
     Debug,
-    Default,
     Dupe,
     Serialize,
     Deserialize,
     PartialEq,
     Eq
 )]
-#[serde(rename_all = "snake_case")]
+#[serde(from = "EvictionPolicySetting", into = "EvictionPolicySetting")]
 pub enum EvictionPolicy {
-    /// A page-out evicts the values it writes that were never paged out before;
-    /// the idle page-out after a command is where memory is given back.
+    /// The default strategy evicts values on their first committed write. LRU keeps
+    /// writes resident until a separate idle reclaim selects cold backed values.
+    OnIdle(EvictionStrategy),
+    /// Writes stay resident until memory pressure invokes the selected strategy.
+    OnMemoryPressure(EvictionStrategy),
+}
+
+impl Default for EvictionPolicy {
+    fn default() -> Self {
+        Self::OnMemoryPressure(EvictionStrategy::Default)
+    }
+}
+
+impl EvictionPolicy {
+    pub fn strategy(self) -> EvictionStrategy {
+        match self {
+            Self::OnIdle(strategy) | Self::OnMemoryPressure(strategy) => strategy,
+        }
+    }
+
+    pub fn evicts_on_memory_pressure(self) -> bool {
+        matches!(self, Self::OnMemoryPressure(_))
+    }
+}
+
+// Keep daemon settings as flat strings so existing on_idle and on_memory_pressure
+// configurations retain their meaning when the runtime enum carries a strategy.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EvictionPolicySetting {
     OnIdle,
-    /// A page-out evicts nothing: what it writes stays resident, backed by its
-    /// row, until resource control sees memory pressure, which evicts every
-    /// backed value.
-    #[default]
     OnMemoryPressure,
+    OnMemoryPressureLru,
+    OnIdleLru,
+}
+
+/// Limits a cold-value reclaim independently of what scheduled it (pressure, idle, or a
+/// manual request). Only values with committed backing can be reclaimed.
+#[derive(Clone, Copy, Debug)]
+pub struct ReclaimOptions {
+    /// Completed demand batches to protect in addition to the active batch. Defaults to one
+    /// to preserve the latest completed working set. Zero allows the newest batch to be
+    /// reclaimed once its transactions and spawned computations close.
+    /// Idle grace periods belong to the scheduler and do not advance these batches.
+    pub keep_recent_batches: u32,
+    /// Maximum keys to inspect from the snapshot. Successive calls rotate their starting
+    /// point so a small budget cannot get stuck repeatedly inspecting the same hot keys.
+    pub max_candidates: usize,
+    /// Soft time budget, checked during selection and between eviction batches. Snapshot
+    /// creation and queued core batches are not interruptible.
+    pub max_duration: Duration,
+}
+
+impl Default for ReclaimOptions {
+    fn default() -> Self {
+        Self {
+            keep_recent_batches: 1,
+            max_candidates: usize::MAX,
+            max_duration: Duration::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReclaimStop {
+    started: Instant,
+    max_duration: Duration,
+    cancelled: PageOutCancel,
+}
+
+impl ReclaimStop {
+    fn should_stop(self) -> bool {
+        (self.cancelled)() || Instant::now() - self.started >= self.max_duration
+    }
+}
+
+/// Freeze age classes before rearranging keys. A one-byte class per candidate plus the
+/// existing key vector replaces timestamp/key tuples and a comparison sort. The fixed
+/// buckets cover logarithmic ages of a u32 batch history, with oldest classes first.
+fn order_by_generation(
+    keys: &mut [DiceKey],
+    classify: impl Fn(DiceKey) -> usize,
+    stop: ReclaimStop,
+) -> Option<usize> {
+    let started = Instant::now();
+    let mut classes = Vec::with_capacity(keys.len());
+    let mut ends = [0usize; AccessCutoff::AGE_BUCKETS];
+    for (i, &key) in keys.iter().enumerate() {
+        if i % 1000 == 0 && stop.should_stop() {
+            return None;
+        }
+        let class = classify(key);
+        classes.push(class as u8);
+        ends[class] += 1;
+    }
+    let classified = Instant::now();
+    for class in 1..ends.len() {
+        ends[class] += ends[class - 1];
+    }
+    let mut next = [0usize; AccessCutoff::AGE_BUCKETS];
+    next[1..].copy_from_slice(&ends[..ends.len() - 1]);
+    let mut moved = 0;
+    for class in 0..ends.len() - 1 {
+        while next[class] < ends[class] {
+            if moved % 1000 == 0 && stop.should_stop() {
+                return None;
+            }
+            moved += 1;
+            let i = next[class];
+            let actual = classes[i] as usize;
+            if actual == class {
+                next[class] += 1;
+            } else {
+                keys.swap(i, next[actual]);
+                classes.swap(i, next[actual]);
+                next[actual] += 1;
+            }
+        }
+    }
+    tracing::info!(
+        inspected_keys = keys.len(),
+        eligible_keys = ends[AccessCutoff::AGE_BUCKETS - 2],
+        classification_us = (classified - started).as_micros() as u64,
+        partition_us = classified.elapsed().as_micros() as u64,
+        "Ordered LRU eviction candidates",
+    );
+    // The final class has age zero: it is already protected by the access cutoff. Avoid
+    // allocating batches and waking the core for keys that cannot be evicted.
+    (!stop.should_stop()).then_some(ends[AccessCutoff::AGE_BUCKETS - 2])
+}
+
+impl From<EvictionPolicySetting> for EvictionPolicy {
+    fn from(setting: EvictionPolicySetting) -> Self {
+        match setting {
+            EvictionPolicySetting::OnIdle => Self::OnIdle(EvictionStrategy::Default),
+            EvictionPolicySetting::OnMemoryPressure => {
+                Self::OnMemoryPressure(EvictionStrategy::Default)
+            }
+            EvictionPolicySetting::OnIdleLru => Self::OnIdle(EvictionStrategy::Lru),
+            EvictionPolicySetting::OnMemoryPressureLru => {
+                Self::OnMemoryPressure(EvictionStrategy::Lru)
+            }
+        }
+    }
+}
+
+impl From<EvictionPolicy> for EvictionPolicySetting {
+    fn from(policy: EvictionPolicy) -> Self {
+        match policy {
+            EvictionPolicy::OnIdle(EvictionStrategy::Default) => Self::OnIdle,
+            EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default) => Self::OnMemoryPressure,
+            EvictionPolicy::OnIdle(EvictionStrategy::Lru) => Self::OnIdleLru,
+            EvictionPolicy::OnMemoryPressure(EvictionStrategy::Lru) => Self::OnMemoryPressureLru,
+        }
+    }
 }
 
 impl PagableStorageBackend {
@@ -254,6 +414,14 @@ impl DiceStorage {
         self.eviction_policy = policy;
     }
 
+    pub(crate) fn eviction_policy(&self) -> EvictionPolicy {
+        self.eviction_policy
+    }
+
+    pub(crate) fn tracks_accesses(&self) -> bool {
+        self.eviction_policy.strategy() == EvictionStrategy::Lru
+    }
+
     pub(crate) fn paging_setup(&self) -> PagingSetup {
         PagingSetup {
             memory: self.paging_memory.dupe(),
@@ -313,10 +481,22 @@ impl DiceStorage {
     /// Open (or create) a `DiceStorage` rooted at the given directory, using the
     /// given on-disk `backend`.
     pub fn open(path: &Path, backend: PagableStorageBackend) -> anyhow::Result<Self> {
+        Self::open_with_key_read_ahead(path, backend, false)
+    }
+
+    /// As [`Self::open`]. `key_read_ahead` is `hydration.key_read_ahead`, which the SQLite
+    /// backend acts on; the other backends have no key files to read ahead.
+    pub fn open_with_key_read_ahead(
+        path: &Path,
+        backend: PagableStorageBackend,
+        key_read_ahead: bool,
+    ) -> anyhow::Result<Self> {
         let storage: Arc<dyn PagableStorage> = match backend {
             PagableStorageBackend::Sled => Arc::new(SledBackedPagableStorage::try_new(path)?),
             PagableStorageBackend::Noop => Arc::new(NoopPagableStorage::new()),
-            PagableStorageBackend::Sqlite => Arc::new(SqliteBackedPagableStorage::try_new(path)?),
+            PagableStorageBackend::Sqlite => Arc::new(
+                SqliteBackedPagableStorage::try_new_with_key_read_ahead(path, key_read_ahead)?,
+            ),
         };
         // The store is empty until the first page-out, so the size cache starts at 0
         // and is populated there rather than walked here on the async startup path.
@@ -349,6 +529,7 @@ impl DiceStorage {
         // Process this many keys in parallel at a time, limit peak RSS
         const CHUNK_SIZE: usize = 32768;
         let finished = Arc::new(ArcSerCache::new());
+        let rows_before = self.io_metrics.data_keys_out.load(Ordering::Relaxed);
         let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS");
         let pending = Arc::new(PendingEvictions::default());
         let awaiting_commit = AwaitingCommit {
@@ -465,6 +646,15 @@ impl DiceStorage {
         awaiting_commit
             .commit_covered(&self.storage.commit_frontier())
             .await;
+        // Every row was written for some value, and a value is paged out by now or will
+        // not be by this page-out.
+        let rows = self.io_metrics.data_keys_out.load(Ordering::Relaxed) - rows_before;
+        self.io_metrics
+            .record_discarded(rows.saturating_sub(pending.rows_paged_out()));
+        // Nothing looks up a slot from here on. The slots go before the sweep: an arc that a
+        // slot still holds is not freed by it.
+        drop(awaiting_commit);
+        drop_in_parallel(finished).await;
         // Evictions are fire-and-forget. The sweep must run after the core has
         // processed every one, or the arcs of late evictions stay pinned until
         // the next sweep. State requests are FIFO, so any round trip is the barrier.
@@ -492,6 +682,18 @@ impl DiceStorage {
     /// become backed while it runs. Returns how many values were evicted. Runs alongside
     /// computations: a lookup of an evicted value reads it back.
     pub(crate) async fn evict_backed(&self, state_handle: &CoreStateHandle) -> u64 {
+        let snapshot = state_handle.backed_snapshot().await;
+        self.evict_candidates(state_handle, snapshot, None, None)
+            .await
+    }
+
+    async fn evict_candidates(
+        &self,
+        state_handle: &CoreStateHandle,
+        snapshot: BackedSnapshot,
+        access_cutoff: Option<AccessCutoff>,
+        stop: Option<ReclaimStop>,
+    ) -> u64 {
         // In batches of keys, so the core thread stays responsive between them.
         const EVICT_BATCH_KEYS: usize = 1000;
         // Bounded by what was backed at the start. Computations run meanwhile, and values that
@@ -499,26 +701,104 @@ impl DiceStorage {
         // likely in use. They are left for the next eviction.
         let start = Instant::now();
         self.paging_memory.record_eviction();
-        let snapshot = state_handle.backed_snapshot().await;
-        let mut evicted = 0;
+        let mut evicted_value_count = 0;
         for keys in snapshot.keys.chunks(EVICT_BATCH_KEYS) {
-            evicted += state_handle
-                .evict_backed(keys.to_vec(), snapshot.cutoff)
+            if stop.is_some_and(ReclaimStop::should_stop) {
+                break;
+            }
+            evicted_value_count += state_handle
+                .evict_backed_batch(keys.to_vec(), snapshot.cutoff, access_cutoff.dupe())
                 .await;
         }
-        let graph_done = Instant::now();
-        let (freed_bytes, arcs) = self.release_after_evictions();
-        self.paging_memory.record_evicted(0, freed_bytes);
-        tracing::info!(
-            values_evicted = evicted,
-            graph_ms = (graph_done - start).as_millis() as u64,
-            cleanup_ms = graph_done.elapsed().as_millis() as u64,
-            arc_cache_passes = arcs.passes,
-            arc_cache_removed = arcs.removed,
-            cleanup_freed_bytes = freed_bytes,
-            "Evicted backed DICE values",
-        );
-        evicted
+        if stop.is_none() || evicted_value_count != 0 {
+            let graph_done = Instant::now();
+            let (freed_bytes, arcs) = self.release_after_evictions();
+            self.paging_memory.record_evicted(0, freed_bytes);
+            tracing::info!(
+                values_evicted = evicted_value_count,
+                graph_us = (graph_done - start).as_micros() as u64,
+                cleanup_us = graph_done.elapsed().as_micros() as u64,
+                arc_cache_passes = arcs.passes,
+                arc_cache_removed = arcs.removed,
+                cleanup_freed_bytes = freed_bytes,
+                "Evicted backed DICE values",
+            );
+        }
+        evicted_value_count
+    }
+
+    pub(crate) async fn evict_backed_on_memory_pressure(
+        &self,
+        state_handle: &CoreStateHandle,
+        key_index: &DiceKeyIndex,
+    ) -> u64 {
+        match self.eviction_policy {
+            EvictionPolicy::OnIdle(_) => return 0,
+            EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default) => {
+                return self.evict_backed(state_handle).await;
+            }
+            EvictionPolicy::OnMemoryPressure(EvictionStrategy::Lru) => {}
+        }
+        self.reclaim(state_handle, key_index, ReclaimOptions::default(), || false)
+            .await
+    }
+
+    pub(crate) async fn reclaim(
+        &self,
+        state_handle: &CoreStateHandle,
+        key_index: &DiceKeyIndex,
+        options: ReclaimOptions,
+        cancelled: PageOutCancel,
+    ) -> u64 {
+        let stop = ReclaimStop {
+            started: Instant::now(),
+            max_duration: options.max_duration,
+            cancelled,
+        };
+        if !self.tracks_accesses() || options.max_candidates == 0 || stop.should_stop() {
+            return 0;
+        }
+        // Selection and every queued core batch must use the same retention boundary.
+        let access_cutoff = key_index
+            .access_cutoff()
+            .keep_recent_batches(options.keep_recent_batches);
+        let mut snapshot = state_handle.backed_snapshot().await;
+        if snapshot.keys.is_empty() || stop.should_stop() {
+            return 0;
+        }
+        let selection_cutoff = access_cutoff.dupe();
+        let submitted = Instant::now();
+        snapshot.keys = tokio::task::spawn_blocking(move || {
+            let selection_queue_us = submitted.elapsed().as_micros() as u64;
+            let mut keys = snapshot.keys;
+            let inspect = options.max_candidates.min(keys.len());
+            if inspect < keys.len() {
+                let offset = selection_cutoff.candidate_offset(inspect, keys.len());
+                keys = keys[offset..]
+                    .iter()
+                    .chain(&keys[..offset])
+                    .take(inspect)
+                    .copied()
+                    .collect();
+            }
+            let eligible =
+                order_by_generation(&mut keys, |key| selection_cutoff.age_bucket(key), stop)
+                    .unwrap_or(0);
+            keys.truncate(eligible);
+            tracing::info!(
+                selection_queue_us,
+                selected_keys = keys.len(),
+                "Selected LRU eviction candidates",
+            );
+            keys
+        })
+        .await
+        .expect("LRU candidate selection panicked");
+        if snapshot.keys.is_empty() || stop.should_stop() {
+            return 0;
+        }
+        self.evict_candidates(state_handle, snapshot, Some(access_cutoff), Some(stop))
+            .await
     }
 
     /// Frees what evictions the core has applied left behind: the backend's caches and the
@@ -551,7 +831,7 @@ impl DiceStorage {
             if cancelled() {
                 break;
             }
-            if let Some((data_key, serialized_bytes, ticket)) =
+            if let Some((data_key, serialized_bytes, ticket, rows)) =
                 self.page_out_value(&key_dyn, &value, finished)?
             {
                 pending.push(
@@ -562,6 +842,7 @@ impl DiceStorage {
                         serialized_bytes,
                     },
                     ticket,
+                    rows,
                 );
             } else {
                 non_pageable.push((dice_key, value));
@@ -578,12 +859,15 @@ impl DiceStorage {
         Ok(())
     }
 
+    /// Writes `value` and everything it references, and returns its key, the size of its
+    /// own row, the ticket that covers its rows, and how many rows this wrote. `None` if
+    /// the value was not written.
     fn page_out_value(
         &self,
         key_dyn: &DiceKeyErased,
         value: &DiceValidValue,
         finished: &ArcSerCache,
-    ) -> anyhow::Result<Option<(DataKey, u64, WriteTicket)>> {
+    ) -> anyhow::Result<Option<(DataKey, u64, WriteTicket, usize)>> {
         let storage_context = self.storage.storage_context();
         let mut serializer = SerializerForPaging::new(storage_context);
         let serialize_result = match key_dyn {
@@ -608,7 +892,9 @@ impl DiceStorage {
                     .storage
                     .page_out_item_ticketed(data, arcs, finished, storage_context)
                 {
-                    Ok((data_key, ticket)) => Ok(Some((data_key, serialized_bytes, ticket))),
+                    Ok((data_key, ticket, rows)) => {
+                        Ok(Some((data_key, serialized_bytes, ticket, rows)))
+                    }
                     Err(PageOutError::Failed(e)) => Err(e),
                     Err(PageOutError::AlreadyFailed) => Ok(None),
                 }
@@ -734,13 +1020,20 @@ struct PendingEvictions {
     /// scans them, so a scan of everything waiting never holds up a worker.
     incoming: parking_lot::Mutex<Vec<PendingEviction>>,
     waiting: parking_lot::Mutex<Vec<PendingEviction>>,
+    /// The rows written for the values taken so far.
+    rows_paged_out: AtomicU64,
 }
 
-type PendingEviction = (DiceKey, PageOutResult, WriteTicket);
+/// A value, the ticket that covers its rows, and how many rows were written for it.
+type PendingEviction = (DiceKey, PageOutResult, WriteTicket, usize);
 
 impl PendingEvictions {
-    fn push(&self, key: DiceKey, result: PageOutResult, ticket: WriteTicket) {
-        self.incoming.lock().push((key, result, ticket));
+    fn push(&self, key: DiceKey, result: PageOutResult, ticket: WriteTicket, rows: usize) {
+        self.incoming.lock().push((key, result, ticket, rows));
+    }
+
+    fn rows_paged_out(&self) -> u64 {
+        self.rows_paged_out.load(Ordering::Relaxed)
     }
 
     /// Drops every pending value, leaving them resident.
@@ -754,8 +1047,12 @@ impl PendingEvictions {
         let mut waiting = self.waiting.lock();
         waiting.append(&mut self.incoming.lock());
         waiting
-            .extract_if(.., |(_, _, ticket)| frontier.covers(ticket))
-            .map(|(key, result, _)| (key, result))
+            .extract_if(.., |(_, _, ticket, _)| frontier.covers(ticket))
+            .map(|(key, result, _, rows)| {
+                self.rows_paged_out
+                    .fetch_add(rows as u64, Ordering::Relaxed);
+                (key, result)
+            })
             .collect()
     }
 }
@@ -844,6 +1141,34 @@ async fn bind_in_parallel(
     }
 }
 
+/// Drops the slots of `finished` on a few threads of the blocking pool. Each slot releases its
+/// arc's allocation, memory that is cold by then: on one thread the 17 million slots of a
+/// `fbcode//buck2:buck2` page-out took 6 s to drop.
+async fn drop_in_parallel(finished: Arc<ArcSerCache>) {
+    // Few tasks: the allocator caches the last blocks that a thread frees, and a cached block
+    // keeps its page resident until the thread exits. With a task per 65536 slots, the daemon
+    // had about 0.5 GB more resident memory for the seconds after the page-out.
+    const DROP_TASKS: usize = 16;
+    // Another holder, if one is left, drops the cache when it lets go.
+    let Some(finished) = Arc::into_inner(finished) else {
+        return;
+    };
+    let chunk_size = finished.len().div_ceil(DROP_TASKS).max(1);
+    let tasks: Vec<_> = finished
+        .into_slot_chunks(chunk_size)
+        .into_iter()
+        .map(|chunk| tokio::task::spawn_blocking(move || drop(chunk)))
+        .collect();
+    for task in tasks {
+        // A chunk only fails by panicking, in the drop of an arc's contents.
+        if let Err(e) = task.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+}
+
 /// Sends committed rows in batches small enough to keep the core thread responsive.
 fn commit_in_batches(
     state_handle: &CoreStateHandle,
@@ -899,6 +1224,7 @@ struct StorageIoMetrics {
     bytes_out: AtomicU64,
     data_keys_in: AtomicU64,
     bytes_in: AtomicU64,
+    data_keys_discarded: AtomicU64,
 }
 
 impl StorageIoMetrics {
@@ -912,12 +1238,18 @@ impl StorageIoMetrics {
         self.bytes_in.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    fn record_discarded(&self, data_keys: u64) {
+        self.data_keys_discarded
+            .fetch_add(data_keys, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> StorageIoSnapshot {
         StorageIoSnapshot {
             data_keys_out: self.data_keys_out.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             data_keys_in: self.data_keys_in.load(Ordering::Relaxed),
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
+            data_keys_discarded: self.data_keys_discarded.load(Ordering::Relaxed),
         }
     }
 }
@@ -1022,7 +1354,10 @@ mod cleanup_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::Arc;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use dupe::Dupe;
     use pagable::PagableDeserialize;
@@ -1035,12 +1370,61 @@ mod tests {
     use pagable::storage::traits::PagableStorage;
     use pagable::storage::traits::WriteTicket;
 
+    use crate::key::DiceKey;
+    use crate::key_index::AccessCutoff;
     use crate::storage::DiceStorage;
     use crate::storage::MeteredPagableStorage;
     use crate::storage::PagableStorageBackend;
     use crate::storage::PageInMetrics;
     use crate::storage::PageInSample;
+    use crate::storage::ReclaimStop;
     use crate::storage::StorageIoMetrics;
+    use crate::storage::order_by_generation;
+
+    #[test]
+    fn generation_partition_preserves_keys_and_excludes_protected_class() {
+        for len in [0u32, 1, AccessCutoff::AGE_BUCKETS as u32, 2053] {
+            for mode in 0..3 {
+                let class = |key: DiceKey| match mode {
+                    0 => 0,
+                    1 => AccessCutoff::AGE_BUCKETS - 1,
+                    _ => (key.index as usize * 17 + 5) % AccessCutoff::AGE_BUCKETS,
+                };
+                let mut keys: Vec<_> = (0..len).rev().map(|index| DiceKey { index }).collect();
+                let reads = Cell::new(0);
+                let eligible = order_by_generation(
+                    &mut keys,
+                    |key| {
+                        reads.set(reads.get() + 1);
+                        class(key)
+                    },
+                    ReclaimStop {
+                        started: Instant::now(),
+                        max_duration: Duration::MAX,
+                        cancelled: || false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(reads.get(), len, "freeze each access class exactly once");
+                assert!(keys.windows(2).all(|pair| class(pair[0]) <= class(pair[1])));
+                assert!(
+                    keys[..eligible]
+                        .iter()
+                        .all(|&key| class(key) < AccessCutoff::AGE_BUCKETS - 1)
+                );
+                assert!(
+                    keys[eligible..]
+                        .iter()
+                        .all(|&key| class(key) == AccessCutoff::AGE_BUCKETS - 1)
+                );
+                keys.sort_unstable_by_key(|key| key.index);
+                assert_eq!(
+                    keys.iter().map(|key| key.index).collect::<Vec<_>>(),
+                    (0..len).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
 
     #[test]
     fn page_in_metrics_breakdown() {

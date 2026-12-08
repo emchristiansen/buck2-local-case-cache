@@ -36,7 +36,7 @@ use crate::collections::Hashed;
 use crate::collections::StarlarkHashValue;
 use crate::collections::StarlarkHasher;
 use crate::docs::DocItem;
-use crate::environment::Methods;
+use crate::environment::MemberTable;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::DeserTypeId;
@@ -51,7 +51,6 @@ use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Tracer;
 use crate::values::Value;
-use crate::values::demand::Demand;
 use crate::values::int::pointer_i32::PointerI32;
 use crate::values::layout::avalue::AValue;
 use crate::values::layout::const_type_id::ConstTypeId;
@@ -61,6 +60,7 @@ use crate::values::layout::value_alloc_size::ValueAllocSize;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::traits::StarlarkValueVTable;
 use crate::values::traits::StarlarkValueVTableGet;
+use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// Untyped raw pointer to `StarlarkValue` without vtable.
 ///
@@ -330,9 +330,13 @@ impl AValueVTable {
         (self.starlark_value.ty.get_type_starlark_repr)()
     }
 
-    #[inline]
-    pub(crate) fn methods(&'static self) -> Option<&'static Methods> {
-        (self.starlark_value.ty.get_methods)()
+    /// The type's table of members, for a type that has methods or attributes.
+    #[inline(always)]
+    pub(crate) fn members(&'static self) -> Option<&'static MemberTable> {
+        match self.starlark_value.ty.members {
+            Some(members) => Some(members.table()),
+            None => None,
+        }
     }
 
     pub(crate) fn drop_in_place(&'static self, value: StarlarkValueRawPtr) {
@@ -410,9 +414,15 @@ impl<'v> AValueDyn<'v> {
         (self.vtable.starlark_serialize)(self.value, ctx)
     }
 
+    /// Whether the representation is `T`.
+    #[inline]
+    pub(crate) fn is<T: StarlarkValue<'v>>(self) -> bool {
+        self.vtable.static_type_of_value.get() == T::static_type_id()
+    }
+
     #[inline]
     pub(crate) fn downcast_ref<T: StarlarkValue<'v>>(self) -> Option<&'v T> {
-        if self.vtable.static_type_of_value.get() == T::static_type_id() {
+        if self.is::<T>() {
             // SAFETY: just checked whether we are pointing to the correct type.
             unsafe { Some(self.value.value_ref()) }
         } else {
@@ -469,31 +479,25 @@ impl<'v> AValueDynFull<'v> {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.invoke)(
-            self.avalue.value,
-            self.value,
-            self.value,
-            args,
-            eval,
-        )
+        (self.avalue.vtable.starlark_value.invoke)(self.value, args, eval)
     }
 
     #[inline]
     pub(crate) fn documentation(self) -> DocItem {
-        (self.avalue.vtable.starlark_value.documentation)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.documentation)(self.value)
     }
 
     pub(crate) fn typechecker_ty(self) -> Option<Ty> {
-        (self.avalue.vtable.starlark_value.typechecker_ty)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.typechecker_ty)(self.value)
     }
 
     pub(crate) fn eval_type(self) -> Option<Ty> {
-        (self.avalue.vtable.starlark_value.eval_type)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.eval_type)(self.value)
     }
 
     #[inline]
     pub(crate) fn at(self, index: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.at)(self.avalue.value, self.value, index, heap)
+        (self.avalue.vtable.starlark_value.at)(self.value, index, heap)
     }
 
     pub(crate) fn at2(
@@ -502,19 +506,12 @@ impl<'v> AValueDynFull<'v> {
         index1: Value<'v>,
         heap: Heap<'v>,
     ) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.at2)(
-            self.avalue.value,
-            self.value,
-            index0,
-            index1,
-            heap,
-            Private,
-        )
+        (self.avalue.vtable.starlark_value.at2)(self.value, index0, index1, heap, Private)
     }
 
     #[inline]
     pub(crate) fn is_in(self, collection: Value<'v>) -> crate::Result<bool> {
-        (self.avalue.vtable.starlark_value.is_in)(self.avalue.value, self.value, collection)
+        (self.avalue.vtable.starlark_value.is_in)(self.value, collection)
     }
 
     #[inline]
@@ -525,188 +522,172 @@ impl<'v> AValueDynFull<'v> {
         step: Option<Value<'v>>,
         heap: Heap<'v>,
     ) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.slice)(
-            self.avalue.value,
-            self.value,
-            start,
-            stop,
-            step,
-            heap,
-        )
+        (self.avalue.vtable.starlark_value.slice)(self.value, start, stop, step, heap)
     }
 
     #[inline]
     pub(crate) fn get_attr(self, name: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        (self.avalue.vtable.starlark_value.get_attr)(self.avalue.value, self.value, name, heap)
+        (self.avalue.vtable.starlark_value.get_attr)(self.value, name, heap)
     }
 
     #[inline]
     pub(crate) fn get_attr_hashed(self, name: Hashed<&str>, heap: Heap<'v>) -> Option<Value<'v>> {
-        (self.avalue.vtable.starlark_value.get_attr_hashed)(
-            self.avalue.value,
-            self.value,
-            name,
-            heap,
-        )
+        (self.avalue.vtable.starlark_value.get_attr_hashed)(self.value, name, heap)
     }
 
     #[inline]
     pub(crate) fn has_attr(self, name: &str, heap: Heap<'v>) -> bool {
-        (self.avalue.vtable.starlark_value.has_attr)(self.avalue.value, self.value, name, heap)
+        (self.avalue.vtable.starlark_value.has_attr)(self.value, name, heap)
     }
 
     #[inline]
     pub(crate) fn dir_attr(self) -> Vec<String> {
-        (self.avalue.vtable.starlark_value.dir_attr)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.dir_attr)(self.value)
     }
 
     #[inline]
     pub(crate) fn bit_and(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.bit_and)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.bit_and)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn bit_or(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.bit_or)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.bit_or)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn bit_xor(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.bit_xor)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.bit_xor)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn bit_not(self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.bit_not)(self.avalue.value, self.value, heap)
+        (self.avalue.vtable.starlark_value.bit_not)(self.value, heap)
     }
 
     #[inline]
     pub(crate) fn to_bool(self) -> bool {
-        (self.avalue.vtable.starlark_value.to_bool)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.to_bool)(self.value)
     }
 
     #[inline]
     pub(crate) fn length(self) -> crate::Result<i32> {
-        (self.avalue.vtable.starlark_value.length)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.length)(self.value)
     }
 
     #[inline]
-    pub(crate) fn iterate(self, me: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.iterate)(self.avalue.value, self.value, me, heap)
+    pub(crate) fn iterate(self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        (self.avalue.vtable.starlark_value.iterate)(self.value, heap)
     }
 
     #[inline]
     pub(crate) fn iter_next(self, index: usize, heap: Heap<'v>) -> Option<Value<'v>> {
-        (self.avalue.vtable.starlark_value.iter_next)(self.avalue.value, self.value, index, heap)
+        (self.avalue.vtable.starlark_value.iter_next)(self.value, index, heap)
     }
 
     #[inline]
     pub(crate) fn iter_size_hint(self, index: usize) -> (usize, Option<usize>) {
-        (self.avalue.vtable.starlark_value.iter_size_hint)(self.avalue.value, self.value, index)
+        (self.avalue.vtable.starlark_value.iter_size_hint)(self.value, index)
     }
 
     #[inline]
     pub(crate) fn iter_stop(self) {
-        (self.avalue.vtable.starlark_value.iter_stop)(self.avalue.value, self.value)
+        (self.avalue.vtable.starlark_value.iter_stop)(self.value)
     }
 
     #[inline]
     pub(crate) fn get_hash(self) -> crate::Result<StarlarkHashValue> {
-        (self.avalue.vtable.starlark_value.get_hash)(self.avalue.value, self.value, Private)
+        (self.avalue.vtable.starlark_value.get_hash)(self.value, Private)
     }
 
     #[inline]
     pub(crate) fn plus(self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.plus)(self.avalue.value, self.value, heap)
+        (self.avalue.vtable.starlark_value.plus)(self.value, heap)
     }
 
     #[inline]
     pub(crate) fn minus(self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.minus)(self.avalue.value, self.value, heap)
+        (self.avalue.vtable.starlark_value.minus)(self.value, heap)
     }
 
     #[inline]
     pub(crate) fn add(self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        (self.avalue.vtable.starlark_value.add)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.add)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn radd(self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        (self.avalue.vtable.starlark_value.radd)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.radd)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn sub(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.sub)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.sub)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn mul(self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        (self.avalue.vtable.starlark_value.mul)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.mul)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn rmul(self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        (self.avalue.vtable.starlark_value.rmul)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.rmul)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn div(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.div)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.div)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn floor_div(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.floor_div)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.floor_div)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn percent(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.percent)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.percent)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn left_shift(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.left_shift)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.left_shift)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn right_shift(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.avalue.vtable.starlark_value.right_shift)(self.avalue.value, self.value, other, heap)
+        (self.avalue.vtable.starlark_value.right_shift)(self.value, other, heap)
     }
 
     #[inline]
     pub(crate) fn collect_repr(self, collector: &mut String) {
-        (self.avalue.vtable.starlark_value.collect_repr)(self.avalue.value, self.value, collector)
+        (self.avalue.vtable.starlark_value.collect_repr)(self.value, collector)
     }
 
     #[inline]
     pub(crate) fn collect_repr_cycle(self, collector: &mut String) {
-        (self.avalue.vtable.starlark_value.collect_repr_cycle)(
-            self.avalue.value,
-            self.value,
-            collector,
-        )
+        (self.avalue.vtable.starlark_value.collect_repr_cycle)(self.value, collector)
     }
 
     #[inline]
     pub(crate) fn collect_str(self, collector: &mut String) {
-        (self.avalue.vtable.starlark_value.collect_str)(self.avalue.value, self.value, collector)
+        (self.avalue.vtable.starlark_value.collect_str)(self.value, collector)
     }
 
     #[inline]
     pub(crate) fn equals(self, other: Value<'v>) -> crate::Result<bool> {
-        (self.avalue.vtable.starlark_value.equals)(self.avalue.value, self.value, other)
+        (self.avalue.vtable.starlark_value.equals)(self.value, other)
     }
 
     #[inline]
     pub(crate) fn compare(self, other: Value<'v>) -> crate::Result<Ordering> {
-        (self.avalue.vtable.starlark_value.compare)(self.avalue.value, self.value, other)
+        (self.avalue.vtable.starlark_value.compare)(self.value, other)
     }
 
     #[inline]
-    pub(crate) fn name_for_call_stack(self, me: Value<'v>) -> String {
-        (self.avalue.vtable.starlark_value.name_for_call_stack)(self.avalue.value, self.value, me)
+    pub(crate) fn name_for_call_stack(self) -> String {
+        (self.avalue.vtable.starlark_value.name_for_call_stack)(self.value)
     }
 
     #[inline]
@@ -715,32 +696,22 @@ impl<'v> AValueDynFull<'v> {
         variable_name: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<()> {
-        (self.avalue.vtable.starlark_value.export_as)(
-            self.avalue.value,
-            self.value,
-            variable_name,
-            eval,
-        )
+        (self.avalue.vtable.starlark_value.export_as)(self.value, variable_name, eval)
     }
 
     #[inline]
     pub(crate) fn set_at(self, index: Value<'v>, new_value: Value<'v>) -> crate::Result<()> {
-        (self.avalue.vtable.starlark_value.set_at)(self.avalue.value, self.value, index, new_value)
+        (self.avalue.vtable.starlark_value.set_at)(self.value, index, new_value)
     }
 
     #[inline]
     pub(crate) fn set_attr(self, attribute: &str, new_value: Value<'v>) -> crate::Result<()> {
-        (self.avalue.vtable.starlark_value.set_attr)(
-            self.avalue.value,
-            self.value,
-            attribute,
-            new_value,
-        )
+        (self.avalue.vtable.starlark_value.set_attr)(self.value, attribute, new_value)
     }
 
     #[inline]
     pub(crate) fn write_hash(self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
-        (self.avalue.vtable.starlark_value.write_hash)(self.avalue.value, self.value, hasher)
+        (self.avalue.vtable.starlark_value.write_hash)(self.value, hasher)
     }
 
     #[inline]
@@ -754,7 +725,11 @@ impl<'v> AValueDynFull<'v> {
     }
 
     #[inline]
-    pub(crate) fn provide(self, demand: &mut Demand<'_, 'v>) {
-        (self.avalue.vtable.starlark_value.provide)(self.avalue.value, self.value, demand)
+    pub(crate) fn as_type_compiled_dyn(self) -> Option<&'v dyn TypeCompiledDyn> {
+        (self.avalue.vtable.starlark_value.as_type_compiled_dyn)(
+            self.avalue.value,
+            self.value,
+            Private,
+        )
     }
 }

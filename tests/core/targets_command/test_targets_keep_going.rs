@@ -9,6 +9,7 @@
  */
 
 use buck2_e2e::prelude::*;
+use buck2_e2e::utils::filter_events;
 use serde_json::Value;
 
 const TARGETS: [&str; 6] = [
@@ -34,7 +35,10 @@ fn targets_and_errors(stdout: &str) -> anyhow::Result<(Vec<String>, Vec<Value>)>
 
 #[buck_test]
 async fn test_keep_going_json(buck: &Buck) -> anyhow::Result<()> {
-    let result = buck.targets(&["//...", "--json", "--keep-going"]).await?;
+    let result = buck
+        .targets(&["//...", "--json", "--keep-going"])
+        .env("BUCK2_DEBUG_RAWOUTPUT_CHUNK_SIZE", "7")
+        .await?;
     let (targets, errors) = targets_and_errors(&result.stdout)?;
 
     assert_eq!(targets, TARGETS);
@@ -46,6 +50,10 @@ async fn test_keep_going_json(buck: &Buck) -> anyhow::Result<()> {
             .unwrap()
             .contains("test_error")
     );
+
+    // Large target lists must use chunked stdout instead of a single gRPC response.
+    let response = filter_events(buck, &["Result", "result", "targets_response"]).await?;
+    assert_eq!(response[0]["serialized_targets_output"], "");
     Ok(())
 }
 
@@ -204,4 +212,25 @@ async fn test_streaming_keep_going_with_single_failing_target_and_one_other_targ
         "Unknown targets `does_not_exist` from package `root//c`."
     );
     Ok(())
+}
+
+/// `--console=none` hides the console, not what the command prints to stdout.
+async fn console_none_prints_stdout(buck: &Buck, args: &[&str]) -> anyhow::Result<()> {
+    let simple = buck
+        .targets(&[args, &["--console=simple"]].concat())
+        .await?;
+    let none = buck.targets(&[args, &["--console=none"]].concat()).await?;
+    assert_eq!(simple.stdout.lines().count(), 5);
+    assert_eq!(none.stdout, simple.stdout);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_console_none_prints_stdout(buck: &Buck) -> anyhow::Result<()> {
+    console_none_prints_stdout(buck, &["//a:"]).await
+}
+
+#[buck_test]
+async fn test_streaming_console_none_prints_stdout(buck: &Buck) -> anyhow::Result<()> {
+    console_none_prints_stdout(buck, &["//a:", "--streaming"]).await
 }

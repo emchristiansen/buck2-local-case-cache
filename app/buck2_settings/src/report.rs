@@ -257,7 +257,6 @@ mod tests {
         resolve_settings_with_home(
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
-            None,
             &[flag],
         )
     }

@@ -145,10 +145,13 @@ impl<'v, T: StarlarkValue<'v>> Eq for FrozenValueTyped<'v, T> {}
 
 impl<'v, T: StarlarkValue<'v>> ValueTyped<'v, T> {
     /// Downcast.
-    #[inline]
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
     pub fn new(value: Value<'v>) -> Option<ValueTyped<'v, T>> {
-        value.downcast_ref::<T>()?;
-        Some(ValueTyped(value, marker::PhantomData))
+        if value.has_representation::<T>() {
+            Some(ValueTyped(value, marker::PhantomData))
+        } else {
+            None
+        }
     }
 
     /// Downcast.
@@ -273,8 +276,11 @@ impl<'v, T: StarlarkValue<'v>> FrozenValueTyped<'v, T> {
     #[inline]
     fn new_frozen(value: Value<'v>) -> Option<FrozenValueTyped<'v, T>> {
         debug_assert!(value.is_frozen());
-        value.downcast_ref::<T>()?;
-        Some(FrozenValueTyped(value, marker::PhantomData))
+        if value.has_representation::<T>() {
+            Some(FrozenValueTyped(value, marker::PhantomData))
+        } else {
+            None
+        }
     }
 
     /// Downcast; `None` if the value is not of type `T` or not frozen.
@@ -326,6 +332,13 @@ impl<'v, T: StarlarkValue<'v>> FrozenValueTyped<'v, T> {
     #[inline]
     pub fn as_ref(self) -> &'v T {
         self.to_value_typed().as_ref()
+    }
+}
+
+impl<'v, T: StarlarkValue<'v>> From<ValueTyped<'v, T>> for Value<'v> {
+    #[inline]
+    fn from(value: ValueTyped<'v, T>) -> Value<'v> {
+        value.to_value()
     }
 }
 

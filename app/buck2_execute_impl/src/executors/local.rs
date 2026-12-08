@@ -384,8 +384,8 @@ impl LocalExecutor {
                 buck2_data::LocalStage { stage: Some(stage) }
             },
             async move {
-                let execution_start = TimeSpan::start_now();
-                let start_time = SystemTime::now();
+                let execution_start = TimeSpan::start_now_with_wall_time();
+                let start_time = execution_start.start_time();
 
                 let env = env.iter().map(|(k, v)| (k, v.into_os_str()));
                 let r = if let Some(worker) = worker {
@@ -639,6 +639,10 @@ impl LocalExecutor {
             // TODO: Release here.
             let manager = manager.claim().boxed().await;
 
+            if let Err(e) = self.materializer.start_writing(&outputs_lease).await {
+                return manager.error("start_writing_failed", e);
+            }
+
             if let Some(incremental) = incremental {
                 let start = Instant::now();
                 let prepared = executor_stage_async(
@@ -743,6 +747,8 @@ impl LocalExecutor {
                     digest: action_digest.dupe(),
                     command: args.to_vec(),
                     env: request.env().clone(),
+                    working_directory: request.working_directory().to_owned(),
+                    environment_rule: request.local_environment_rule(),
                 },
                 Some(_) => CommandExecutionKind::LocalWorker {
                     digest: action_digest.dupe(),
@@ -783,6 +789,7 @@ impl LocalExecutor {
 
             let mut timing = Box::new(CommandExecutionMetadata {
                 time_span,
+                client_start_time: Some(start_time),
                 execution_time: time_span.duration(),
                 start_time,
                 execution_stats: None, // We fill this in later if available.
@@ -808,8 +815,7 @@ impl LocalExecutor {
                     // it, that's detected when BuckActionExecutor.execute validates
                     // that all outputs were actually returned.
                     let (outputs, hashing_time) = match self
-                        .calculate_and_declare_output_values(request, digest_config, &outputs_lease)
-                        .boxed()
+                        .finalize_outputs(request, digest_config, &outputs_lease)
                         .await
                     {
                         Ok((output_values, hashing_time, leases)) => {
@@ -916,8 +922,7 @@ impl LocalExecutor {
                 }
                 GatherOutputStatus::TimedOut(duration) => {
                     let (outputs, hashing_time) = match self
-                        .calculate_and_declare_output_values(request, digest_config, &outputs_lease)
-                        .boxed()
+                        .finalize_outputs(request, digest_config, &outputs_lease)
                         .await
                     {
                         Ok((output_values, hashing_time, leases)) => {
@@ -954,6 +959,27 @@ impl LocalExecutor {
         }
 
         result
+    }
+
+    /// [`Self::calculate_and_declare_output_values`], as the action's `LocalFinalizeOutputs` stage.
+    async fn finalize_outputs(
+        &self,
+        request: &CommandExecutionRequest,
+        digest_config: DigestConfig,
+        outputs_lease: &WriteLease,
+    ) -> buck2_error::Result<(
+        BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
+        HashingInfo,
+        Vec<ReadLease>,
+    )> {
+        executor_stage_async(
+            buck2_data::LocalStage {
+                stage: Some(buck2_data::LocalFinalizeOutputs {}.into()),
+            },
+            self.calculate_and_declare_output_values(request, digest_config, outputs_lease)
+                .boxed(),
+        )
+        .await
     }
 
     async fn calculate_and_declare_output_values(
@@ -1370,6 +1396,8 @@ impl PreparedCommandExecutor for LocalExecutor {
             digest: command.prepared_action.digest(),
             command: command.request.all_args_vec(),
             env: command.request.env().clone(),
+            working_directory: command.request.working_directory().to_owned(),
+            environment_rule: command.request.local_environment_rule(),
         });
         if command.request.executor_preference().requires_remote() {
             return manager.error("local_prepare", LocalExecutionError::RemoteOnlyAction);
@@ -1914,10 +1942,10 @@ mod unix {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::cell::Cell;
     use std::str;
 
-    use assert_matches::assert_matches;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_core::cells::CellResolver;
     use buck2_core::cells::cell_root_path::CellRootPathBuf;

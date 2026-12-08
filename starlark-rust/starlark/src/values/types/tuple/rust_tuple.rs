@@ -28,6 +28,7 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::type_expr::StarlarkTypeExprHashable;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::types::tuple::value::Tuple;
 
@@ -36,7 +37,10 @@ impl<'v, T1: AllocValue<'v>> AllocValue<'v> for (T1,) {
 
     fn alloc_value(self, heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
         // The items are the parts' `Type`s by their declarations.
-        ValueOf::new_unchecked(heap.alloc_tuple(&[self.0.alloc_value(heap).to_value()]))
+        ValueOf::new_unchecked(
+            heap.alloc_tuple(&[self.0.alloc_value(heap).to_value()])
+                .to_value(),
+        )
     }
 }
 
@@ -45,10 +49,13 @@ impl<'v, T1: AllocValue<'v>, T2: AllocValue<'v>> AllocValue<'v> for (T1, T2) {
 
     fn alloc_value(self, heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
         // The items are the parts' `Type`s by their declarations.
-        ValueOf::new_unchecked(heap.alloc_tuple(&[
-            self.0.alloc_value(heap).to_value(),
-            self.1.alloc_value(heap).to_value(),
-        ]))
+        ValueOf::new_unchecked(
+            heap.alloc_tuple(&[
+                self.0.alloc_value(heap).to_value(),
+                self.1.alloc_value(heap).to_value(),
+            ])
+            .to_value(),
+        )
     }
 }
 
@@ -59,11 +66,14 @@ impl<'v, T1: AllocValue<'v>, T2: AllocValue<'v>, T3: AllocValue<'v>> AllocValue<
 
     fn alloc_value(self, heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
         // The items are the parts' `Type`s by their declarations.
-        ValueOf::new_unchecked(heap.alloc_tuple(&[
-            self.0.alloc_value(heap).to_value(),
-            self.1.alloc_value(heap).to_value(),
-            self.2.alloc_value(heap).to_value(),
-        ]))
+        ValueOf::new_unchecked(
+            heap.alloc_tuple(&[
+                self.0.alloc_value(heap).to_value(),
+                self.1.alloc_value(heap).to_value(),
+                self.2.alloc_value(heap).to_value(),
+            ])
+            .to_value(),
+        )
     }
 }
 
@@ -72,7 +82,10 @@ impl<'fv, T1: AllocFrozenValue<'fv>> AllocFrozenValue<'fv> for (T1,) {
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
         // The items are the parts' `Type`s by their declarations.
-        ValueOf::new_unchecked(heap.alloc_tuple(&[self.0.alloc_frozen_value(heap).to_value()]))
+        ValueOf::new_unchecked(
+            heap.alloc_tuple(&[self.0.alloc_frozen_value(heap).to_value()])
+                .to_value(),
+        )
     }
 }
 
@@ -81,10 +94,13 @@ impl<'fv, T1: AllocFrozenValue<'fv>, T2: AllocFrozenValue<'fv>> AllocFrozenValue
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
         // The items are the parts' `Type`s by their declarations.
-        ValueOf::new_unchecked(heap.alloc_tuple(&[
-            self.0.alloc_frozen_value(heap).to_value(),
-            self.1.alloc_frozen_value(heap).to_value(),
-        ]))
+        ValueOf::new_unchecked(
+            heap.alloc_tuple(&[
+                self.0.alloc_frozen_value(heap).to_value(),
+                self.1.alloc_frozen_value(heap).to_value(),
+            ])
+            .to_value(),
+        )
     }
 }
 
@@ -95,11 +111,14 @@ impl<'fv, T1: AllocFrozenValue<'fv>, T2: AllocFrozenValue<'fv>, T3: AllocFrozenV
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
         // The items are the parts' `Type`s by their declarations.
-        ValueOf::new_unchecked(heap.alloc_tuple(&[
-            self.0.alloc_frozen_value(heap).to_value(),
-            self.1.alloc_frozen_value(heap).to_value(),
-            self.2.alloc_frozen_value(heap).to_value(),
-        ]))
+        ValueOf::new_unchecked(
+            heap.alloc_tuple(&[
+                self.0.alloc_frozen_value(heap).to_value(),
+                self.1.alloc_frozen_value(heap).to_value(),
+                self.2.alloc_frozen_value(heap).to_value(),
+            ])
+            .to_value(),
+        )
     }
 }
 
@@ -123,6 +142,11 @@ impl<'v, T1: StarlarkTypeExprStable<'v>, T2: StarlarkTypeExprStable<'v>> Starlar
 {
 }
 
+impl<'v, T1: StarlarkTypeExprHashable<'v>, T2: StarlarkTypeExprHashable<'v>>
+    StarlarkTypeExprHashable<'v> for (T1, T2)
+{
+}
+
 impl<'v, T1: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for (T1,) {
     type Get = (T1::Get,);
 
@@ -139,6 +163,8 @@ impl<'v, T1: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for (T1,) {
 }
 
 impl<'v, T1: StarlarkTypeExprStable<'v>> StarlarkTypeExprStable<'v> for (T1,) {}
+
+impl<'v, T1: StarlarkTypeExprHashable<'v>> StarlarkTypeExprHashable<'v> for (T1,) {}
 
 impl<'v, T1: StarlarkTypeExpr<'v>, T2: StarlarkTypeExpr<'v>, T3: StarlarkTypeExpr<'v>>
     StarlarkTypeExpr<'v> for (T1, T2, T3)
@@ -167,6 +193,15 @@ impl<
     T2: StarlarkTypeExprStable<'v>,
     T3: StarlarkTypeExprStable<'v>,
 > StarlarkTypeExprStable<'v> for (T1, T2, T3)
+{
+}
+
+impl<
+    'v,
+    T1: StarlarkTypeExprHashable<'v>,
+    T2: StarlarkTypeExprHashable<'v>,
+    T3: StarlarkTypeExprHashable<'v>,
+> StarlarkTypeExprHashable<'v> for (T1, T2, T3)
 {
 }
 

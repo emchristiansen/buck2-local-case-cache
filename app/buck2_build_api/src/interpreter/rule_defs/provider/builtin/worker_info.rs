@@ -17,6 +17,7 @@ use buck2_build_api_derive::internal_provider;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::StarlarkPagable;
@@ -24,17 +25,17 @@ use starlark::values::Trace;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::int::IntView;
-use starlark::values::list::AllocList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
 use crate as buck2_build_api;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 use crate::interpreter::rule_defs::cmd_args::StarlarkCmdArgs;
 use crate::interpreter::rule_defs::cmd_args::StarlarkCmdArgsView;
-use crate::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 
 /// Provider that signals that a rule is a worker tool
 #[internal_provider(worker_info_creator)]
@@ -53,7 +54,7 @@ pub struct WorkerInfo<'v> {
     // Command to spawn a new worker
     pub exe: ValueOf<'v, StarlarkCmdArgsView<'v>>,
     /// Environment for the command that spawns the worker.
-    env: Option<ValueOf<'v, DictType<StarlarkStr, ValueAsCommandLineLike<'v>>>>,
+    env: Option<ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>>,
     // Maximum number of concurrent commands to execute on a worker instance without queuing
     pub concurrency: Option<ValueOf<'v, IntView<'v>>>,
     // Whether to always run actions using this worker via the streaming API
@@ -71,16 +72,15 @@ fn next_id() -> u64 {
 
 #[starlark_module]
 fn worker_info_creator(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = WorkerInfo<'static>)]
     fn WorkerInfo<'v>(
-        #[starlark(default = AllocList::EMPTY)] exe: Value<'v>,
-        #[starlark(default = NoneOr::None)] env: NoneOr<
-            ValueOf<'v, DictType<StarlarkStr, ValueAsCommandLineLike<'v>>>,
+        #[starlark(default = EmptyList)] exe: Value<'v>,
+        #[starlark(default = NoneType)] env: NoneOr<
+            ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] concurrency: NoneOr<
+        #[starlark(require = named, default = NoneType)] concurrency: NoneOr<
             ValueOf<'v, IntView<'v>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] streaming: NoneOr<ValueOf<'v, bool>>,
+        #[starlark(require = named, default = NoneType)] streaming: NoneOr<ValueOf<'v, bool>>,
         #[starlark(require = named, default = false)]
         supports_bazel_remote_persistent_worker_protocol: bool,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -94,10 +94,8 @@ fn worker_info_creator(globals: &mut GlobalsBuilder) {
             id,
             concurrency: concurrency.into_option(),
             streaming: streaming.into_option(),
-            supports_bazel_remote_persistent_worker_protocol: ValueOf::new_unchecked(
-                heap.alloc(supports_bazel_remote_persistent_worker_protocol)
-                    .to_value(),
-            ),
+            supports_bazel_remote_persistent_worker_protocol: heap
+                .alloc(supports_bazel_remote_persistent_worker_protocol),
         }))
     }
 }
@@ -114,7 +112,7 @@ impl<'v> WorkerInfo<'v> {
         env.iter()
             .map(|entry| {
                 let (key, value) = entry?;
-                Ok((key.as_str(), value.get().0))
+                Ok((key.as_str(), value.get()))
             })
             .collect()
     }

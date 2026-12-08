@@ -17,11 +17,10 @@
 
 package com.facebook
 
-import com.facebook.kotlin.compilercompat.callableNameOrNullCompat
-import com.facebook.kotlin.compilercompat.packageNameOrNullCompat
 import java.io.File
 import java.util.jar.JarFile
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.descriptors.ClassKind
@@ -300,9 +299,8 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
               } else {
                 recordErrorTypedApiMember(
                     // Null callableId (2.3+) degrades to "<unknown>"; a legitimate
-                    // root package stays "". Version detail lives in the buckets
-                    // via packageNameOrNullCompat().
-                    decl.symbol.packageNameOrNullCompat() ?: "<unknown>",
+                    // root package stays "".
+                    decl.symbol.callableId?.packageName?.asString() ?: "<unknown>",
                     decl,
                 )
               }
@@ -959,7 +957,7 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
   private fun recordErrorTypedApiMember(owner: String, decl: FirCallableDeclaration) {
     val member =
         runCatching {
-          decl.symbol.callableNameOrNullCompat()?.asString()
+          decl.symbol.callableId?.callableName?.asString()
         }
             .getOrNull() ?: "<unknown>"
 
@@ -1324,12 +1322,34 @@ internal class IrSanitizerStage(
  * - Strip @Throws annotations from RuntimeInvisibleAnnotations
  * - Strip private declarations from @Metadata annotation
  * - Strip line numbers from method bodies that consumers do not inline
+ * - Unless [preserveDeclarationOrder], sort class members as jvm-abi-gen does
  */
-internal class BytecodeSanitizerStage : AbiGenStage {
+internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) : AbiGenStage {
   override val name = "BytecodeSanitizer"
 
-  private val transformers =
-      listOf(ThrowsAnnotationStripper(), PrivateMetadataStripper(), StubLineNumberStripper())
+  private val donorStubber = NumberingDonorStubber()
+
+  private val transformers = listOfNotNull(
+      ThrowsAnnotationStripper(),
+      PrivateMetadataStripper(),
+      SuspendInlineDispatchStubber(),
+      StubLineNumberStripper(),
+      donorStubber,
+      JvmAbiGenMemberSorter().takeUnless { preserveDeclarationOrder },
+  )
+
+  /**
+   * Donor methods InlineBodyStage lowered real for their numbering side effect, stubbed here once
+   * codegen ran. Assigned before [transform]; empty by default, which changes nothing.
+   */
+  var numberingDonors: Set<DonorMethod> = emptySet()
+    set(value) {
+      field = value
+      donorStubber.donors = value
+    }
+
+  /** Recorded donors no class file matched: their real bodies would ship silently. */
+  fun unmatchedDonors(): Set<DonorMethod> = donorStubber.unmatched()
 
   /** Transform class bytecode in-memory, applying all sanitization transformers. */
   fun transform(bytes: ByteArray): ByteArray {
@@ -1423,7 +1443,14 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       policy: AbiRepairPolicy,
       inputs: AbiValidationInputs,
       keptBodyStubCheck: Boolean = true,
+      uncomputedApplierSeverity: String? = null,
   ) {
+    for (output in inputs.outputFiles) {
+      if (!output.relativePath.endsWith(".class")) continue
+      for (problem in enumConsumerMetadataProblems(output.bytes)) {
+        messageCollector.report(CompilerMessageSeverity.ERROR, "Kosabi ABI validation: $problem")
+      }
+    }
     // The literal-NEC invariant is not a repair-policy diagnostic and is checked whatever
     // `abiValidationMode` says. An ABI that ships `error/NonExistentClass` cannot be linked
     // against in any configuration, so there is no setting under which emitting one is the
@@ -1449,8 +1476,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               "literal `$NON_EXISTENT_CLASS_INTERNAL_NAME`. The final ABI bytecode contains an " +
               "unresolved type and no consumer can link against it. " +
               "If the type comes from an explicit reference, add the target that provides it " +
-              "to this target's `source_only_abi_deps`, or declare that target " +
-              "`required_for_source_only_abi = True`. " +
+              "to this target's `source_only_abi_deps`. " +
               "If it was inferred from an expression body, spell the type explicitly " +
               "instead. If it is a nested generic arg of an inherited default method, " +
               "add an explicit override spelling the full signature (see T290092261).",
@@ -1521,14 +1547,83 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               "compile. To fix, resolve the provider buck target of each symbol (e.g. with " +
               "`buck2 uquery \"owner(<file>)\"` or kosabi_sodeps.py) and add it to THIS target's " +
               "`source_only_abi_deps`. The provider cannot be resolved here: the compiler has " +
-              "no view of the build graph, so no target is named or guessed. An explicit " +
-              "`source_only_abi_deps` edge adds the provider for this consumer only. " +
-              "`required_for_source_only_abi = True` on the provider instead adds its ABI jar " +
-              "(its source-only ABI when the provider is source_only) for every eligible " +
-              "consumer that depends on it. " +
+              "no view of the build graph, so no target is named or guessed. " +
               "KOSABI_MISSING_CONST_DEP const=`${cleared.owner}` " +
               "symbols=`${symbols.joinToString("|")}` fix=`ADD_SOURCE_ONLY_ABI_DEP`",
       )
+    }
+
+    // Assertion 2b (unconditional, same escape hatch as Assertion 2): no consumer-visible const
+    // val had its initializer replaced or discarded by the IR stripper. The field then carries a
+    // placeholder ConstantValue (the type's default) or none at all, so consumers inline a wrong
+    // value or fail in their own compile. A const whose FIR initializer was cleared is already
+    // reported above and is not reported twice.
+    val clearedConsts =
+        repairLog.clearedPropertyInitializers
+            .filter { it.isConst }
+            .mapTo(HashSet()) { it.owner.replace('/', '.') }
+    for (replaced in repairLog.replacedFieldInitializers) {
+      if (!replaced.isConst) continue
+      if (!replaced.consumerVisible) continue
+      if (replaced.owner.replace('/', '.') in clearedConsts) continue
+      val position = replaced.position
+      messageCollector.report(
+          if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
+          else CompilerMessageSeverity.ERROR,
+          "Kosabi ABI validation: `${replaced.owner}` is a const val whose initializer " +
+              "source-only ABI generation could not evaluate: ${replaced.detail}. Its " +
+              "ConstantValue attribute would not be the real constant, so consumers that " +
+              "constant-fold it inline a wrong value or fail during their own compile. To fix, " +
+              "spell the constant's value (or its type) explicitly in the initializer, or, when " +
+              "the initializer reads constants of another target, add that target to THIS " +
+              "target's `source_only_abi_deps`. " +
+              "KOSABI_REPLACED_CONST_INITIALIZER const=`${replaced.owner}` " +
+              "location=`${position ?: "unknown"}` " +
+              "fix=`SPELL_CONSTANT_EXPLICITLY|ADD_SOURCE_ONLY_ABI_DEP`",
+          position?.let { CompilerMessageLocation.create(it.path, it.line, it.column, null) },
+      )
+    }
+
+    // Unconditional: the declarations whose applier the reduced classpath hid are consumed by
+    // the applicability rule, the codemod and the driver on default builds, where no validation
+    // policy is set. INFO never fails a build under `-Werror`, and the KOSABI_ prefix keeps the
+    // lines greppable. Each reference names the import it resolves through, so tooling can map it
+    // to the target that provides it; the compiler has no view of the build graph, so no target
+    // is named or guessed here. Diagnostic builds opt into ERROR via
+    // `kosabi.uncomputed_applier_severity=error`: lines emit only when an applier is
+    // uncomputed, so the diagnostic fails iff there is something to fix. WARNING does not
+    // surface lines through buck on a successful build and exists only for unit-test shape.
+    val applierSeverity =
+        if (uncomputedApplierSeverity == "error") CompilerMessageSeverity.ERROR
+        else if (uncomputedApplierSeverity == "warning") CompilerMessageSeverity.WARNING
+        else CompilerMessageSeverity.INFO
+    for (entry in repairLog.uncomputedAppliers) {
+      val refs =
+          entry.references.joinToString("; ") { ref ->
+            "name=${ref.name} kind=${ref.kind.name.lowercase()} " +
+                "receiver=${ref.receiver ?: "-"} import=${ref.importFqn ?: "-"} " +
+                "file=${ref.file ?: "-"}"
+          }
+      messageCollector.report(
+          applierSeverity,
+          "KOSABI_UNCOMPUTED_APPLIER declaration=`${entry.declaration}` " +
+              "reason=`${entry.reason}` refs=`$refs`. To fix, add the target that provides each " +
+              "reference to this target's `source_only_abi_deps`, or write the applier " +
+              "explicitly.",
+      )
+    }
+
+    // A repair that threw must fail the driver-only diagnostic: with policy OFF the Assertion-3
+    // reports below never run, so without this a diagnostic that swallowed an inference failure
+    // succeeds exactly like a clean target. Real builds keep today's silence (see Assertion 3).
+    if (policy == AbiRepairPolicy.OFF && uncomputedApplierSeverity == "error") {
+      for (failure in repairLog.failedRepairs) {
+        messageCollector.report(
+            CompilerMessageSeverity.ERROR,
+            "Kosabi ABI validation: repair of `${failure.owner}` failed and was previously " +
+                "swallowed: ${failure.detail}. The emitted ABI cannot be trusted.",
+        )
+      }
     }
 
     if (policy == AbiRepairPolicy.OFF) return
@@ -1565,9 +1660,12 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     }
 
     // Assertion 4: no supertype survived that the ABI jar will not contain a class file for.
-    // Nested private classes are kept in the ABI, so only a top-level private supertype dangles.
+    // Nested private classes are kept in the ABI, so only a top-level private supertype dangles,
+    // and only one that stripping removed from its file: a kept private class stays.
     // Unlike the checks above this one is verifiable from the module itself, so it is checked
     // directly rather than trusted.
+    val keptTopLevelClasses =
+        moduleFragment.files.flatMapTo(HashSet()) { it.declarations.filterIsInstance<IrClass>() }
     val leakedSupertypes = mutableListOf<String>()
     moduleFragment.accept(
         object : IrElementVisitorVoidCompat() {
@@ -1583,7 +1681,8 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               if (
                   superClass.parent !is IrClass &&
                       superClass.visibility ==
-                          org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE
+                          org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE &&
+                      superClass !in keptTopLevelClasses
               ) {
                 leakedSupertypes.add(
                     "${declaration.kotlinFqName.asString()} -> ${superClass.kotlinFqName.asString()}",
@@ -1611,8 +1710,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
           "Kosabi ABI validation: `${m.owner}.${m.member}` has an unresolved ${m.where}, so its " +
               "descriptor was emitted with `error/NonExistentClass` and no consumer can link " +
               "against it. The referenced type is not on the source-only ABI classpath. Add the " +
-              "target that provides it to this target's `source_only_abi_deps`, or declare that " +
-              "target `required_for_source_only_abi = True`.",
+              "target that provides it to this target's `source_only_abi_deps`.",
       )
     }
 
@@ -1634,6 +1732,34 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               "means stubgen fabricated a same-package phantom from an unresolved simple name. " +
               "Add the real provider to THIS target's `source_only_abi_deps`, or fix the unresolved " +
               "type so source-only ABI does not publish a phantom descriptor.",
+      )
+    }
+
+    // Assertion 7: every return-value status ReturnValueStatusStage changed. Such a member may
+    // inherit its status from a member that is not on the source-only ABI classpath, so the stage
+    // wrote `MustUse` over the status the compiler resolved here, never laxer than the class ABI.
+    for (status in repairLog.unknownReturnValueStatuses) {
+      val inherited =
+          if (status.unreadableClasses.isEmpty()) {
+            "a member that may not be on the source-only ABI classpath (the stage could not " +
+                "decide which)"
+          } else {
+            "a member of `${status.unreadableClasses.joinToString("`, `")}`, which is not on " +
+                "the source-only ABI classpath"
+          }
+      val provider =
+          status.unreadableClasses.firstOrNull()?.let { "the target that provides `$it`" }
+              ?: "the target that declares the overridden member"
+      messageCollector.report(
+          severity,
+          "Kosabi ABI validation: `${status.owner}.${status.member}` may inherit its " +
+              "return-value status from $inherited. `${status.emitted}` was emitted where this " +
+              "compile resolved `${status.computed}`; a class-ABI build writes the inherited " +
+              "status, so consumers built with `-Xreturn-value-checker` may report a discarded " +
+              "result against this ABI only. To make the status exact, add $provider to THIS " +
+              "target's `source_only_abi_deps`. " +
+              "KOSABI_UNKNOWN_RETURN_VALUE_STATUS member=`${status.owner}.${status.member}` " +
+              "symbols=`${status.unreadableClasses.joinToString("|")}` fix=`ADD_SOURCE_ONLY_ABI_DEP`",
       )
     }
   }
@@ -2606,15 +2732,15 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     }
     return classes
   }
-
-  // KosabiStubgenStepsBuilder emits the stub classpath as `__%s_stubgen_stubs.jar`, or as the
-  // corresponding `__%s_stubgen_stubs` directory before packaging. `stubs.jar` stays an equality
-  // check: as a suffix it would also swallow `core-lambda-stubs.jar` and treat the Android lambda
-  // stubs as fabricated classes.
-  private fun File.isStubClasspathRoot(): Boolean =
-      (isDirectory && name.endsWith("stubgen_stubs")) ||
-          (isFile && (name.endsWith("stubgen_stubs.jar") || name == "stubs.jar"))
 }
+
+// KosabiStubgenStepsBuilder emits the stub classpath as `__%s_stubgen_stubs.jar`, or as the
+// corresponding `__%s_stubgen_stubs` directory before packaging. `stubs.jar` stays an equality
+// check: as a suffix it would also swallow `core-lambda-stubs.jar` and treat the Android lambda
+// stubs as fabricated classes.
+internal fun File.isStubClasspathRoot(): Boolean =
+    (isDirectory && name.endsWith("stubgen_stubs")) ||
+        (isFile && (name.endsWith("stubgen_stubs.jar") || name == "stubs.jar"))
 
 /**
  * Pipeline runner that orchestrates the ABI generation stages in the correct order.
@@ -2635,6 +2761,7 @@ internal class AbiGenPipeline(
     val composeAbi: ComposeAbiEmulationStage = ComposeAbiEmulationStage(),
     val bytecodeSanitizer: BytecodeSanitizerStage = BytecodeSanitizerStage(),
 ) {
+  val returnValueStatus: ReturnValueStatusStage = ReturnValueStatusStage(repairLog)
   val firMetadataSanitizer: FirMetadataSanitizerStage = FirMetadataSanitizerStage(repairLog)
   val inlineBodies: InlineBodyStage = InlineBodyStage()
   val irSanitizer: IrSanitizerStage = IrSanitizerStage(repairLog, inlineBodies)
@@ -2642,6 +2769,7 @@ internal class AbiGenPipeline(
 
   val stages: List<AbiGenStage>
     get() = listOf(
+        returnValueStatus,
         firMetadataSanitizer,
         composeAbi,
         inlineBodies,

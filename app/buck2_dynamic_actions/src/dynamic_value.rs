@@ -14,14 +14,11 @@ use allocative::Allocative;
 use buck2_build_api::dynamic_value::DynamicValue;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
-use starlark::values::Value;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 use starlark_map::StarlarkHasher;
 
@@ -39,31 +36,22 @@ pub struct StarlarkDynamicValue {
     pub dynamic_value: DynamicValue,
 }
 
-starlark::methods_static!(DYNAMIC_VALUE_METHODS = dynamic_value_methods);
-
-#[starlark_value(type = "DynamicValue")]
+#[starlark_value(type = "DynamicValue", methods = dynamic_value_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkDynamicValue {
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        self.dynamic_value.hash(hasher);
-        Ok(())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.dynamic_value.hash(hasher);
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        let Some(other) = ValueTyped::<StarlarkDynamicValue>::new(other) else {
-            return Ok(false);
-        };
-        Ok(self.dynamic_value == other.dynamic_value)
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.dynamic_value == other.dynamic_value
     }
 
     // used for docs of `DynamicValue`
-    fn get_methods() -> Option<&'static Methods> {
-        Some(DYNAMIC_VALUE_METHODS.methods())
-    }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkDynamicValue as DynamicValue)]
-pub fn register_dynamic_value(globals: &mut GlobalsBuilder) {}
+pub fn register_dynamic_value(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkDynamicValue>();
+}
 
 /// A value produced by a dynamic action that can be consumed by other dynamic actions.
 ///

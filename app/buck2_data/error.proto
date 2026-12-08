@@ -45,6 +45,8 @@ enum ErrorTag {
   STARLARK_PARSER = 107;
   STARLARK_NATIVE_INPUT = 108;
   STARLARK_RUNTIME_TYPE_ERROR = 109;
+  STARLARK_HEAP_LIMIT = 110;
+  STARLARK_TICK_LIMIT = 111;
 
   WATCHMAN_TIMEOUT = 2;
   WATCHMAN_REQUEST_ERROR = 201;
@@ -132,6 +134,8 @@ enum ErrorTag {
   // Server received SIGBUS for an address in its own executable's loaded
   // segments
   SERVER_SIGBUS_EXECUTABLE = 405;
+  // Server was killed with SIGKILL
+  SERVER_SIGKILL = 406;
   // Server disconnect with no error but memory pressure was detected.
   SERVER_MEMORY_PRESSURE = 401;
   DAEMON_OOM_KILLED = 404;
@@ -146,6 +150,9 @@ enum ErrorTag {
   // The daemon reported that it was shutting down during the execution of this
   // command
   INTERRUPTED_BY_DAEMON_SHUTDOWN = 23;
+  // The daemon reached its inactivity timeout during the execution of this
+  // command
+  DAEMON_INACTIVITY_TIMEOUT = 523;
   // The daemon couldn't be killed
   DAEMON_WONT_DIE_FROM_KILL = 24;
   // A process couldn't be killed
@@ -316,6 +323,7 @@ enum ErrorTag {
   RE_CONNECTION = 1340;
   RE_USER_QUOTA = 1341;
   RE_USER_BAD_CERTS = 1342;
+  RE_ACTION_LOST_WORKERS = 1343;
 
   // Dice Errors
   // Value: https://fburl.com/code/5dxzaw41
@@ -326,6 +334,8 @@ enum ErrorTag {
   DICE_DUPLICATE_ACTIVATION_DATA = 1405;
   DICE_REJECTED = 1406;
   DICE_CYCLE = 1407;
+  // A value paged out to storage could not be paged back in.
+  DICE_PAGE_IN_FAILED = 1408;
 
   // A field of a value paged back in from storage could not be read.
   DEFERRED_FIELD_READ = 1500;
@@ -421,8 +431,7 @@ enum ErrorTag {
   DISPATCHER_UNAVAILABLE = 912;
   CSV_PARSE = 917;
   CAS_BLOB_COUNT_MISMATCH = 918;
-  // A target label carries a buck1 `#flavor` suffix.
-  BUCK1_FLAVOR = 919;
+  reserved 919;
 
   CLEAN_OUTPUTS = 8017;
   COPY_OUTPUTS = 8029;

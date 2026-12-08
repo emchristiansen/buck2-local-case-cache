@@ -23,7 +23,6 @@ use buck2_util::arc_str::PackedStringSlice;
 use derive_more::Display;
 use display_container::fmt_container;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
@@ -33,9 +32,8 @@ use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
-use starlark::values::ValueError;
 use starlark::values::ValueOf;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -49,7 +47,7 @@ use crate::bxl::starlark_defs::context::BxlContextCoreData;
 #[derive(UnpackValue)]
 pub(crate) enum FileSetExpr<'v> {
     Literal(ValueOf<'v, StarlarkStr>),
-    Literals(ValueOf<'v, ListOrTupleType<StarlarkStr>>),
+    Literals(ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>),
     FileSet(ValueOf<'v, StarlarkFileSet>),
 }
 
@@ -123,55 +121,40 @@ pub(crate) struct StarlarkFileSet(
 
 starlark_simple_value!(StarlarkFileSet);
 
-#[starlark_value(type = "bxl.FileSet")]
+#[starlark_value(type = "bxl.FileSet", methods = register_file_set)]
 impl<'v> StarlarkValue<'v> for StarlarkFileSet {
-    fn iterate_collect(&self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
-        Ok(self
+    fn iterate_collect(this: &Self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
+        Ok(this
             .0
             .iter()
             .map(|cell_path| heap.alloc(StarlarkFileNode(*cell_path)).to_value())
             .collect())
     }
 
-    fn length(&self) -> starlark::Result<i32> {
-        i32::try_from(self.0.len()).map_err(starlark::Error::new_other)
+    fn length(this: &Self) -> starlark::Result<i32> {
+        i32::try_from(this.0.len()).map_err(starlark::Error::new_other)
     }
 
-    fn sub(&self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let Some(other) = other.downcast_ref::<Self>() else {
-            return ValueError::unsupported_with(self, "-", other);
-        };
-        let difference = self.0.difference(&other.0)?;
-        Ok(heap.alloc(Self(difference)).to_value())
+    fn sub(this: &Self, other: &Self) -> starlark::Result<StarlarkFileSet> {
+        let difference = this.0.difference(&other.0)?;
+        Ok(Self(difference))
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        match other.downcast_ref::<StarlarkFileSet>() {
-            Some(other) => Ok(self.0 == other.0),
-            None => Ok(false),
-        }
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.0 == other.0
     }
 
-    fn bit_or(&self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    fn bit_or(this: &Self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let other = other.downcast_ref_err::<Self>()?;
-        let union = self.0.union(&other.0);
+        let union = this.0.union(&other.0);
         Ok(heap.alloc(Self(union)).to_value())
     }
 
-    fn bit_and(&self, other: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let Some(other) = other.downcast_ref::<Self>() else {
-            return ValueError::unsupported_with(self, "&", other);
-        };
-        let intersect = self.0.intersect(&other.0)?;
-        Ok(heap.alloc(Self(intersect)).to_value())
-    }
-
-    fn get_methods() -> Option<&'static Methods> {
-        Some(FILE_SET_METHODS.methods())
+    fn bit_and(this: &Self, other: &Self) -> starlark::Result<StarlarkFileSet> {
+        let intersect = this.0.intersect(&other.0)?;
+        Ok(Self(intersect))
     }
 }
-
-starlark::methods_static!(FILE_SET_METHODS = register_file_set);
 
 /// A set of `file_node`s. Supports union (`|`), intersection (`&`), difference (`-`), length,
 /// iteration and equality.
@@ -198,14 +181,8 @@ pub(crate) struct StarlarkFileNode(#[starlark_pagable(pagable)] pub(crate) CellP
 
 starlark_simple_value!(StarlarkFileNode);
 
-starlark::methods_static!(FILE_NODE_METHODS = file_node_methods);
-
-#[starlark_value(type = "bxl.FileNode")]
-impl<'v> StarlarkValue<'v> for StarlarkFileNode {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(FILE_NODE_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.FileNode", methods = file_node_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkFileNode {}
 
 /// Wrapper around the cell relative path to the file or directory.
 #[starlark_module]
@@ -274,8 +251,8 @@ impl fmt::Display for StarlarkReadDirSet {
 
 #[starlark_value(type = "bxl.ReadDirSet")]
 impl<'v> StarlarkValue<'v> for StarlarkReadDirSet {
-    fn iterate_collect(&self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
-        Ok(self
+    fn iterate_collect(this: &Self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
+        Ok(this
             .children()?
             .into_iter()
             .map(|cell_path| heap.alloc(StarlarkFileNode(cell_path)).to_value())

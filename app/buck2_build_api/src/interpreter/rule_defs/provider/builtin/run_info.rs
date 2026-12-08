@@ -15,10 +15,10 @@ use buck2_build_api_derive::internal_provider;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::OwnedFrozen;
 use starlark::values::StarlarkPagable;
-use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
@@ -32,7 +32,7 @@ use crate::interpreter::rule_defs::cmd_args::StarlarkCmdArgs;
 use crate::interpreter::rule_defs::cmd_args::StarlarkCmdArgsView;
 use crate::interpreter::rule_defs::cmd_args::StarlarkCommandLineValueUnpack;
 use crate::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
-use crate::interpreter::rule_defs::cmd_args::command_line_arg_like_type::command_line_arg_like_impl;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 
 /// Provider that signals a rule is runnable and defines how to execute it.
 ///
@@ -71,7 +71,7 @@ use crate::interpreter::rule_defs::cmd_args::command_line_arg_like_type::command
 ///         ),
 ///     ]
 /// ```
-#[internal_provider(run_info_creator)]
+#[internal_provider(run_info_creator, implements = StarlarkCmdArgsLike)]
 #[derive(
     Clone,
     Debug,
@@ -92,11 +92,9 @@ pub type OwnedRunInfo = OwnedFrozen<ValueTyped<'static, RunInfo<'static>>>;
 
 #[starlark_module]
 fn run_info_creator(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = RunInfo<'static>)]
     fn RunInfo<'v>(
         // TODO(nga): make the argument either named or positional.
-        #[starlark(default = StarlarkCommandLineValueUnpack::List(ValueOf::empty_list()))]
-        args: StarlarkCommandLineValueUnpack<'v>,
+        #[starlark(default = EmptyList)] args: StarlarkCommandLineValueUnpack<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, RunInfo<'v>>> {
         let heap = eval.heap();
@@ -108,10 +106,6 @@ fn run_info_creator(globals: &mut GlobalsBuilder) {
 }
 
 impl<'v> CommandLineArgLike<'v> for RunInfo<'v> {
-    fn register_me(&self) {
-        command_line_arg_like_impl!(RunInfo::get_type_starlark_repr());
-    }
-
     fn add_to_command_line(&self, fmt: &mut CommandLineBuilder<'v, '_>) -> buck2_error::Result<()> {
         self.args
             .get()

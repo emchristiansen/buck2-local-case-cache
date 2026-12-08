@@ -8,13 +8,11 @@
  * above-listed licenses.
  */
 
-use std::str::FromStr;
-
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::rollout_percentage::RolloutFraction;
 use buck2_directory::directory::dashmap_directory_interner::DashMapDirectoryInterner;
-use buck2_error::buck2_error;
 use buck2_execute::directory::ActionDirectoryMember;
+pub use buck2_settings::WriteActionCacheMode;
 use dice::UserComputationData;
 use dupe::Dupe;
 
@@ -32,8 +30,8 @@ pub struct RunActionKnobs {
     /// Default for per-action `allow_cache_upload`, to make it opt-out instead of opt-in.
     pub default_allow_cache_upload: bool,
 
-    pub action_paths_interner:
-        Option<DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
+    /// Shares equal input directories between the actions of a command.
+    pub action_paths_interner: DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>,
 
     /// Whether write actions ask the CAS for their content first and declare a CAS download
     /// instead of a write when it is there.
@@ -45,45 +43,20 @@ pub struct RunActionKnobs {
     /// (`buck2_action_impl`'s `produce::write_here`).
     pub defer_write_actions: bool,
 
+    /// `write_actions.cache`.
     pub write_action_cache: WriteActionCacheMode,
 
-    /// The share of write keys whose misses are recorded in the action cache for later builds,
-    /// under an executor that publishes local results at all (`allow_cache_uploads`):
-    /// `buck2.write_action_cache_populate`. By key rather than by host, so that the cache fills,
-    /// and the traffic to it grows, in steps that are the same on every host. A write within
-    /// the share goes through the cache whatever `write_action_cache` says.
+    /// `write_actions.cache_populate`: the share of write keys whose misses are recorded in the
+    /// action cache for later builds, under an executor that publishes local results at all
+    /// (`allow_cache_uploads`).
     pub write_action_cache_populate: RolloutFraction,
-}
 
-/// How write actions use the action cache; `buck2.write_action_cache`. Whether a miss is
-/// recorded is `write_action_cache_populate`'s decision, not this one's.
-#[derive(Copy, Clone, Dupe, Debug, Default, PartialEq, Eq)]
-pub enum WriteActionCacheMode {
-    #[default]
-    Off,
-    /// As `Off`, and the cache is asked as well: a hit whose content is not what the write
-    /// renders is reported (`write_action_cache_mismatch`), and no miss is recorded. For trying
-    /// the key out before `Use`.
-    Verify,
-    /// A write whose content the cache knows is declared as that content without rendering
-    /// it.
-    Use,
-}
+    /// `dep_files.cross_config_lookup_on_stale_entry`.
+    pub cross_config_lookup_on_stale_entry: bool,
 
-impl FromStr for WriteActionCacheMode {
-    type Err = buck2_error::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "off" => Ok(Self::Off),
-            "verify" => Ok(Self::Verify),
-            "use" => Ok(Self::Use),
-            _ => Err(buck2_error!(
-                buck2_error::ErrorTag::Input,
-                "Unknown `write_action_cache` mode `{s}`; expected one of [`off`, `verify`, `use`]"
-            )),
-        }
-    }
+    /// Record the action graph in the event log, from the request's `--log-action-graph` or
+    /// `event_log.action_graph`.
+    pub log_action_graph: bool,
 }
 
 pub trait HasRunActionKnobs {

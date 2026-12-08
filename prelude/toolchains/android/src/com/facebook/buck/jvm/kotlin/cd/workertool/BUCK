@@ -54,6 +54,7 @@ buck_java_library(
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics:analytics",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics/logger:logger",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/workertool/postexecutors:postexecutors",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/kotlinc/incremental:incremental",
         "prelude//toolchains/android/third-party:args4j",
         "prelude//toolchains/android/third-party:guava",
         "prelude//toolchains/android/third-party:infer-annotations",
@@ -99,6 +100,7 @@ buck_java_library(
 
 buck_java_binary(
     name = "kotlincd_tool-main",
+    concat_deps = not is_full_meta_repo(),
     main_class = "com.facebook.buck.jvm.kotlin.cd.workertool.KotlinCDMain",
     visibility = [
         "PUBLIC",
@@ -110,6 +112,7 @@ buck_java_binary(
 
 buck_java_binary(
     name = "kotlincd_tool",
+    concat_deps = not is_full_meta_repo(),
     main_class = "com.facebook.buck.jvm.kotlin.cd.workertool.KotlinCDGrpcWorkerToolMain",
     visibility = [
         "PUBLIC",

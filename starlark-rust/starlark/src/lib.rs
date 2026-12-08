@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-//! A [Starlark interpreter in Rust](https://github.com/facebook/starlark-rust).
+//! A [Starlark interpreter in Rust](https://github.com/meta/starlark-rust).
 //! Starlark is a deterministic version of Python, with [a specification](https://github.com/bazelbuild/starlark/blob/master/spec.md),
 //! used by (amongst others) the [Buck](https://buck.build) and [Bazel](https://bazel.build) build systems.
 //!
@@ -378,12 +378,12 @@
 //! #[starlark_value(type = "complex")]
 //! impl<'v> StarlarkValue<'v> for Complex {
 //!     // How we add them
-//!     fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+//!     fn add(this: &Self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
 //!         if let Some(rhs) = rhs.downcast_ref::<Self>() {
 //!             Some(Ok(heap
 //!                 .alloc(Complex {
-//!                     real: self.real + rhs.real,
-//!                     imaginary: self.imaginary + rhs.imaginary,
+//!                     real: this.real + rhs.real,
+//!                     imaginary: this.imaginary + rhs.imaginary,
 //!                 })
 //!                 .to_value()))
 //!         } else {
@@ -433,6 +433,7 @@
 #![cfg_attr(all(test, rust_nightly), feature(cfg_sanitize))]
 #![cfg_attr(rust_nightly, feature(cold_path))]
 #![cfg_attr(rust_nightly, feature(const_type_name))]
+#![cfg_attr(rust_nightly, feature(ptr_mask))]
 // Good reasons
 #![allow(clippy::needless_return)] // Mixing explicit returns with implicit ones sometimes looks odd
 #![allow(clippy::new_ret_no_self)] // We often return Value, even though its morally a Self

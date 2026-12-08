@@ -37,6 +37,8 @@ use crate::metrics::Metrics;
 use crate::metrics::PageInKeyTypeMetrics;
 use crate::metrics::PagingMemorySnapshot;
 use crate::storage::DiceStorage;
+use crate::storage::EvictionPolicy;
+use crate::storage::ReclaimOptions;
 use crate::updater::TransactionUpdater;
 
 /// Cancellation check for [`Dice::page_out_cancellable`]: returns `true` when the
@@ -161,7 +163,7 @@ impl Dice {
         let global_data = StdArc::new(global_data);
 
         StdArc::new(Dice {
-            key_index: Default::default(),
+            key_index: DiceKeyIndex::for_storage(pagable_storage.as_ref()),
             state_handle,
             global_data,
             branch_data: StdArc::new(RwLock::new(HashMap::default())),
@@ -533,6 +535,46 @@ impl Dice {
         }
     }
 
+    /// The configured eviction trigger and strategy, or `None` without pagable storage.
+    pub fn eviction_policy(&self) -> Option<EvictionPolicy> {
+        self.pagable_storage
+            .as_ref()
+            .map(DiceStorage::eviction_policy)
+    }
+
+    /// Apply the configured memory-pressure policy. LRU reclaims cold backed values while
+    /// protecting the active demand batch and the latest completed batch. Values backed or
+    /// keys accessed during the sweep stay resident.
+    pub async fn evict_backed_on_memory_pressure(&self) -> u64 {
+        match self.pagable_storage.as_ref() {
+            Some(storage) => {
+                storage
+                    .evict_backed_on_memory_pressure(&self.state_handle, &self.key_index)
+                    .await
+            }
+            None => 0,
+        }
+    }
+
+    /// Reclaims cold backed values using the LRU engine's policy, independently of pressure
+    /// detection. An idle scheduler can protect recent batches and supply a work budget and cancellation
+    /// check without serializing anything or waiting for more page-out candidates.
+    ///
+    /// No-op unless storage uses [`crate::EvictionStrategy::Lru`]. See [`crate::ReclaimOptions`] for
+    /// budget semantics. A command arriving during an idle reclaim should cancel further work;
+    /// already queued batches may finish, and committed backing remains valid.
+    /// Returns the number of graph values evicted.
+    pub async fn reclaim(&self, options: ReclaimOptions, cancelled: PageOutCancel) -> u64 {
+        match self.pagable_storage.as_ref() {
+            Some(storage) => {
+                storage
+                    .reclaim(&self.state_handle, &self.key_index, options, cancelled)
+                    .await
+            }
+            None => 0,
+        }
+    }
+
     /// Page in (rehydrate) all paged-out values from the
     /// configured `DiceStorage`, used for debugging.
     ///
@@ -620,6 +662,10 @@ pub struct StorageIoSnapshot {
     pub bytes_out: u64,
     pub data_keys_in: u64,
     pub bytes_in: u64,
+    /// Of `data_keys_out`, the rows written for values that the page-out writing them did
+    /// not go on to page out, because it was cancelled or failed first. The next page-out
+    /// of such a value writes its rows again.
+    pub data_keys_discarded: u64,
 }
 
 impl StorageIoSnapshot {
@@ -631,6 +677,9 @@ impl StorageIoSnapshot {
             bytes_out: self.bytes_out.saturating_sub(earlier.bytes_out),
             data_keys_in: self.data_keys_in.saturating_sub(earlier.data_keys_in),
             bytes_in: self.bytes_in.saturating_sub(earlier.bytes_in),
+            data_keys_discarded: self
+                .data_keys_discarded
+                .saturating_sub(earlier.data_keys_discarded),
         }
     }
 }

@@ -14,7 +14,6 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
@@ -141,12 +140,22 @@ fn validate_validation_spec<'v>(spec: &StarlarkValidationSpec<'v>) -> buck2_erro
     Ok(())
 }
 
-starlark::methods_static!(VALIDATION_SPEC_METHODS = validation_spec_methods);
-
-#[starlark_value(type = "ValidationSpec")]
+#[starlark_value(type = "ValidationSpec", methods = validation_spec_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkValidationSpec<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(VALIDATION_SPEC_METHODS.methods())
+    #[starlark(constructor)]
+    fn ValidationSpec(
+        #[starlark(require = named)] name: StringValue<'v>,
+        #[starlark(require = named)] validation_result: ValueOf<'v, StarlarkArtifactView<'v>>,
+        #[starlark(require = named, default = false)] optional: bool,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkValidationSpec<'v>>> {
+        let result = StarlarkValidationSpec {
+            name,
+            validation_result,
+            optional,
+        };
+        validate_validation_spec(&result)?;
+        Ok(heap.alloc(result))
     }
 }
 
@@ -214,21 +223,6 @@ fn validation_spec_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
 pub fn register_validation_spec(builder: &mut GlobalsBuilder) {
-    #[starlark(as_type = StarlarkValidationSpec<'static>)]
-    fn ValidationSpec<'v>(
-        #[starlark(require = named)] name: StringValue<'v>,
-        #[starlark(require = named)] validation_result: ValueOf<'v, StarlarkArtifactView<'v>>,
-        #[starlark(require = named, default = false)] optional: bool,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkValidationSpec<'v>>> {
-        let result = StarlarkValidationSpec {
-            name,
-            validation_result,
-            optional,
-        };
-        validate_validation_spec(&result)?;
-        Ok(heap.alloc(result))
-    }
+    builder.type_symbol::<StarlarkValidationSpec>();
 }

@@ -25,7 +25,7 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::buck_mut_insertion_map;
 use buck2_interpreter::testing::Buck2TestHeapName;
-use buck2_interpreter::types::provider::callable::ValueAsProviderCallableLike;
+use buck2_interpreter::types::provider::callable::ProviderCallableLike;
 use buck2_interpreter_for_build::attrs::coerce;
 use buck2_interpreter_for_build::attrs::coerce::testing;
 use buck2_node::attrs::coercion_context::AttrCoercionContext;
@@ -38,8 +38,9 @@ use starlark::environment::Globals;
 use starlark::environment::GlobalsBuilder;
 use starlark::environment::Module;
 use starlark::values::FrozenValueTyped;
+use starlark::values::UnpackValue;
 use starlark::values::Value;
-use starlark::values::dict::DictRef;
+use starlark::values::dict::StarlarkDict;
 
 use crate::interpreter::rule_defs::artifact::testing::artifactory;
 
@@ -153,7 +154,10 @@ pub(crate) fn resolution_ctx_with_providers<'v>(
                     .configure(ConfigurationData::testing_new());
                 let val = FrozenProviderCollectionValue::try_from_value(
                     frozen.get("ret").unwrap().map::<Value<'static>, _>(|x| {
-                        DictRef::from_value(x).unwrap().get_str(var_name).unwrap()
+                        StarlarkDict::from_value(x)
+                            .unwrap()
+                            .get_str(var_name)
+                            .unwrap()
                     }),
                 )
                 .unwrap();
@@ -189,18 +193,12 @@ pub(crate) fn resolution_ctx_with_providers<'v>(
             ];
 
             let provider_ids = ProviderIdSet::from(vec![
-                foo_info
-                    .as_ref()
-                    .value()
-                    .as_provider_callable()
+                <&dyn ProviderCallableLike>::unpack_value_opt(foo_info.as_ref().value())
                     .unwrap()
                     .id()
                     .unwrap()
                     .dupe(),
-                bar_info
-                    .as_ref()
-                    .value()
-                    .as_provider_callable()
+                <&dyn ProviderCallableLike>::unpack_value_opt(bar_info.as_ref().value())
                     .unwrap()
                     .id()
                     .unwrap()

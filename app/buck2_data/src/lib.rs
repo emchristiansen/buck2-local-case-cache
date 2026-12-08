@@ -18,6 +18,7 @@ use buck2_miniperf_proto::MiniperfCounter;
 
 pub mod action_key_owner;
 pub mod agent_context_keys;
+pub mod timing;
 
 mod serialize_bytes {
     use serde::Deserialize;
@@ -70,6 +71,21 @@ mod serialize_action_kind {
 }
 
 tonic::include_proto!("buck.data");
+
+impl FogVolumeType {
+    /// The VM's root disk backing by Fog template naming convention, if a name is known.
+    pub fn from_template(template: Option<&str>) -> Option<Self> {
+        let name = template?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        Some(if name.ends_with("_rv") || name.contains("_rv_") {
+            Self::Remote
+        } else {
+            Self::Local
+        })
+    }
+}
 
 impl CallerKind {
     /// Stable lowercase label for caller telemetry.

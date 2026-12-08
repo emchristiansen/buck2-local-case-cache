@@ -40,8 +40,12 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
+use crate::values::list::StarlarkList;
+use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
+use crate::values::type_expr::accepts;
+use crate::values::typing::StarlarkNever;
 
 /// `typing.Iterable[T]`: a type marker, and the check that a value is iterable.
 ///
@@ -74,6 +78,12 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkIter<T> {
 
 impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExprStable<'v> for StarlarkIter<T> {}
 
+/// The empty list is an iterable of anything.
+impl<'v, T: StarlarkTypeExpr<'v>> Accepts<'v, StarlarkList<'v, StarlarkNever>, accepts::Empty>
+    for StarlarkIter<T>
+{
+}
+
 #[derive(
     Debug,
     derive_more::Display,
@@ -87,7 +97,7 @@ pub(crate) struct TypingIterable;
 
 #[starlark_value(type = "typing.Iterable", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for TypingIterable {
-    fn documentation(&self) -> DocItem {
+    fn documentation(_this: &Self) -> DocItem {
         DocItem::Type(DocType {
             docs: DocString::from_docstring(
                 crate::docs::DocStringKind::Rust,
@@ -106,7 +116,7 @@ See also [`typing.Iterable` in the Python documentation][2].
         })
     }
 
-    fn eval_type(&self) -> Option<Ty> {
+    fn eval_type(_this: &Self) -> Option<Ty> {
         Some(Ty::iter(Ty::any()))
     }
 

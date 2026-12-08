@@ -16,8 +16,9 @@ use buck2_core::plugins::PluginKindSet;
 use buck2_error::BuckErrorContext;
 use buck2_interpreter::coerce::COERCE_PROVIDERS_LABEL_FOR_BZL;
 use buck2_interpreter::execution_group::StarlarkExecutionGroupView;
-use buck2_interpreter::types::provider::callable::ValueAsProviderCallableLike;
-use buck2_interpreter::types::transition::ValueAsTransition;
+use buck2_interpreter::types::provider::callable::ProviderCallableLike;
+use buck2_interpreter::types::provider::callable::StarlarkProviderCallable;
+use buck2_interpreter::types::transition::TransitionValue;
 use buck2_node::attrs::attr::Attribute;
 use buck2_node::attrs::attr_type::AttrType;
 use buck2_node::attrs::attr_type::configuration_dep::ConfigurationDepKind;
@@ -31,15 +32,17 @@ use either::Either;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
+use starlark::values::Absent;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::StringValue;
 use starlark::values::Value;
-use starlark::values::ValueError;
 use starlark::values::ValueOf;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::attrs::coerce::attr_type::AttrTypeExt;
 use crate::attrs::coerce::ctx::BuildAttrCoercionContext;
@@ -127,20 +130,12 @@ pub(crate) fn init_coerce_providers_label_for_bzl() {
 
 /// Common code to handle `providers` argument of dep-like attrs.
 fn dep_like_attr_handle_providers_arg<'v>(
-    providers: ValueOf<'v, ListOrTupleType<Value<'v>>>,
+    providers: ValueOf<'v, StarlarkListOrTuple<'v, StarlarkProviderCallable>>,
 ) -> buck2_error::Result<ProviderIdSet> {
     Ok(ProviderIdSet::from(
         providers
-            .try_items::<Value>()
-            .map(|v| match v?.as_provider_callable() {
-                Some(callable) => buck2_error::Ok(callable.id()?.dupe()),
-                None => Err(
-                    starlark::Error::from(ValueError::IncorrectParameterTypeNamed(
-                        "providers".to_owned(),
-                    ))
-                    .into(),
-                ),
-            })
+            .try_items::<&dyn ProviderCallableLike>()
+            .map(|callable| buck2_error::Ok(callable?.id()?.dupe()))
             .collect::<Result<Vec<_>, _>>()?,
     ))
 }
@@ -167,8 +162,8 @@ fn dep_like_attr_handle_providers_arg<'v>(
 fn attr_module(registry: &mut GlobalsBuilder) {
     /// Takes a string from the user, supplies a string to the rule.
     fn string<'v>(
-        #[starlark(require = named)] default: Option<Value<'v>>,
-        #[starlark(require = named)] validate: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneType)] validate: Value<'v>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -182,7 +177,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// Takes a list from the user, supplies a list to the rule.
     fn list<'v>(
         #[starlark(require = pos)] inner: &StarlarkAttribute,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -202,13 +197,13 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// must declare the group in `rule(exec_groups = ...)`. A rule that declares named execution
     /// groups must pass `exec_group`, with `DefaultExecGroup` for the default group.
     fn exec_dep<'v>(
-        #[starlark(require = named, default = ValueOf::empty_list())] providers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] providers: ValueOf<
             'v,
-            ListOrTupleType<Value<'v>>,
+            StarlarkListOrTuple<'v, StarlarkProviderCallable>,
         >,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -238,7 +233,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// without named groups). Supplies the constraint labels as strings to the rule.
     fn exec_compatible_with<'v>(
         #[starlark(require = named)] exec_group: StarlarkExecutionGroupView<'v>,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -265,13 +260,13 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// `rule(exec_groups = ...)`. A rule that declares named execution groups must pass
     /// `exec_group`, with `DefaultExecGroup` for the default group.
     fn toolchain_dep<'v>(
-        #[starlark(require = named, default = ValueOf::empty_list())] providers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] providers: ValueOf<
             'v,
-            ListOrTupleType<Value<'v>>,
+            StarlarkListOrTuple<'v, StarlarkProviderCallable>,
         >,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -294,19 +289,21 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     }
 
     fn transition_dep<'v>(
-        #[starlark(require = named, default = ValueOf::empty_list())] providers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] providers: ValueOf<
             'v,
-            ListOrTupleType<Value<'v>>,
+            StarlarkListOrTuple<'v, StarlarkProviderCallable>,
         >,
-        #[starlark(require = named)] cfg: Option<Either<StringValue<'v>, ValueAsTransition<'v>>>,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneType)] cfg: NoneOr<
+            Either<StringValue<'v>, &'v dyn TransitionValue>,
+        >,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
         let required_providers = dep_like_attr_handle_providers_arg(providers)?;
         let label_coercion_ctx = attr_coercion_context_for_bzl(eval)?;
 
-        let transition_id = match cfg {
+        let transition_id = match cfg.into_option() {
             Some(Either::Left(target)) => Some(Arc::new(TransitionId::Target(
                 label_coercion_ctx.coerce_providers_label(&target)?,
             ))),
@@ -334,11 +331,11 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     }
 
     fn configured_dep<'v>(
-        #[starlark(require = named, default = ValueOf::empty_list())] providers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] providers: ValueOf<
             'v,
-            ListOrTupleType<Value<'v>>,
+            StarlarkListOrTuple<'v, StarlarkProviderCallable>,
         >,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -351,12 +348,12 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     }
 
     fn split_transition_dep<'v>(
-        #[starlark(require = named, default = ValueOf::empty_list())] providers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] providers: ValueOf<
             'v,
-            ListOrTupleType<Value<'v>>,
+            StarlarkListOrTuple<'v, StarlarkProviderCallable>,
         >,
-        #[starlark(require = named)] cfg: ValueAsTransition<'v>,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named)] cfg: &'v dyn TransitionValue,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -390,7 +387,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// See the [`plugins`](../plugins) namespace documentation for a full explanation and examples.
     fn plugin_dep<'v>(
         #[starlark(require = named)] kind: StarlarkPluginKindView<'v>,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -416,20 +413,19 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// The `pulls_plugins` and `pulls_and_pushes_plugins` parameters control plugin propagation.
     /// See the [`plugins`](../plugins) namespace documentation for a full explanation.
     fn dep<'v>(
-        #[starlark(require = named, default = ValueOf::empty_list())] providers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] providers: ValueOf<
             'v,
-            ListOrTupleType<Value<'v>>,
+            StarlarkListOrTuple<'v, StarlarkProviderCallable>,
         >,
-        #[starlark(require = named, default = ValueOf::empty_list())] pulls_plugins: ValueOf<
+        #[starlark(require = named, default = EmptyList)] pulls_plugins: ValueOf<
             'v,
-            ListOrTupleType<StarlarkPluginKindView<'v>>,
+            StarlarkListOrTuple<'v, StarlarkPluginKindView<'v>>,
         >,
-        #[starlark(require = named, default = Either::Left(ValueOf::empty_list()))]
-        pulls_and_pushes_plugins: Either<
-            ValueOf<'v, ListOrTupleType<StarlarkPluginKindView<'v>>>,
+        #[starlark(require = named, default = EmptyList)] pulls_and_pushes_plugins: Either<
+            ValueOf<'v, StarlarkListOrTuple<'v, StarlarkPluginKindView<'v>>>,
             ValueOf<'v, AllPlugins>,
         >,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -460,7 +456,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// Discouraged, as it provides little type safety and destroys the structure.
     fn any<'v>(
         #[starlark(require = named, default = "")] doc: &str,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
         Ok(ValueOf::alloc(
@@ -471,7 +467,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
 
     /// Takes a boolean and passes it to the rule as a boolean.
     fn bool<'v>(
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -485,11 +481,11 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// value corresponding to the inner to the rule. Often used to make a rule optional:
     ///
     /// ```python
-    /// attrs.option(attr.string(), default = None)
+    /// attrs.option(attrs.string(), default = None)
     /// ```
     fn option<'v>(
         #[starlark(require = pos)] inner: &StarlarkAttribute,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -531,7 +527,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// Takes a target (as per `deps`) and passes a `label` to the rule.
     /// Validates that the target exists, but does not introduce a dependency on it.
     fn label<'v>(
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -547,7 +543,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
         key: &StarlarkAttribute,
         value: &StarlarkAttribute,
         #[starlark(require = named, default = false)] sorted: bool,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -579,10 +575,10 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// `DefaultExecGroup` for the default group, for args that refer to tools.
     fn arg<'v>(
         #[starlark(require = named, default = false)] json: bool,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         #[starlark(require = named, default = false)] anon_target_compatible: bool,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -616,8 +612,8 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// Takes a string from one of the variants given, and gives that string to the rule.
     /// Strings are matched case-insensitively, and always passed to the rule lowercase.
     fn r#enum<'v>(
-        #[starlark(require = pos)] variants: ValueOf<'v, ListOrTupleType<StarlarkStr>>,
-        #[starlark(require = named)] default: Option<
+        #[starlark(require = pos)] variants: ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
+        #[starlark(require = named, default = Absent)] default: Option<
             ValueOf<'v, Either<StarlarkStr, StarlarkSelector<'v>>>,
         >,
         #[starlark(require = named, default = "")] doc: &str,
@@ -663,7 +659,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
 
     /// Currently an alias for `attrs.string`.
     fn regex<'v>(
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -676,7 +672,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     fn set<'v>(
         #[starlark(require = pos)] value_type: &StarlarkAttribute,
         #[starlark(require = named, default = false)] sorted: bool,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -691,7 +687,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     fn named_set<'v>(
         #[starlark(require = pos)] value_type: &StarlarkAttribute,
         #[starlark(require = named, default = false)] sorted: bool,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -708,8 +704,8 @@ fn attr_module(registry: &mut GlobalsBuilder) {
 
     /// Given a list of alternative attributes, selects the first that matches and gives that to the rule.
     fn one_of<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<StarlarkAttribute>>,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkAttribute>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -730,8 +726,8 @@ fn attr_module(registry: &mut GlobalsBuilder) {
 
     /// Takes a tuple of values and gives a tuple to the rule.
     fn tuple<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<StarlarkAttribute>>,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkAttribute>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -752,7 +748,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
 
     /// Takes an int from the user, supplies an int to the rule.
     fn int<'v>(
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {
@@ -800,7 +796,7 @@ fn attr_module(registry: &mut GlobalsBuilder) {
     /// `DefaultInfo` with a `default_outputs` value).
     fn source<'v>(
         #[starlark(require = named, default = false)] allow_directory: bool,
-        #[starlark(require = named)] default: Option<Value<'v>>,
+        #[starlark(require = named, default = Absent)] default: Option<Value<'v>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAttribute>> {

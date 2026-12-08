@@ -11,6 +11,7 @@ load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo")
 load(
     "@prelude//cxx:linker.bzl",
     "get_default_shared_library_name",
+    "get_link_flags_for_reproducible_build",
     "get_shared_library_name_for_param",
 )
 load("@prelude//linking:link_info.bzl", "LinkStrategy")
@@ -25,7 +26,8 @@ load(
 load(":dep_context.bzl", "DepCollectionContext")
 load(
     ":link_info.bzl",
-    "resolve_deps",
+    "RustCrateDeps",
+    "crate_deps",
 )
 load(
     ":rust_toolchain.bzl",
@@ -33,12 +35,7 @@ load(
     "RustToolchainInfo",
     "get_rust_arch_toolchain_info",
 )
-load(
-    ":sources.bzl",
-    "RustSources",
-    "RustSourcesTSet",
-    "symlinked_srcs",
-)
+load(":sources.bzl", "symlinked_srcs")
 
 # Struct for sharing common args between rustc and rustdoc
 # (rustdoc just relays bunch of the same args to rustc when trying to gen docs)
@@ -76,6 +73,8 @@ CompileContext = record(
     # keyed by the environment's origin. A record field cannot be reassigned,
     # so the memo lives in a dict even while "rustc" is its only key.
     processed_env = field(dict[str, tuple]),
+    # For `dep_ctx`, so without the doc deps.
+    crate_deps = field(RustCrateDeps),
     cxx_toolchain_info = field(CxxToolchainInfo),
     dep_ctx = field(DepCollectionContext),
     exec_is_windows = field(bool),
@@ -94,8 +93,6 @@ CompileContext = record(
     soname = field(str | None),
     # Symlink root containing all sources.
     symlinked_srcs = field(Artifact),
-    # All sources of transitive Rust dependencies, not including doc dependencies.
-    transitive_srcs = field(RustSourcesTSet),
     # Linker args to pass the linker wrapper to rustc.
     sysroot_args = field(cmd_args),
     toolchain_info = field(RustToolchainInfo),
@@ -106,7 +103,7 @@ CompileContext = record(
 def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContext:
     toolchain = ctx.attrs._rust_toolchain
     toolchain_info = toolchain[RustToolchainInfo]
-    arch_toolchain_info = get_rust_arch_toolchain_info(toolchain, ctx.label)
+    arch_toolchain_info = get_rust_arch_toolchain_info(ctx.attrs.multi_arch_toolchain, ctx.label)
     _validate_nightly_features(toolchain_info)
     internal_tools_info = ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo]
     cxx_toolchain_info = get_cxx_toolchain_info(ctx)
@@ -124,12 +121,6 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
         explicit_sysroot_deps = toolchain_info.explicit_sysroot_deps,
         panic_runtime = toolchain_info.panic_runtime,
         linker_deps = toolchain_info.linker_deps,
-    )
-
-    transitive_srcs = ctx.actions.tset(
-        RustSourcesTSet,
-        value = srcs,
-        children = [d.dep[RustSources].tset for d in resolve_deps(ctx, dep_ctx) if RustSources in d.dep],
     )
 
     # When we pass explicit sysroot deps, we need to override the default
@@ -162,6 +153,7 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
         dependency_args = {},
         crate_map_args = {},
         processed_env = {},
+        crate_deps = crate_deps(ctx, dep_ctx),
         cxx_toolchain_info = cxx_toolchain_info,
         dep_ctx = dep_ctx,
         exec_is_windows = exec_is_windows,
@@ -171,7 +163,6 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
         path_sep = path_sep,
         soname = _attr_soname(ctx),
         symlinked_srcs = srcs,
-        transitive_srcs = transitive_srcs,
         sysroot_args = sysroot_args,
         toolchain_info = toolchain_info,
         arch_toolchain_info = arch_toolchain_info,
@@ -214,6 +205,7 @@ def _linker(ctx: AnalysisContext, linker_info: LinkerInfo, binary: bool = False)
     else:
         linker = linker_info.linker
         pre_args = cmd_args(
+            get_link_flags_for_reproducible_build(linker_info.type),
             linker_info.linker_flags or [],
             # For "binary" rules, add C++ toolchain binary-specific linker flags.
             # TODO(agallagher): This feels a bit wrong -- it might be better to have

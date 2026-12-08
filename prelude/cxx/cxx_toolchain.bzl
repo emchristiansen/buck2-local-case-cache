@@ -234,7 +234,6 @@ def cxx_toolchain_impl(ctx):
         static_dep_runtime_ld_flags = ctx.attrs.static_dep_runtime_ld_flags,
         static_library_extension = ctx.attrs.static_library_extension or "a",
         static_pic_dep_runtime_ld_flags = ctx.attrs.static_pic_dep_runtime_ld_flags,
-        thin_lto_premerger_enabled = ctx.attrs.thin_lto_premerger_enabled,
         thin_lto_double_codegen_enabled = ctx.attrs.thin_lto_double_codegen_enabled,
         type = linker_type,
         use_archiver_flags = ctx.attrs.use_archiver_flags,
@@ -295,6 +294,7 @@ def cxx_toolchain_impl(ctx):
         object_format = CxxObjectFormat(object_format),
         pass_plugin = ctx.attrs.pass_plugin[DefaultInfo].default_outputs[0] if ctx.attrs.pass_plugin else None,
         compiler_flavor_flags = ctx.attrs.compiler_flavor_flags,
+        compiler_flavor_lang_compiler_flags = ctx.attrs.compiler_flavor_lang_compiler_flags,
         pic_behavior = PicBehavior(ctx.attrs.pic_behavior),
         platform_deps_aliases = ctx.attrs.platform_deps_aliases,
         platform_name = platform_name,
@@ -332,6 +332,9 @@ def cxx_toolchain_extra_attributes(is_toolchain_rule):
         "clang_remarks": attrs.option(attrs.string(), default = None),
         "clang_trace": attrs.option(attrs.bool(), default = None),
         "compiler_flavor_flags": attrs.dict(key = attrs.string(), value = attrs.list(attrs.string()), default = {}),
+        "compiler_flavor_lang_compiler_flags": attrs.dict(
+            key = attrs.string(), value = attrs.dict(key = attrs.string(), value = attrs.list(attrs.string())), default = {}
+        ),
         "cpp_dep_tracking_mode": attrs.enum(DepTrackingMode.values(), default = "makefile"),
         "cuda_compiler": attrs.option(dep_type(providers = [RunInfo]), default = None),
         "cuda_compiler_for_dryrun": attrs.option(dep_type(providers = [RunInfo]), default = None),
@@ -393,7 +396,6 @@ def cxx_toolchain_extra_attributes(is_toolchain_rule):
         "supports_two_phase_compilation": attrs.bool(default = False),
         "target_stats_tools": attrs.option(dep_type(providers = [TargetStatsToolsInfo]), default = None),
         "thin_lto_double_codegen_enabled": attrs.bool(default = False),
-        "thin_lto_premerger_enabled": attrs.bool(default = False),
         "use_archiver_flags": attrs.bool(default = True),
         "use_dep_files": attrs.option(attrs.bool(), default = None),
         # TODO(scottcao): Figure out a slightly better way to integrate this. In theory, this is only needed for clang toolchain.

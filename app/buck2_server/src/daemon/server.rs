@@ -58,9 +58,11 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
+use buck2_events::BuckEvent;
 use buck2_events::Event;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
+use buck2_events::metadata::fog_template;
 use buck2_events::source::ChannelEventSource;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::materialize::materializer::FinalArtifactMaterialization;
@@ -99,7 +101,6 @@ use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dice::BranchId;
 use dice::Dice;
-use dice::EvictionPolicy;
 use dice_futures::cancellation::CancellationContext;
 use dice_futures::cancellation::DropcancelHandle;
 use dice_futures::drop::DropTogether;
@@ -132,10 +133,13 @@ use tonic::service::InterceptorLayer;
 
 use crate::active_commands::ActiveCommand;
 use crate::active_commands::ActiveCommandStateWriter;
+use crate::active_commands::send_event_to_command;
 use crate::clean_stale::clean_stale_command;
+use crate::command_observer::ObservedCommand;
 use crate::ctx::ServerCommandContext;
 use crate::daemon::crash::crash;
 use crate::daemon::dice::TenantDiceProvider;
+use crate::daemon::event_log::daemon_event_log;
 use crate::daemon::multi_event_stream::MultiEventStream;
 use crate::daemon::server_allocative::spawn_allocative;
 use crate::daemon::state::DaemonState;
@@ -290,11 +294,19 @@ impl BuckdServerInitPreferences {
         let Self {
             enable_trace_io,
             reject_materializer_state,
-            daemon_startup_config,
+            mut daemon_startup_config,
             daemon_originating_cgroup,
             in_process,
             ..
         } = self;
+        let hydration = &mut daemon_startup_config.startup_options.hydration;
+        if hydration.as_ref().is_some_and(|h| !h.page_on_remote_volume)
+            && buck2_data::FogVolumeType::from_template(fog_template().as_deref())
+                == Some(buck2_data::FogVolumeType::Remote)
+        {
+            tracing::info!("Paging disabled: Fog template indicates a remote root volume");
+            *hydration = None;
+        }
         (
             TenantStateInitPreferences {
                 enable_trace_io,
@@ -351,6 +363,11 @@ impl TenantStateInitPreferences {
                 .daemon_buck_settings()
                 .hydration
                 .defer_field_reads(),
+            key_read_ahead: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .key_read_ahead(),
         })?;
         let data = configure_dice_data_for_buck(DiceRootConfiguration {
             io,
@@ -366,7 +383,7 @@ impl TenantStateInitPreferences {
                 data,
                 lifetime_guard,
                 memory_pressure.filter(|_| {
-                    hydration.is_some_and(|h| h.eviction_policy == EvictionPolicy::OnMemoryPressure)
+                    hydration.is_some_and(|h| h.eviction_policy.evicts_on_memory_pressure())
                 }),
             )
             .await
@@ -436,6 +453,7 @@ pub fn restart_daemon(error: &buck2_error::Error) {
     let shutdown = buck2_data::DaemonShutdown {
         reason: format!("{error:#}"),
         callers: Vec::new(),
+        error_tag: None,
     };
     daemon_shutdown.start_shutdown(shutdown, Some(RESTART_TIMEOUT));
 }
@@ -503,6 +521,7 @@ impl BuckdServer {
             buck2_data::DaemonShutdown {
                 reason: "The final tenant was evicted".to_owned(),
                 callers: Vec::new(),
+                error_tag: None,
             },
             None,
         );
@@ -799,6 +818,11 @@ impl BuckdServer {
 
         let cert_state = CertState::new().await;
         certs_validation_background_job(cert_state.dupe()).await;
+        #[cfg(unix)]
+        executable_cache::keep_cached_background_job()?;
+        // Keeps the variable in `buck2 help-env` on platforms without the job.
+        #[cfg(not(unix))]
+        buck2_core::buck2_env_name!("DOTSLASH_ARTIFACT_DIR");
 
         let inactivity_config = DaemonInactivityConfig::try_new(
             init_ctx
@@ -980,7 +1004,15 @@ impl BuckdServer {
 
             let daemon_state = self.0.daemon_state.dupe();
             let trace_id = client_ctx.trace_id.parse()?;
-            let (events, dispatch) = daemon_state.prepare_events(trace_id).await?;
+            let (event_log_sender, event_log_events) = client_ctx
+                .daemon_event_log
+                .as_ref()
+                .map(|_| daemon_event_log(soft_error_context.dupe()))
+                .unzip();
+            let event_log_flusher = event_log_sender.as_ref().map(|sender| sender.flusher());
+            let (events, dispatch) = daemon_state
+                .prepare_events(trace_id, event_log_sender)
+                .await?;
             let dispatch = dispatch.with_soft_error_context(soft_error_context);
             let ActiveCommand {
                 guard,
@@ -998,8 +1030,32 @@ impl BuckdServer {
             }
 
             let data = daemon_state.data();
-            let tenant = data.tenant_for_client_context(client_ctx).await?;
+            // Observed before the tenant is set up, so a command whose tenant fails to set up, or
+            // whose client goes away meanwhile, is reported too.
+            let observed_command = ObservedCommand::start(
+                dispatch.trace_id(),
+                client_ctx,
+                &data.tenant_paths_for_client_context(client_ctx)?,
+                &data.daemon_buck_settings().event_forwarding,
+            )?;
+            let tenant = match data.tenant_for_client_context(client_ctx).await {
+                Ok(tenant) => tenant,
+                Err(e) => {
+                    let e = error_before_stream(self.0.cert_state.dupe(), e).await;
+                    observed_command.end(&error_to_command_result(e.dupe()));
+                    return Ok(error_to_response_stream(e));
+                }
+            };
             let repo = tenant.repo.dupe();
+
+            if let Some(event_log_events) = event_log_events
+                && let Some(request) = &client_ctx.daemon_event_log
+                && let Some(event_log) = event_log_events
+                    .write(client_ctx, request, &repo.paths)
+                    .await
+            {
+                dispatch.instant_event(event_log);
+            }
 
             // The total disk space on `buck-out`, effectively fixed for the daemon's life.
             // Captured here alongside `SystemInfo` and handed to this command's
@@ -1071,6 +1127,7 @@ impl BuckdServer {
                 },
                 num_cores: Some(num_cores() as u64),
                 container_memory_limit_bytes: container_memory_limit_bytes(),
+                fog_template: fog_template(),
             });
 
             // Fire off a snapshot before we start doing anything else. We use the metrics emitted here
@@ -1101,6 +1158,7 @@ impl BuckdServer {
             let resp = streaming(
                 events,
                 state,
+                observed_command,
                 dispatch.dupe(),
                 daemon_shutdown_channel,
                 &cancellation,
@@ -1125,6 +1183,7 @@ impl BuckdServer {
                                 client_ctx.profile_pattern_opts.as_ref(),
                                 instrumentation,
                                 &base_context.events,
+                                base_context.manifold_client.clone(),
                             )?;
 
                             let context = ServerCommandContext::new(
@@ -1185,6 +1244,10 @@ impl BuckdServer {
                         drop(version_control_revision_collector);
                         #[cfg(unix)]
                         drop(memory_reporter);
+                        // The result says how much of the event log the daemon has written.
+                        if let Some(event_log_flusher) = &event_log_flusher {
+                            event_log_flusher.flush().await;
+                        }
                         match result {
                             Ok(_) => dispatch.command_result(result_to_command_result(result)),
                             Err(e) => {
@@ -1246,16 +1309,9 @@ impl BuckdServer {
 
         match self.run_streaming_erased(command).await {
             Ok(resp) => Ok(resp),
-            Err(e) => {
-                // There is no event stream to send a hint on yet, so a user error gets the cert
-                // error as context, which does not change its classification.
-                let e = match check_cert_state_for(self.0.cert_state.dupe(), [&e]).await {
-                    CertStateReport::Valid => e,
-                    CertStateReport::Explains(err) => err.context(format!("{e:?}")),
-                    CertStateReport::Hint(err) => e.context(err.to_string()),
-                };
-                Ok(error_to_response_stream(e))
-            }
+            Err(e) => Ok(error_to_response_stream(
+                error_before_stream(self.0.cert_state.dupe(), e).await,
+            )),
         }
     }
 
@@ -1340,11 +1396,23 @@ fn convert_positive_duration(proto_duration: &prost_types::Duration) -> Result<D
         + Duration::from_nanos(proto_duration.nanos as u64))
 }
 
+/// The error a streaming command that fails before its event stream starts reports to its client.
+async fn error_before_stream(cert_state: CertState, e: buck2_error::Error) -> buck2_error::Error {
+    // There is no event stream to send a hint on yet, so a user error gets the cert
+    // error as context, which does not change its classification.
+    match check_cert_state_for(cert_state, [&e]).await {
+        CertStateReport::Valid => e,
+        CertStateReport::Explains(err) => err.context(format!("{e:?}")),
+        CertStateReport::Hint(err) => e.context(err.to_string()),
+    }
+}
+
 fn error_to_command_result(e: buck2_error::Error) -> CommandResult {
     CommandResult {
         result: Some(command_result::Result::Error(
             buck2_data::ErrorReport::from(&e),
         )),
+        event_log_size_bytes: None,
     }
 }
 
@@ -1354,6 +1422,7 @@ fn result_to_command_result<R: Into<command_result::Result>>(
     match result {
         Ok(result) => CommandResult {
             result: Some(result.into()),
+            event_log_size_bytes: None,
         },
         Err(e) => error_to_command_result(e),
     }
@@ -1400,6 +1469,7 @@ impl<T: Stream + Send> Stream for SyncStream<T> {
 fn pump_events(
     mut events: ChannelEventSource,
     mut state: ActiveCommandStateWriter,
+    mut observed_command: ObservedCommand,
     output_send: tokio::sync::mpsc::UnboundedSender<
         Result<buck2_cli_proto::CommandProgress, tonic::Status>,
     >,
@@ -1414,6 +1484,7 @@ fn pump_events(
             // The CommandResult event indicates that the spawned
             // computation won't be producing any more events.
             Event::CommandResult(result) => {
+                observed_command.end(&result);
                 let _ignore = output_send.send(Ok(CommandProgress {
                     progress: Some(command_progress::Progress::Result(result)),
                 }));
@@ -1426,6 +1497,7 @@ fn pump_events(
             }
             Event::Buck(buck_event) => {
                 state.peek_event(&buck_event);
+                observed_command.event(&buck_event);
 
                 let _ignore = output_send.send(Ok(CommandProgress {
                     progress: Some(command_progress::Progress::Event(buck_event.into())),
@@ -1440,6 +1512,7 @@ fn pump_events(
 fn streaming<F>(
     events: ChannelEventSource,
     state: ActiveCommandStateWriter,
+    observed_command: ObservedCommand,
     dispatcher: EventDispatcher,
     daemon_shutdown_channel: oneshot::Receiver<buck2_data::DaemonShutdown>,
     cancellation_scope: &CancellationScope,
@@ -1484,7 +1557,7 @@ where
     // another tokio task in its lifo task slot. See T96012305 and https://github.com/tokio-rs/tokio/issues/4323 for more
     // information.
     let merge_task = thread_spawn("pump-events", move || {
-        pump_events(events, state, output_send);
+        pump_events(events, state, observed_command, output_send);
     });
     if let Err(e) = merge_task {
         return error_to_response_stream(
@@ -1645,6 +1718,7 @@ impl DaemonApi for BuckdServer {
             let reason = buck2_data::DaemonShutdown {
                 reason: req.reason,
                 callers: req.callers,
+                error_tag: None,
             };
 
             if self.0.daemon_state.data().routing().is_shared() {
@@ -2194,6 +2268,7 @@ impl DaemonApi for BuckdServer {
                 isolation: tenant.key.isolation().as_str().to_owned(),
                 generation: tenant.generation,
                 initialized: tenant.initialized,
+                pending_registrations: tenant.pending_registrations as u64,
             })
             .collect();
         Ok(Response::new(UnstableListTenantsResponse { tenants }))
@@ -2393,7 +2468,16 @@ impl DaemonApi for BuckdServer {
                 .trace_id
                 .parse()
                 .map_err(buck2_error::Error::from)?;
-            let (event_source, dispatcher) = self.0.daemon_state.prepare_events(trace_id).await?;
+            let (event_log_sender, event_log_events) = client_ctx
+                .daemon_event_log
+                .as_ref()
+                .map(|_| daemon_event_log(soft_error_context.dupe()))
+                .unzip();
+            let (event_source, dispatcher) = self
+                .0
+                .daemon_state
+                .prepare_events(trace_id, event_log_sender)
+                .await?;
             let dispatcher = dispatcher.with_soft_error_context(soft_error_context);
             let active_command = ActiveCommand::new(&dispatcher, client_ctx.sanitized_argv.clone());
             let tenant = self
@@ -2402,6 +2486,14 @@ impl DaemonApi for BuckdServer {
                 .data()
                 .tenant_for_client_context(client_ctx)
                 .await?;
+            if let Some(event_log_events) = event_log_events
+                && let Some(request) = &client_ctx.daemon_event_log
+                && let Some(event_log) = event_log_events
+                    .write(client_ctx, request, &tenant.repo.paths)
+                    .await
+            {
+                dispatcher.instant_event(event_log);
+            }
             (event_source, dispatcher, active_command, tenant)
         };
 
@@ -2422,6 +2514,7 @@ impl DaemonApi for BuckdServer {
         Ok(streaming(
             event_source,
             state,
+            ObservedCommand::default(),
             dispatcher.dupe(),
             daemon_shutdown_channel,
             &cancellation,
@@ -2574,6 +2667,18 @@ impl DaemonApi for BuckdServer {
             },
         )
         .await
+    }
+
+    async fn client_event(
+        &self,
+        req: Request<buck2_data::BuckEvent>,
+    ) -> Result<Response<ClientEventResponse>, Status> {
+        // The event of a command that is over is dropped. A client sends one for the last
+        // `Snapshot` of its command, which the daemon makes as the command ends.
+        BuckEvent::try_from(Box::new(req.into_inner()))
+            .and_then(send_event_to_command)
+            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        Ok(Response::new(ClientEventResponse {}))
     }
 
     async fn set_log_filter(
@@ -2773,7 +2878,12 @@ fn server_shutdown_signal(
         futures::pin_mut!(timeout);
 
         let shutdown_deadline = match futures::future::select(timeout, shutdown).await {
-            futures::future::Either::Left(_) => tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT,
+            futures::future::Either::Left((idle, _)) => {
+                if let Some(idle) = idle {
+                    crate::active_commands::broadcast_shutdown(&idle);
+                }
+                tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT
+            }
             futures::future::Either::Right((shutdown_deadline, _)) => shutdown_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT),
         };
@@ -2830,23 +2940,90 @@ fn spawn_shutdown_watchdog(in_process: bool, deadline: tokio::time::Instant) {
     .expect("Failed to spawn shutdown watchdog thread");
 }
 
+/// The shutdown to report to commands still running once no command has arrived for the
+/// inactivity timeout, or `None` once commands can no longer arrive.
 async fn inactivity_timeout(
     mut command_receiver: UnboundedReceiver<()>,
     inactivity_config: DaemonInactivityConfig,
-) {
+) -> Option<buck2_data::DaemonShutdown> {
     let duration = loop {
         let duration = inactivity_config.current_timeout();
         match timeout(duration, command_receiver.next()).await {
             Ok(Some(())) => {}        // A command arrived; restart the timer.
-            Ok(None) => return,       // Channel closed; exit without logging.
+            Ok(None) => return None,  // Channel closed; exit without logging.
             Err(_) => break duration, // Timeout expired; break with the duration that fired.
         }
     };
 
-    eprintln!(
-        "inactivity timeout elapsed ({:?}), shutting down server",
-        duration
-    );
+    let reason = format!("inactivity timeout elapsed ({duration:?})");
+    eprintln!("{reason}, shutting down server");
+    Some(buck2_data::DaemonShutdown {
+        reason,
+        callers: Vec::new(),
+        error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
+    })
+}
+
+// Unix only: Windows refuses to delete an executable that is running.
+#[cfg(unix)]
+mod executable_cache {
+    use std::env;
+    use std::path::Path;
+    use std::time::Duration;
+    use std::time::SystemTime;
+
+    use buck2_core::buck2_env;
+    use buck2_core::soft_error;
+    use buck2_core::soft_error_or_panic;
+    use buck2_fs::async_fs_util;
+    use buck2_fs::paths::abs_path::AbsPathBuf;
+
+    /// The directory whose mtime the launcher that cached this binary reads to tell whether the
+    /// binary is in use.
+    fn cache_dir() -> buck2_error::Result<Option<AbsPathBuf>> {
+        let Some(dir) = buck2_env!("DOTSLASH_ARTIFACT_DIR")? else {
+            return Ok(None);
+        };
+        // Every descendant of a launched program inherits the variable, so it may name the
+        // directory of a different binary.
+        let holds_this_binary = env::current_exe().is_ok_and(|exe| exe.starts_with(Path::new(dir)));
+        if !holds_this_binary {
+            return Ok(None);
+        }
+        Ok(Some(AbsPathBuf::new(dir)?))
+    }
+
+    /// A cache cleaner that judges use by mtime takes a daemon no client has run through the
+    /// launcher for a while to be unused, and deletes the binary it is running.
+    pub(super) fn keep_cached_background_job() -> buck2_error::Result<()> {
+        let dir = match cache_dir() {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                soft_error!("daemon_executable_cache_dir_invalid", e);
+                return Ok(());
+            }
+        };
+
+        tokio::task::spawn(async move {
+            const INTERVAL: Duration = Duration::from_secs(60 * 60);
+            let mut reported = false;
+            loop {
+                tokio::time::sleep(INTERVAL).await;
+                let touched = async_fs_util::set_modified(&dir, SystemTime::now()).await;
+                if let Err(e) = touched
+                    && !reported
+                {
+                    reported = true;
+                    soft_error_or_panic!(
+                        "daemon_executable_cache_dir_touch_failed",
+                        e.categorize_internal()
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
 }
 
 async fn certs_validation_background_job(cert_state: CertState) {
@@ -3110,6 +3287,7 @@ mod tests {
             let response = streaming(
                 ChannelEventSource::new(recv),
                 state,
+                ObservedCommand::default(),
                 dispatcher.dupe(),
                 daemon_shutdown_channel,
                 &scope,
@@ -3524,6 +3702,7 @@ mod tests {
                 let response = streaming(
                     self.events,
                     state,
+                    ObservedCommand::default(),
                     self.dispatcher,
                     daemon_shutdown_channel,
                     scope,
@@ -3557,6 +3736,7 @@ mod tests {
         fn body_result() -> CommandResult {
             CommandResult {
                 result: Some(command_result::Result::PingResponse(PingResponse::default())),
+                event_log_size_bytes: None,
             }
         }
 

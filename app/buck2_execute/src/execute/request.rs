@@ -27,9 +27,8 @@ use buck2_core::fs::buck_out_path::BuildArtifactPath;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 pub use buck2_data::NetworkAccess;
+use buck2_data::local_command::EnvironmentRule;
 use buck2_directory::directory::dashmap_directory_interner::DashMapDirectoryInterner;
-use buck2_directory::directory::directory::Directory;
-use buck2_directory::directory::directory_iterator::DirectoryIterator;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::buck2_error;
 use buck2_hash::BuckFixedSortedMap;
@@ -262,11 +261,7 @@ impl CommandExecutionPaths {
             None => input_directory,
         };
 
-        let input_files_bytes = if buck2_core::faster_directories::is_enabled() {
-            input_directory.size()
-        } else {
-            Self::calculate_inputs_size_bytes(&input_directory)
-        };
+        let input_files_bytes = input_directory.size();
 
         Ok(Self {
             inputs,
@@ -275,18 +270,6 @@ impl CommandExecutionPaths {
             output_paths,
             input_files_bytes,
         })
-    }
-
-    fn calculate_inputs_size_bytes(input_directory: &ActionImmutableDirectory) -> u64 {
-        let mut input_files_bytes = 0;
-
-        for entry in input_directory.unordered_walk_leaves().without_paths() {
-            if let ActionDirectoryMember::File(f) = entry {
-                input_files_bytes += f.digest.size();
-            }
-        }
-
-        input_files_bytes
     }
 
     pub fn add_outputs_as_inputs(
@@ -559,10 +542,6 @@ impl CommandExecutionRequest {
         self.prefetch_lossy_stderr
     }
 
-    pub fn outputs_cleanup(&self) -> bool {
-        self.outputs_cleanup
-    }
-
     pub fn all_args(&self) -> impl Iterator<Item = &String> {
         self.exe.iter().chain(self.args.iter())
     }
@@ -643,6 +622,13 @@ impl CommandExecutionRequest {
 
     pub fn local_environment_inheritance(&self) -> Option<&EnvironmentInheritance> {
         self.local_environment_inheritance.as_ref()
+    }
+
+    /// How the local command's environment is built from buck2's own, as the event log records it.
+    pub fn local_environment_rule(&self) -> EnvironmentRule {
+        self.local_environment_inheritance
+            .as_ref()
+            .map_or(EnvironmentRule::Unspecified, |e| e.rule())
     }
 
     pub fn with_force_full_hybrid_if_capable(mut self, force_full_hybrid_if_capable: bool) -> Self {
@@ -839,26 +825,6 @@ impl CommandExecutionOutputRef<'_> {
         match self {
             Self::BuildArtifact { path, output_type } => Ok(ResolvedCommandExecutionOutput {
                 path: fs.resolve_build(path, content_hash)?,
-                create: OutputCreationBehavior::Parent,
-                output_type: *output_type,
-            }),
-            Self::TestPath { path, create } => Ok(ResolvedCommandExecutionOutput {
-                path: fs.buck_out_path_resolver().resolve_test(path),
-                create: *create,
-                output_type: OutputType::FileOrDirectory,
-            }),
-        }
-    }
-
-    /// Same as `resolve`, but the underlying output path that is returned uses the
-    /// configuration hash regardless of whether the output is content-based or not.
-    pub fn resolve_configuration_hash_path(
-        &self,
-        fs: &ArtifactFs,
-    ) -> buck2_error::Result<ResolvedCommandExecutionOutput> {
-        match self {
-            Self::BuildArtifact { path, output_type } => Ok(ResolvedCommandExecutionOutput {
-                path: fs.resolve_build_configuration_hash_path(path)?,
                 create: OutputCreationBehavior::Parent,
                 output_type: *output_type,
             }),

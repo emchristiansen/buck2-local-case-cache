@@ -129,6 +129,137 @@ public class InstrumentationTestRunnerTest {
     Assert.assertEquals(0, InstrumentationMain.runForExitCode(() -> {}));
   }
 
+  @Test
+  public void launcherReturnsFailureWhenTestsFailed() {
+    int exitCode =
+        InstrumentationMain.runForExitCode(
+            () -> {
+              throw new InstrumentationTestRunner.TestsFailedException(
+                  Arrays.asList("com.example.FooTest#testBar failed:\nAssertionError"));
+            });
+
+    Assert.assertEquals(1, exitCode);
+  }
+
+  @Test
+  public void parsesFailOnTestFailure() throws Throwable {
+    InstrumentationTestRunner.ArgsParser argsParser =
+        new InstrumentationTestRunner.ArgsParser(new HashMap<>());
+    argsParser.fromArgs(
+        "--test-package-name",
+        "com.example.test",
+        "--target-package-name",
+        "com.example",
+        "--test-runner",
+        "com.example.test.TestRunner",
+        "--adb-executable-path",
+        "required_but_not_used",
+        "--output",
+        tmp.newFolder("parse_fail_on_test_failure").getPath().toString(),
+        "--auto-run-on-connected-device",
+        "--fail-on-test-failure");
+
+    Assert.assertTrue(argsParser.failOnTestFailure);
+  }
+
+  @Test
+  public void createsATemporaryOutputDirectoryWithoutOutput() throws Throwable {
+    InstrumentationTestRunner.ArgsParser argsParser =
+        new InstrumentationTestRunner.ArgsParser(new HashMap<>());
+    argsParser.fromArgs(
+        "--test-package-name",
+        "com.example.test",
+        "--target-package-name",
+        "com.example",
+        "--test-runner",
+        "com.example.test.TestRunner",
+        "--adb-executable-path",
+        "required_but_not_used",
+        "--auto-run-on-connected-device");
+
+    Assert.assertNotNull(argsParser.outputDirectory);
+    Assert.assertTrue(argsParser.outputDirectory.isDirectory());
+  }
+
+  @Test
+  public void failOnTestFailureThrowsWhenATestFails() throws Throwable {
+    InstrumentationTestRunner runner = runnerWithOneFailingTest();
+    runner.failOnTestFailure();
+    runner.run();
+
+    try {
+      runner.throwIfTestsFailed();
+      Assert.fail("Expected TestsFailedException");
+    } catch (InstrumentationTestRunner.TestsFailedException e) {
+      Assert.assertTrue(e.getMessage(), e.getMessage().startsWith("1 failure(s):"));
+      Assert.assertTrue(e.getMessage(), e.getMessage().contains("com.example.FooTest#testBar"));
+      Assert.assertTrue(e.getMessage(), e.getMessage().contains("AssertionError: boom"));
+    }
+  }
+
+  @Test
+  public void failingTestDoesNotThrowWithoutFailOnTestFailure() throws Throwable {
+    InstrumentationTestRunner runner = runnerWithOneFailingTest();
+    runner.run();
+
+    runner.throwIfTestsFailed();
+  }
+
+  @Test
+  public void failOnTestFailureDoesNotThrowWhenTestsPass() throws Throwable {
+    InstrumentationTestRunner runner =
+        runnerWithInstrumentationOutput(
+            "pass",
+            instrumentationStatus("com.example.FooTest", "testBar", 1, null),
+            instrumentationStatus("com.example.FooTest", "testBar", 0, null),
+            "INSTRUMENTATION_RESULT: stream=OK (1 test)",
+            "INSTRUMENTATION_CODE: -1");
+    runner.failOnTestFailure();
+    runner.run();
+
+    runner.throwIfTestsFailed();
+  }
+
+  private InstrumentationTestRunner runnerWithOneFailingTest() throws Throwable {
+    return runnerWithInstrumentationOutput(
+        "fail",
+        instrumentationStatus("com.example.FooTest", "testBar", 1, null),
+        instrumentationStatus(
+            "com.example.FooTest", "testBar", -2, "java.lang.AssertionError: boom"),
+        "INSTRUMENTATION_RESULT: stream=FAILURES!!! Tests run: 1,  Failures: 1",
+        "INSTRUMENTATION_CODE: -1");
+  }
+
+  private InstrumentationTestRunner runnerWithInstrumentationOutput(
+      String reportDirName, String... outputLines) throws Throwable {
+    Map<String, String> responses = new HashMap<>();
+    responses.put(
+        "am instrument -w -r   com.example.test/com.example.test.TestRunner",
+        String.join("\n", outputLines) + "\n");
+    return createInstrumentationTestRunnerWithDevice(
+        new HashMap<>(),
+        new HashMap<>(),
+        responses,
+        "--output",
+        tmp.newFolder(reportDirName).getPath().toString());
+  }
+
+  /** The `am instrument -r` status block of one test: code 1 starts it, 0 passes, -2 fails. */
+  private static String instrumentationStatus(
+      String className, String testName, int statusCode, String stack) {
+    StringBuilder status = new StringBuilder();
+    status.append("INSTRUMENTATION_STATUS: class=").append(className).append("\n");
+    status.append("INSTRUMENTATION_STATUS: current=1\n");
+    status.append("INSTRUMENTATION_STATUS: id=AndroidJUnitRunner\n");
+    status.append("INSTRUMENTATION_STATUS: numtests=1\n");
+    if (stack != null) {
+      status.append("INSTRUMENTATION_STATUS: stack=").append(stack).append("\n");
+    }
+    status.append("INSTRUMENTATION_STATUS: test=").append(testName).append("\n");
+    status.append("INSTRUMENTATION_STATUS_CODE: ").append(statusCode);
+    return status.toString();
+  }
+
   /** Just verifies the reflection is legit */
   @Test
   public void testSetTrimLinesHappyPath() throws Throwable {
@@ -585,6 +716,63 @@ public class InstrumentationTestRunnerTest {
   }
 
   @Test
+  public void appPrivateCoveragePullsSelfInstrumentingArtifacts() throws Throwable {
+    assertAppPrivateCoveragePull(0, "com.example.test", "--is-self-instrumenting");
+  }
+
+  @Test
+  public void appPrivateCoveragePullsTargetArtifactsForSecondaryUser() throws Throwable {
+    assertAppPrivateCoveragePull(10, "com.example", "--user", "10");
+  }
+
+  private void assertAppPrivateCoveragePull(int user, String appPackage, String... extraArgs)
+      throws Throwable {
+    String deviceDir = "/data/user/" + user + "/" + appPackage + "/files/per_test_coverage";
+    Path hostDir = tmp.newFolder("private_coverage").getPath();
+    byte[] execData = new byte[] {0, 1, (byte) 0xff, (byte) 0x80};
+    byte[] manifest = "{\"test_name\":\"test\",\"exec_file\":\"test.exec\"}\n".getBytes();
+    Map<Path, byte[]> deviceFiles = new HashMap<>();
+    deviceFiles.put(Paths.get(deviceDir, "manifest.jsonl"), manifest);
+    deviceFiles.put(Paths.get(deviceDir, "test.exec"), execData);
+    deviceFiles.put(Paths.get(deviceDir, "extension/trace.txt"), "resource trace".getBytes());
+    Map<String, String> env = new HashMap<>();
+    env.put(InstrumentationTestRunner.PER_TEST_COVERAGE_ENABLED_ENV, "true");
+    env.put(InstrumentationTestRunner.PER_TEST_COVERAGE_APP_PRIVATE_ENV, "true");
+    env.put(InstrumentationTestRunner.PER_TEST_COVERAGE_DIR_ENV, hostDir.toString());
+    ArrayList<String> commands = new ArrayList<>();
+    InstrumentationTestRunner runner =
+        createInstrumentationTestRunnerWithDeviceForSdk(
+            "36", commands, deviceFiles, env, new HashMap<>(), extraArgs);
+
+    runner.run();
+
+    Assert.assertTrue(
+        findInstrumentationCommand(commands).contains("-e PER_TEST_COVERAGE_DIR " + deviceDir));
+    Assert.assertArrayEquals(manifest, Files.readAllBytes(hostDir.resolve("manifest.jsonl")));
+    Assert.assertArrayEquals(execData, Files.readAllBytes(hostDir.resolve("test.exec")));
+    Assert.assertEquals("resource trace", Files.readString(hostDir.resolve("extension/trace.txt")));
+  }
+
+  @Test
+  public void missingAppPrivateCoverageFailsCollection() throws Throwable {
+    Path hostDir = tmp.newFolder("missing_private_coverage").getPath();
+    Map<String, String> env = new HashMap<>();
+    env.put(InstrumentationTestRunner.PER_TEST_COVERAGE_ENABLED_ENV, "true");
+    env.put(InstrumentationTestRunner.PER_TEST_COVERAGE_APP_PRIVATE_ENV, "true");
+    env.put(InstrumentationTestRunner.PER_TEST_COVERAGE_DIR_ENV, hostDir.toString());
+    InstrumentationTestRunner runner =
+        createInstrumentationTestRunnerWithDeviceForSdk(
+            "36", new ArrayList<>(), new HashMap<>(), env, new HashMap<>());
+
+    try {
+      runner.run();
+      Assert.fail("Expected missing private coverage to fail collection");
+    } catch (IOException expected) {
+      Assert.assertFalse(Files.exists(hostDir.resolve("manifest.jsonl")));
+    }
+  }
+
+  @Test
   public void perTestCoverageFallsBackToTestArtifactsDir() throws Throwable {
     ArrayList<String> capturedShellCommands = new ArrayList<>();
     Path artifactsDir = tmp.newFolder("test_artifacts").getPath();
@@ -635,6 +823,126 @@ public class InstrumentationTestRunnerTest {
         instrumentCommand.contains(
             "-e " + InstrumentationTestRunner.PER_TEST_COVERAGE_DIR_ARG + " " + deviceCoverageDir));
     Assert.assertTrue(Files.exists(hostCoverageDir.resolve("manifest.jsonl")));
+  }
+
+  @Test
+  public void irpgoCoveragePullsFromTargetScopedStorage() throws Throwable {
+    assertIrpgoCoveragePull(
+        "30",
+        "/sdcard/Android/data/com.example/files/Download/test_result/irpgo_coverage/",
+        "/sdcard/Android/data/com.example/files/Download/test_result/irpgo_coverage/");
+  }
+
+  @Test
+  public void irpgoCoveragePullsFromSelfInstrumentingScopedStorage() throws Throwable {
+    assertIrpgoCoveragePull(
+        "33",
+        "/storage/emulated/0/Android/media/com.example.test/test_result/irpgo_coverage/",
+        "/storage/emulated/0/Android/media/com.example.test/test_result/irpgo_coverage/",
+        "--is-self-instrumenting");
+  }
+
+  @Test
+  public void irpgoCoverageUsesMountedSecondaryUserPathForWriter() throws Throwable {
+    assertIrpgoCoveragePull(
+        "33",
+        "/storage/emulated/10/Android/media/com.example/test_result/irpgo_coverage/",
+        "/data/media/10/Android/media/com.example/test_result/irpgo_coverage/",
+        "--user",
+        "10");
+  }
+
+  @Test
+  public void irpgoCoveragePreservesLegacyPathBeforeApi30() throws Throwable {
+    Path hostFile = tmp.newFolder("legacy_irpgo").getPath().resolve("trace.txt");
+    String legacyPath = "/sdcard/instrumentation-irpgo-function-ids.txt";
+    Map<Path, byte[]> files = new HashMap<>();
+    files.put(Paths.get(legacyPath), "legacy trace".getBytes());
+    ArrayList<String> commands = new ArrayList<>();
+    InstrumentationTestRunner runner =
+        createInstrumentationTestRunnerWithDeviceForSdk(
+            "29",
+            commands,
+            files,
+            new HashMap<>(),
+            new HashMap<>(),
+            "--extra-instrumentation-argument",
+            "irpgo_run_id=run-id",
+            "--extra-file-to-pull",
+            legacyPath + "=" + hostFile);
+
+    runner.run();
+
+    Assert.assertEquals("legacy trace", Files.readString(hostFile));
+    Assert.assertFalse(findInstrumentationCommand(commands).contains("irpgo_output_file"));
+  }
+
+  @Test
+  public void missingIrpgoTraceStillFailsAfterTestsRun() throws Throwable {
+    Path hostFile = tmp.newFolder("missing_irpgo").getPath().resolve("trace.txt");
+    ArrayList<String> commands = new ArrayList<>();
+    InstrumentationTestRunner runner =
+        createInstrumentationTestRunnerWithDeviceForSdk(
+            "30",
+            commands,
+            new HashMap<>(),
+            new HashMap<>(),
+            new HashMap<>(),
+            "--extra-instrumentation-argument",
+            "irpgo_run_id=run-id",
+            "--extra-file-to-pull",
+            "/sdcard/instrumentation-irpgo-function-ids.txt=" + hostFile);
+
+    try {
+      runner.run();
+      Assert.fail("Expected missing coverage trace to fail the run");
+    } catch (IOException error) {
+      Assert.assertTrue(error.getMessage().contains("irpgo_coverage/run-id.txt"));
+    }
+    Assert.assertTrue(findInstrumentationCommand(commands).contains("irpgo_output_file"));
+    Assert.assertFalse(Files.exists(hostFile));
+  }
+
+  private void assertIrpgoCoveragePull(
+      String sdkVersion, String appDirectory, String adbDirectory, String... extraArgs)
+      throws Throwable {
+    String runId = "01234567-89ab-cdef-0123-456789abcdef";
+    String appFile = appDirectory + runId + ".txt";
+    String adbFile = adbDirectory + runId + ".txt";
+    Path hostDirectory = tmp.newFolder("irpgo_coverage").getPath();
+    Path hostFile = hostDirectory.resolve("trace.txt");
+    Path unrelatedFile = hostDirectory.resolve("unrelated.txt");
+    Map<Path, byte[]> files = new HashMap<>();
+    files.put(Paths.get(adbFile), ("IRPGO_FUNCTION_IDS " + runId + "\n0x123\nDONE\n").getBytes());
+    files.put(Paths.get("/sdcard/unrelated.txt"), "unrelated artifact".getBytes());
+    files.put(Paths.get("/data/media/10/unrelated.txt"), "unrelated artifact".getBytes());
+    ArrayList<String> commands = new ArrayList<>();
+    List<String> args =
+        new ArrayList<>(
+            Arrays.asList(
+                "--extra-instrumentation-argument",
+                "irpgo_run_id=" + runId,
+                "--extra-file-to-pull",
+                "/sdcard/instrumentation-irpgo-function-ids.txt=" + hostFile,
+                "--extra-file-to-pull",
+                "/sdcard/unrelated.txt=" + unrelatedFile));
+    args.addAll(Arrays.asList(extraArgs));
+    InstrumentationTestRunner runner =
+        createInstrumentationTestRunnerWithDeviceForSdk(
+            sdkVersion,
+            commands,
+            files,
+            new HashMap<>(),
+            new HashMap<>(),
+            args.toArray(new String[0]));
+
+    runner.run();
+
+    Assert.assertTrue(
+        findInstrumentationCommand(commands).contains("-e irpgo_output_file " + appFile));
+    Assert.assertEquals(
+        "IRPGO_FUNCTION_IDS " + runId + "\n0x123\nDONE\n", Files.readString(hostFile));
+    Assert.assertEquals("unrelated artifact", Files.readString(unrelatedFile));
   }
 
   @Test
@@ -1751,6 +2059,23 @@ public class InstrumentationTestRunnerTest {
               return shellCommandMockResponses.get(command);
             }
 
+            if (command.startsWith("su root cp -R ")) {
+              String[] paths = command.substring("su root cp -R ".length()).split(" ");
+              Path source = Paths.get(paths[0]).normalize();
+              Path destination = Paths.get(paths[1]);
+              Map<Path, byte[]> copied = new HashMap<>();
+              for (Map.Entry<Path, byte[]> entry : filesOnDevice.entrySet()) {
+                if (entry.getKey().startsWith(source)) {
+                  copied.put(
+                      destination.resolve(source.relativize(entry.getKey())), entry.getValue());
+                }
+              }
+              if (copied.isEmpty()) {
+                throw new IOException("Missing coverage source " + source);
+              }
+              filesOnDevice.putAll(copied);
+            }
+
             // Default: return empty string
             return "";
           }
@@ -1794,6 +2119,18 @@ public class InstrumentationTestRunnerTest {
                 Path target = Paths.get(local);
                 Files.write(target, entry.getValue());
               }
+            }
+          }
+
+          @Override
+          protected void transferFile(String operation, String source, String destination)
+              throws Exception {
+            if (operation.equals("pull")) {
+              byte[] contents = filesOnDevice.get(Paths.get(source));
+              if (contents == null) {
+                throw new IOException("Missing file on device: " + source);
+              }
+              Files.write(Paths.get(destination), contents);
             }
           }
 

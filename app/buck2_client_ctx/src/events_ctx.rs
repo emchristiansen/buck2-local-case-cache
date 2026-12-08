@@ -35,8 +35,8 @@ use futures::stream;
 use futures::stream::FuturesUnordered;
 use tokio::runtime::Runtime;
 
-use crate::client_cpu_tracker::ClientCpuTracker;
 use crate::client_ctx::AgentAdvice;
+use crate::client_snapshots::ClientSnapshots;
 use crate::command_outcome::CommandOutcome;
 use crate::console_interaction_stream::ConsoleInteraction;
 use crate::console_interaction_stream::ConsoleInteractionStream;
@@ -83,6 +83,9 @@ enum BuckdCommunicationError {
     )]
     #[buck2(tag = InterruptedByDaemonShutdown)]
     InterruptedByDaemonShutdown(buck2_data::DaemonShutdown),
+    #[error("The Buck2 daemon shut down due to inactivity while executing your command: {0}")]
+    #[buck2(tag = DaemonInactivityTimeout)]
+    DaemonInactivityTimeout(String),
     #[error("buckd communication encountered an unexpected error `{0:?}`")]
     #[buck2(tag = Tier0)]
     TonicError(tonic::Status),
@@ -139,6 +142,8 @@ pub struct DaemonEventsCtx<'a> {
     pub(crate) inner: &'a mut EventsCtx,
     tailers: FileTailers,
     ticker: Ticker,
+    /// `None` if the events are not those of a command that a daemon is running.
+    client_snapshots: Option<ClientSnapshots>,
 }
 
 impl<'a> DaemonEventsCtx<'a> {
@@ -162,6 +167,7 @@ impl<'a> DaemonEventsCtx<'a> {
             inner: events_ctx,
             tailers,
             ticker: Ticker::new(TICKS_PER_SECOND),
+            client_snapshots: Some(ClientSnapshots::new(client)),
         })
     }
 
@@ -170,6 +176,7 @@ impl<'a> DaemonEventsCtx<'a> {
             inner: events_ctx,
             tailers: FileTailers::empty(),
             ticker: Ticker::new(TICKS_PER_SECOND),
+            client_snapshots: None,
         }
     }
 
@@ -200,7 +207,20 @@ impl<'a> DaemonEventsCtx<'a> {
                             .tag(ErrorTag::ClientGrpcStream)
                             .tag(ErrorTag::DaemonOomKilled)
                     } else {
-                        Err(e)
+                        let mut error: buck2_error::Result<ControlFlow<Box<CommandResult>, ()>> =
+                            Err(e);
+                        if self.inner.daemon_was_sigkilled().await {
+                            error = error
+                                .buck_error_context(
+                                    "Buck2 daemon was killed with SIGKILL. `buck2 kill` of an \
+                                    unresponsive daemon, `buck2 killall` and `kill -9` do that. \
+                                    macOS can also kill a process that way when it runs out of \
+                                    swap",
+                                )
+                                .tag(ErrorTag::ServerSigkill);
+                        }
+                        // Tools outside Buck2 recognize a lost daemon by this sentence.
+                        error
                             .buck_error_context("Buck daemon event bus encountered an error, the root cause (if available) is displayed above this message.")
                             .tag(ErrorTag::ClientGrpcStream)
                     };
@@ -209,6 +229,12 @@ impl<'a> DaemonEventsCtx<'a> {
             match next {
                 StreamValue::Event(event) => {
                     let event = event.try_into()?;
+                    if let Some(client_snapshots) = &mut self.client_snapshots
+                        && let Some(snapshot) = client_snapshots.received(&event)
+                        && let Some(recorder) = &mut self.inner.recorder
+                    {
+                        recorder.client_snapshot(&snapshot);
+                    }
                     events.push(event);
                 }
                 StreamValue::PartialResult(partial_res) => {
@@ -330,6 +356,11 @@ impl<'a> DaemonEventsCtx<'a> {
                 };
                 return Err(match triggering_error {
                     Some(error) => error.clone().into(),
+                    None if shutdown.error_tag
+                        == Some(ErrorTag::DaemonInactivityTimeout as i32) =>
+                    {
+                        BuckdCommunicationError::DaemonInactivityTimeout(shutdown.reason).into()
+                    }
                     None => BuckdCommunicationError::InterruptedByDaemonShutdown(shutdown).into(),
                 });
             }
@@ -466,7 +497,6 @@ fn convert_result<R: TryFrom<command_result::Result, Error = command_result::Res
 pub struct EventsCtx {
     pub recorder: Option<Box<InvocationRecorder>>,
     pub(crate) subscribers: Vec<Box<dyn EventSubscriber>>,
-    client_cpu_tracker: ClientCpuTracker,
     // buck_log_dir and command_report_path are used to write the command report.
     // Ensuring a command report is always written would require either simplifying
     // how the isolation dir is determined, or writing to a different path.
@@ -475,6 +505,8 @@ pub struct EventsCtx {
     // Internal commands triggered by other commands should not log an invocation record.
     pub log_invocation_record: bool,
     pub daemon_pid: Option<i64>,
+    #[cfg(target_os = "macos")]
+    daemon_exit_monitor: Option<crate::subscribers::oom_macos::DaemonExitMonitor>,
     // The daemon process's cgroup path as read from /proc/{pid}/cgroup by the client. Unlike the
     // `daemon_cgroup_path` the daemon reports about itself, this is available even when the daemon
     // isn't running with resource control.
@@ -497,11 +529,12 @@ impl EventsCtx {
         Self {
             subscribers,
             recorder: recorder.map(Box::new),
-            client_cpu_tracker: ClientCpuTracker::new(),
             buck_log_dir: None,
             command_report_path: None,
             log_invocation_record: true,
             daemon_pid: None,
+            #[cfg(target_os = "macos")]
+            daemon_exit_monitor: None,
             cgroup_path_of_buck2_daemon: None,
             daemon_start_instant: None,
             used_superconsole: false,
@@ -509,9 +542,24 @@ impl EventsCtx {
         }
     }
 
+    /// Starts watching for the daemon's exit, which `daemon_oom_reason` reads the cause of. To
+    /// be called while the daemon is known to be alive, before it is sent a command.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn monitor_daemon_exit(&mut self, pid: i64) {
+        // An in-process daemon exits with this client, which is then not there to ask why.
+        if pid == i64::from(std::process::id()) {
+            return;
+        }
+        self.daemon_exit_monitor = crate::subscribers::oom_macos::DaemonExitMonitor::try_new(pid)
+            .inspect_err(|error| {
+                tracing::debug!("Failed to monitor daemon PID {pid} for OOM: {error}");
+            })
+            .ok();
+    }
+
     /// Describes why the daemon is believed to have been OOM-killed, if it was.
     ///
-    /// The evidence is read from `dmesg`, so this never reports anything off Linux.
+    /// The evidence is read from `dmesg`.
     #[cfg(target_os = "linux")]
     pub(crate) async fn daemon_oom_reason(&self) -> buck2_error::Result<Option<String>> {
         let Some(pid) = self.daemon_pid else {
@@ -526,9 +574,33 @@ impl EventsCtx {
         Ok(evidence.map(|evidence| evidence.to_string()))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// The evidence is the kernel's account of the daemon's exit.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn daemon_oom_reason(&self) -> buck2_error::Result<Option<String>> {
+        let Some(monitor) = &self.daemon_exit_monitor else {
+            return Ok(None);
+        };
+        Ok(monitor.oom_reason().await)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(crate) async fn daemon_oom_reason(&self) -> buck2_error::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether the daemon was killed with `SIGKILL` and nothing more is known about why. Only
+    /// macOS tells.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn daemon_was_sigkilled(&self) -> bool {
+        match &self.daemon_exit_monitor {
+            Some(monitor) => monitor.was_sigkilled().await,
+            None => false,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) async fn daemon_was_sigkilled(&self) -> bool {
+        false
     }
 
     async fn handle_tailer_stderr(&mut self, stderr: &[u8]) -> buck2_error::Result<()> {
@@ -590,34 +662,18 @@ impl EventsCtx {
     ) -> buck2_error::Result<()> {
         let events = events
             .into_iter()
-            .map(|mut event| {
-                let timestamp = event.timestamp();
-                if let buck2_data::buck_event::Data::Instant(instant_event) = event.data_mut() {
+            .map(|event| {
+                if let buck2_data::buck_event::Data::Instant(instant_event) = event.data() {
                     if let RestartState::Watching(restarter) = &mut self.restart_state
                         && let Some(data) = &instant_event.data
                     {
                         restarter.handle_event(data);
                     }
-                    match &mut instant_event.data {
-                        Some(buck2_data::instant_event::Data::Snapshot(snapshot)) => {
-                            let now = SystemTime::now();
-                            // `None` on overflow.
-                            let this_event_client_delay_ms = match now.duration_since(timestamp) {
-                                Ok(duration) => i64::try_from(duration.as_millis()).ok(),
-                                Err(e) => i64::try_from(e.duration().as_millis())
-                                    .ok()
-                                    .and_then(|x| x.checked_neg()),
-                            };
-                            snapshot.this_event_client_delay_ms = this_event_client_delay_ms;
-
-                            snapshot.client_cpu_percents =
-                                self.client_cpu_tracker.tick_cpu_time_percents();
-                        }
-                        Some(buck2_data::instant_event::Data::DaemonShutdown(msg)) => {
-                            *shutdown = Some(msg.clone());
-                        }
-                        _ => {}
-                    };
+                    if let Some(buck2_data::instant_event::Data::DaemonShutdown(msg)) =
+                        &instant_event.data
+                    {
+                        *shutdown = Some(msg.clone());
+                    }
                 }
                 Arc::new(event)
             })
@@ -959,6 +1015,7 @@ mod tests {
         let shutdown = buck2_data::DaemonShutdown {
             reason: "killed".to_owned(),
             callers: Vec::new(),
+            error_tag: None,
         };
         let reported = buck2_error!(ErrorTag::TestOnly, "the forkserver is gone");
         let corrupted = buck2_data::StructuredError {
@@ -975,9 +1032,19 @@ mod tests {
             "{error:?}"
         );
 
-        let error = interrupted_after(vec![shutdown.into()]);
+        let error = interrupted_after(vec![shutdown.clone().into()]);
         assert!(
             error.has_tag(ErrorTag::InterruptedByDaemonShutdown),
+            "{error:?}"
+        );
+
+        let idle = buck2_data::DaemonShutdown {
+            error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
+            ..shutdown
+        };
+        let error = interrupted_after(vec![idle.into()]);
+        assert!(
+            error.has_tag(ErrorTag::DaemonInactivityTimeout),
             "{error:?}"
         );
     }
