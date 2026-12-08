@@ -15,9 +15,21 @@
  * limitations under the License.
  */
 
-use quote::quote;
+use std::collections::HashMap;
 
+use quote::ToTokens;
+use quote::quote;
+use syn::spanned::Spanned;
+
+use crate::constructor::constructor_module;
+use crate::constructor::take_constructor;
+use crate::membership::memberships_impl;
+use crate::membership::take_memberships;
+use crate::typed_behaviour::Typing;
+use crate::typed_behaviour::always_hashes_impl;
+use crate::typed_behaviour::derive_from_typed;
 use crate::v_lifetime::find_v_lifetime;
+use crate::vtable::is_self_get;
 use crate::vtable::vtable_has_field_name;
 
 pub(crate) fn derive_starlark_value(
@@ -38,6 +50,14 @@ struct StarlarkValueAttrs {
     typ: Option<syn::Expr>,
     vtable: VtableMode,
     alloc: AllocMode,
+    /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr`,
+    /// `StarlarkTypeExprStable` and `UnionPayload` impls. A container does: its Rust type is
+    /// generic over the item type and is the `StarlarkType` at one instantiation only.
+    type_expr_by_hand: bool,
+    /// `methods = path`: the `#[starlark_module]` function whose members are the type's
+    /// methods and attributes. `methods = [path, path]` for a type that has the members of two
+    /// modules.
+    methods: Vec<syn::Path>,
 }
 
 /// How the representation is allocated, which decides the `AllocRepresentation` and
@@ -116,6 +136,8 @@ impl syn::parse::Parse for StarlarkValueAttrs {
             typ,
             vtable: VtableMode::Default,
             alloc: AllocMode::Default,
+            type_expr_by_hand: false,
+            methods: Vec::new(),
         };
 
         loop {
@@ -137,6 +159,25 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                 attrs.set_alloc_mode(&name, AllocMode::ComplexNoFreeze)?;
             } else if name == "frozen_vtable" {
                 attrs.set_vtable_mode(&name, VtableMode::Frozen)?;
+            } else if name == "methods" {
+                input.parse::<syn::Token![=]>()?;
+                if !attrs.methods.is_empty() {
+                    return Err(syn::Error::new_spanned(name, "`methods` is given twice"));
+                }
+                if input.peek(syn::token::Bracket) {
+                    let list;
+                    syn::bracketed!(list in input);
+                    let modules = list.parse_terminated(syn::Path::parse, syn::Token![,])?;
+                    if modules.len() != 2 {
+                        return Err(syn::Error::new_spanned(
+                            name,
+                            "`methods = [..]` names two modules; a single one is named without brackets",
+                        ));
+                    }
+                    attrs.methods = modules.into_iter().collect();
+                } else {
+                    attrs.methods = vec![input.parse::<syn::Path>()?];
+                }
             } else if name == "alloc" {
                 input.parse::<syn::Token![=]>()?;
                 let kind = input.parse::<syn::Ident>()?;
@@ -155,10 +196,17 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                     ));
                 };
                 attrs.set_alloc_mode(&name, mode)?;
+            } else if name == "type_expr" {
+                input.parse::<syn::Token![=]>()?;
+                let kind = input.parse::<syn::Ident>()?;
+                if kind != "by_hand" {
+                    return Err(syn::Error::new_spanned(kind, "`type_expr` is `by_hand`"));
+                }
+                attrs.type_expr_by_hand = true;
             } else {
                 return Err(syn::Error::new_spanned(
                     name,
-                    "unknown attribute, allowed attributes are `skip_vtable`, `no_freeze`, `frozen_vtable`, `alloc = ...`",
+                    "unknown attribute, allowed attributes are `skip_vtable`, `no_freeze`, `frozen_vtable`, `alloc = ...`, `methods = ...`, `type_expr = by_hand`",
                 ));
             }
         }
@@ -177,11 +225,24 @@ enum ImplOf {
     Type,
 }
 
+/// What the methods of a block that are written with typed signatures say to the typechecker, by
+/// the name of the method.
+type TypedMethods = HashMap<String, Typing>;
+
 struct ImplStarlarkValue {
     input: syn::ItemImpl,
     impl_of: ImplOf,
     lifetime_param: syn::Lifetime,
     attrs: StarlarkValueAttrs,
+}
+
+/// The `type Get` or the `fn get` of a block: the items of the type as a type expression.
+fn is_get_item(item: &syn::ImplItem) -> bool {
+    match item {
+        syn::ImplItem::Type(t) => t.ident == "Get",
+        syn::ImplItem::Fn(f) => f.sig.ident == "get",
+        _ => false,
+    }
 }
 
 /// An item of an `impl StarlarkValue` block that stays on the representation. Everything else
@@ -191,7 +252,7 @@ fn is_representation_item(item: &syn::ImplItem) -> bool {
         syn::ImplItem::Type(t) => t.ident == "Type",
         syn::ImplItem::Fn(f) => matches!(
             f.sig.ident.to_string().as_str(),
-            "provide" | "type_matches_value" | "is_special" | "with_type"
+            "type_matches_value" | "as_type_compiled_dyn" | "is_special" | "get_typed"
         ),
         _ => false,
     }
@@ -270,21 +331,28 @@ impl ImplStarlarkValue {
         if self.has_fn("get_type_starlark_repr") {
             return Ok(None);
         }
+        let nominal = self.nominal_ty();
+        Ok(Some(syn::parse_quote! {
+            fn get_type_starlark_repr() -> starlark::typing::Ty {
+                #nominal
+            }
+        }))
+    }
+
+    /// The nominal type as a `Ty`, named through the representation (for a view, through its
+    /// canonical representation, which `#[derive(StarlarkRepresentations)]` picks).
+    fn nominal_ty(&self) -> syn::Expr {
         let lt = &self.lifetime_param;
-        Ok(Some(match self.impl_of {
+        match self.impl_of {
             ImplOf::Value => syn::parse_quote! {
-                fn get_type_starlark_repr() -> starlark::typing::Ty {
-                    starlark::typing::Ty::starlark_value::<Self>()
-                }
+                starlark::typing::Ty::starlark_value::<Self>()
             },
             ImplOf::Type => syn::parse_quote! {
-                fn get_type_starlark_repr() -> starlark::typing::Ty {
-                    starlark::typing::Ty::starlark_value::<
-                        <Self as starlark::__derive_refs::ViewOfRepresentations<#lt>>::Canonical,
-                    >()
-                }
+                starlark::typing::Ty::starlark_value::<
+                    <Self as starlark::__derive_refs::ViewOfRepresentations<#lt>>::Canonical,
+                >()
             },
-        }))
+        }
     }
 
     /// A view is its own handle, so it is a union payload as itself.
@@ -307,25 +375,26 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// `type Get` and `fn get`: the handle a value of the type is read through. A type whose
-    /// representations are not a derived view writes its own.
-    fn get_items(&self) -> syn::Result<Vec<syn::ImplItem>> {
+    /// Whether the block writes the type's `Get` and `get` itself, as a type does whose
+    /// representations are not a derived view.
+    fn writes_get(&self) -> bool {
+        self.input.items.iter().any(is_get_item)
+    }
+
+    /// `type Get` and `fn get` for a block that does not write them: the handle a value of
+    /// the type is read through.
+    ///
+    /// `get` is `#[inline(always)]` as every step of a conversion is; `unpack_then` in
+    /// `starlark` says why.
+    fn default_get_items(&self) -> Vec<syn::ImplItem> {
         let lt = &self.lifetime_param;
-        let written = self.input.items.iter().any(|item| match item {
-            syn::ImplItem::Type(t) => t.ident == "Get",
-            syn::ImplItem::Fn(f) => f.sig.ident == "get",
-            _ => false,
-        });
-        if written {
-            return Ok(Vec::new());
-        }
-        let items: Vec<syn::ImplItem> = match self.impl_of {
+        match self.impl_of {
             ImplOf::Value => vec![
                 syn::parse_quote! {
                     type Get = starlark::values::ValueTyped<#lt, Self>;
                 },
                 syn::parse_quote! {
-                    #[inline]
+                    #[inline(always)]
                     fn get(value: starlark::values::Value<#lt>) -> Option<Self::Get> {
                         starlark::values::ValueTyped::new(value)
                     }
@@ -336,14 +405,174 @@ impl ImplStarlarkValue {
                     type Get = Self;
                 },
                 syn::parse_quote! {
-                    #[inline]
+                    #[inline(always)]
                     fn get(value: starlark::values::Value<#lt>) -> Option<Self::Get> {
                         <Self as starlark::__derive_refs::ViewOfRepresentations<#lt>>::from_value(value)
                     }
                 },
             ],
+        }
+    }
+
+    /// The type as a type expression: the `StarlarkTypeExpr` and `StarlarkTypeExprStable`
+    /// impls that `StarlarkType` has as its supertraits. `Get` and `get` are `get_items`, the
+    /// block's own or the default; the `Ty` is the type's.
+    fn type_expr_impl(
+        &self,
+        get_items: Vec<syn::ImplItem>,
+    ) -> syn::Result<proc_macro2::TokenStream> {
+        if self.attrs.type_expr_by_hand {
+            return match get_items.first() {
+                None => Ok(quote! {}),
+                Some(item) => Err(syn::Error::new_spanned(
+                    item,
+                    "with `type_expr = by_hand` the type's `Get` and `get` are in the \
+                     `StarlarkTypeExpr` impl it writes",
+                )),
+            };
+        }
+        let lt = &self.lifetime_param;
+        let (impl_generics, _, where_clause) = self.input.generics.split_for_impl();
+        let self_ty = &self.input.self_ty;
+        let get_items = if get_items.is_empty() {
+            self.default_get_items()
+        } else {
+            get_items
         };
-        Ok(items)
+        Ok(quote! {
+            impl #impl_generics starlark::values::StarlarkTypeExpr<#lt> for #self_ty
+            #where_clause
+            {
+                #( #get_items )*
+
+                #[inline]
+                fn starlark_type_repr() -> starlark::typing::Ty {
+                    <Self as starlark::values::StarlarkType<#lt>>::get_type_starlark_repr()
+                }
+            }
+
+            impl #impl_generics starlark::values::StarlarkTypeExprStable<#lt> for #self_ty
+            #where_clause
+            {
+            }
+        })
+    }
+
+    /// `module` is a `#[starlark_module]` function; that macro declares, next to it, statics
+    /// named after it. This is the path of one of them.
+    fn module_static(module: &syn::Path, suffix: &str) -> syn::Path {
+        let mut path = module.clone();
+        let last = path.segments.last_mut().expect("a path has a segment");
+        last.ident = quote::format_ident!(
+            "{}_{}",
+            last.ident.to_string().to_uppercase(),
+            suffix,
+            span = last.ident.span()
+        );
+        path
+    }
+
+    /// For `methods = ..`: the table of the type's members as its `MEMBERS`. Also the item that
+    /// goes before the block, which a type with two modules has: the table of both.
+    fn methods(&self) -> (proc_macro2::TokenStream, Vec<syn::ImplItem>) {
+        let (before, members): (proc_macro2::TokenStream, syn::Path) = match self
+            .attrs
+            .methods
+            .as_slice()
+        {
+            [] => return (proc_macro2::TokenStream::new(), Vec::new()),
+            [module] => (
+                proc_macro2::TokenStream::new(),
+                Self::module_static(module, "MEMBERS"),
+            ),
+            modules => {
+                let (first, second) = (&modules[0], &modules[1]);
+                // The static needs a name that no other block of the module has.
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(
+                    &self.input.self_ty.to_token_stream().to_string(),
+                    &mut hasher,
+                );
+                let unique = std::hash::Hasher::finish(&hasher);
+                let members = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", unique);
+                let (first_members, second_members) = (
+                    Self::module_static(first, "MEMBERS"),
+                    Self::module_static(second, "MEMBERS"),
+                );
+                let (first_slots, second_slots) = (
+                    Self::module_static(first, "SLOTS"),
+                    Self::module_static(second, "SLOTS"),
+                );
+                (
+                    quote! {
+                        static #members: starlark::environment::MemberTable<
+                            [starlark::environment::Member;
+                                starlark::environment::concat_slots(#first_slots, #second_slots)],
+                        > = starlark::environment::MemberTable::concat(
+                            &#first_members,
+                            &#second_members,
+                        );
+                    },
+                    syn::parse_quote! { #members },
+                )
+            }
+        };
+        (
+            before,
+            vec![syn::parse_quote! {
+                const MEMBERS: std::option::Option<starlark::environment::MemberTableRef> =
+                    std::option::Option::Some(starlark::environment::MemberTableRef::new(&#members));
+            }],
+        )
+    }
+
+    /// What goes before the block to declare the type's symbol. With a `constructor` that is
+    /// the module of globals that holds it; without one the symbol is an object that is only
+    /// the type. A block that is generic over a type declares none, because a symbol is
+    /// registered for one type.
+    fn type_symbol(
+        &self,
+        constructor: Option<&syn::ImplItemFn>,
+    ) -> syn::Result<proc_macro2::TokenStream> {
+        if self.generics_shape() == GenericsShape::Other {
+            if let Some(constructor) = constructor {
+                return Err(syn::Error::new_spanned(
+                    &constructor.sig.ident,
+                    "a block that is generic over a type cannot have a constructor",
+                ));
+            }
+            return Ok(proc_macro2::TokenStream::new());
+        }
+        let lt = &self.lifetime_param;
+        let ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
+        // A representation names its type already.
+        let names_itself = (self.impl_of == ImplOf::Type).then(|| {
+            quote! {
+                impl starlark::values::starlark_value_as_type::NamesStarlarkType for #ty {
+                    type Type = Self;
+                }
+            }
+        });
+        let Some(constructor) = constructor else {
+            return Ok(quote! {
+                #names_itself
+
+                starlark::type_symbol!(#ty);
+            });
+        };
+        let (module, module_name) = constructor_module(constructor, &self.input.self_ty, &ty, lt)?;
+        let name = constructor.sig.ident.to_string();
+        let name = name.strip_prefix("r#").unwrap_or(&name);
+        Ok(quote! {
+            #names_itself
+
+            #module
+
+            impl starlark::environment::HasTypeSymbol for #ty {
+                const TYPE_SYMBOL: starlark::environment::TypeSymbol =
+                    starlark::environment::TypeSymbol::constructor(#name, #module_name);
+            }
+        })
     }
 
     fn get_type_value_static(&self) -> syn::Result<syn::ImplItem> {
@@ -365,6 +594,22 @@ impl ImplStarlarkValue {
                 flags.push(syn::parse_quote! {
                     const #has_name: bool = true;
                 });
+            }
+        }
+        // The vtable entries of `repr` and `str` read these two flags to choose between the
+        // method and the representation's `Display`, and a macro may define either method.
+        if self.has_macro_item() {
+            for name in ["collect_repr", "collect_str"] {
+                let written = fixed_trait
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, syn::ImplItem::Fn(f) if f.sig.ident == name));
+                if !written {
+                    let has_name = vtable_has_field_name(&quote::format_ident!("{}", name));
+                    flags.push(syn::parse_quote! {
+                        const #has_name: bool = true;
+                    });
+                }
             }
         }
         Ok(flags)
@@ -403,94 +648,178 @@ impl ImplStarlarkValue {
             .any(|item| matches!(item, syn::ImplItem::Macro(_)))
     }
 
-    fn bin_op_arm(&self, bin_op: &str, impl_name: &str) -> Option<syn::Arm> {
+    /// The arm of `bin_op_signatures` or `rbin_op_signatures` for an operator, if the block has
+    /// its method: what the method's types say if it is written with them, any operand and an
+    /// unknown result if it is not.
+    fn operator_arm(
+        &self,
+        bin_op: &str,
+        impl_name: &str,
+        typed: &TypedMethods,
+    ) -> Option<syn::Arm> {
         let bin_op = syn::Ident::new(bin_op, proc_macro2::Span::call_site());
-        if self.has_fn(impl_name) || (impl_name == "bit_or" && self.has_fn("eval_type")) {
-            Some(syn::parse_quote! {
-                starlark::typing::TypingBinOp::#bin_op => {
-                    Some(starlark::typing::Ty::any())
-                }
-            })
-        } else {
-            None
+        let any: syn::Expr = syn::parse_quote! { starlark::typing::OperatorSignature::any() };
+        // A type that is evaluated as a type has `|` with another type, whatever its own
+        // `bit_or` takes.
+        let type_union = impl_name == "bit_or" && self.has_fn("eval_type");
+        let mut signatures: Vec<syn::Expr> = Vec::new();
+        match typed.get(impl_name) {
+            Some(Typing::Operator { operand, result }) => {
+                signatures.push(syn::parse_quote! {
+                    starlark::__derive_refs::behaviour::operator_signature::<#operand, #result>()
+                });
+                signatures.extend(type_union.then_some(any));
+            }
+            Some(Typing::Compare { operand }) => signatures.push(syn::parse_quote! {
+                starlark::__derive_refs::behaviour::compare_signature::<#operand>()
+            }),
+            Some(Typing::IsIn { operand }) => signatures.push(syn::parse_quote! {
+                starlark::__derive_refs::behaviour::is_in_signature::<#operand>()
+            }),
+            Some(Typing::UnaryOperator { .. }) => {}
+            None if self.has_fn(impl_name) || type_union => signatures.push(any),
+            None => {}
         }
+        if signatures.is_empty() {
+            return None;
+        }
+        Some(syn::parse_quote! {
+            starlark::typing::TypingBinOp::#bin_op => {
+                std::vec::Vec::from([#( #signatures ),*])
+            }
+        })
     }
 
-    fn bin_op_ty_impl(&self) -> syn::Result<Option<syn::ImplItem>> {
-        let arms = [
-            self.bin_op_arm("Add", "add"),
-            self.bin_op_arm("Sub", "sub"),
-            self.bin_op_arm("Mul", "mul"),
-            self.bin_op_arm("Div", "div"),
-            self.bin_op_arm("FloorDiv", "floor_div"),
-            self.bin_op_arm("Percent", "percent"),
-            self.bin_op_arm("In", "is_in"),
-            self.bin_op_arm("BitOr", "bit_or"),
-            self.bin_op_arm("BitAnd", "bit_and"),
-            self.bin_op_arm("BitXor", "bit_xor"),
-            self.bin_op_arm("Less", "compare"),
-            self.bin_op_arm("LeftShift", "left_shift"),
-            self.bin_op_arm("RightShift", "right_shift"),
-        ];
+    /// `fn bin_op_signatures()` or `fn rbin_op_signatures()` from the arms of the operators
+    /// the block has; nothing, which leaves the trait's default, if it has none.
+    ///
+    /// `every_operator` says that `arms` has an entry for every `TypingBinOp`.
+    fn operator_signatures(
+        name: &str,
+        arms: Vec<Option<syn::Arm>>,
+        every_operator: bool,
+    ) -> Option<syn::ImplItem> {
         if arms.iter().all(Option::is_none) {
-            // Use default implementation.
-            return Ok(None);
+            return None;
         }
-        let default_arm: Option<syn::Arm> = if arms.iter().all(Option::is_some) {
+        let name = syn::Ident::new(name, proc_macro2::Span::call_site());
+        let default_arm: Option<syn::Arm> = if every_operator && arms.iter().all(Option::is_some) {
             None
         } else {
             Some(syn::parse_quote! {
-                _ => { None }
+                _ => { Vec::new() }
             })
         };
         let arms = arms.into_iter().flatten();
-        Ok(Some(syn::parse_quote! {
-            fn bin_op_ty(op: starlark::typing::TypingBinOp, _rhs: &starlark::typing::TyBasic) -> Option<starlark::typing::Ty> {
+        Some(syn::parse_quote! {
+            fn #name(op: starlark::typing::TypingBinOp) -> Vec<starlark::typing::OperatorSignature> {
                 match op {
                     #( #arms )*
                     #default_arm
                 }
             }
-        }))
+        })
     }
 
-    fn rbin_op_ty_impl(&self) -> syn::Result<Option<syn::ImplItem>> {
-        let arms = [
-            self.bin_op_arm("Add", "radd"),
-            self.bin_op_arm("Mul", "rmul"),
-        ];
-        if arms.iter().all(Option::is_none) {
-            // Use default implementation.
-            return Ok(None);
+    /// `fn bin_op_signatures()`, unless the block writes it.
+    fn bin_op_signatures(&self, typed: &TypedMethods) -> Option<syn::ImplItem> {
+        if self.has_fn("bin_op_signatures") {
+            return None;
         }
-        Ok(Some(syn::parse_quote! {
-            fn rbin_op_ty(_lhs: &starlark::typing::TyBasic, op: starlark::typing::TypingBinOp) -> Option<starlark::typing::Ty> {
+        Self::operator_signatures(
+            "bin_op_signatures",
+            vec![
+                self.operator_arm("Add", "add", typed),
+                self.operator_arm("Sub", "sub", typed),
+                self.operator_arm("Mul", "mul", typed),
+                self.operator_arm("Div", "div", typed),
+                self.operator_arm("FloorDiv", "floor_div", typed),
+                self.operator_arm("Percent", "percent", typed),
+                self.operator_arm("In", "is_in", typed),
+                self.operator_arm("BitOr", "bit_or", typed),
+                self.operator_arm("BitAnd", "bit_and", typed),
+                self.operator_arm("BitXor", "bit_xor", typed),
+                self.operator_arm("Less", "compare", typed),
+                self.operator_arm("LeftShift", "left_shift", typed),
+                self.operator_arm("RightShift", "right_shift", typed),
+            ],
+            true,
+        )
+    }
+
+    /// `fn rbin_op_signatures()`, unless the block writes it.
+    fn rbin_op_signatures(&self, typed: &TypedMethods) -> Option<syn::ImplItem> {
+        if self.has_fn("rbin_op_signatures") {
+            return None;
+        }
+        Self::operator_signatures(
+            "rbin_op_signatures",
+            vec![
+                self.operator_arm("Add", "radd", typed),
+                self.operator_arm("Mul", "rmul", typed),
+            ],
+            false,
+        )
+    }
+
+    /// `fn un_op_result()`, unless the block writes it: for each unary operator the block has,
+    /// the type of its result if it is written with one, the type itself if it is not.
+    fn un_op_result(&self, typed: &TypedMethods) -> Option<syn::ImplItem> {
+        if self.has_fn("un_op_result") {
+            return None;
+        }
+        let nominal = self.nominal_ty();
+        let arms: Vec<syn::Arm> = [("Plus", "plus"), ("Minus", "minus"), ("BitNot", "bit_not")]
+            .into_iter()
+            .filter(|(_, impl_name)| self.has_fn(impl_name))
+            .map(|(un_op, impl_name)| {
+                let un_op = syn::Ident::new(un_op, proc_macro2::Span::call_site());
+                let result: syn::Expr = match typed.get(impl_name) {
+                    Some(Typing::UnaryOperator { result }) => syn::parse_quote! {
+                        starlark::__derive_refs::behaviour::unary_operator_result::<#result>()
+                    },
+                    _ => nominal.clone(),
+                };
+                syn::parse_quote! {
+                    starlark::typing::TypingUnOp::#un_op => Some(#result),
+                }
+            })
+            .collect();
+        if arms.is_empty() {
+            return None;
+        }
+        let default_arm: Option<syn::Arm> = (arms.len() != 3).then(|| {
+            syn::parse_quote! {
+                _ => None,
+            }
+        });
+        Some(syn::parse_quote! {
+            fn un_op_result(op: starlark::typing::TypingUnOp) -> Option<starlark::typing::Ty> {
                 match op {
                     #( #arms )*
-                    _ => {
-                        None
-                    }
+                    #default_arm
                 }
             }
-        }))
+        })
     }
 
-    /// Generate `fn bin_op_ty()`.
-    fn bin_op_ty(&self) -> syn::Result<Option<syn::ImplItem>> {
-        if self.has_fn("bin_op_ty") {
-            Ok(None)
-        } else {
-            self.bin_op_ty_impl()
+    /// `fn at_signature()`, unless the block writes it: for an `at` written with types, what
+    /// they say; for one written as the trait declares it, any index and an unknown result.
+    fn at_signature(&self, typed: &TypedMethods) -> Option<syn::ImplItem> {
+        if self.has_fn("at_signature") || !self.has_fn("at") {
+            return None;
         }
-    }
-
-    /// Generate `fn rbin_op_ty()`.
-    fn rbin_op_ty(&self) -> syn::Result<Option<syn::ImplItem>> {
-        if self.has_fn("rbin_op_ty") {
-            Ok(None)
-        } else {
-            self.rbin_op_ty_impl()
-        }
+        let signature: syn::Expr = match typed.get("at") {
+            Some(Typing::Operator { operand, result }) => syn::parse_quote! {
+                starlark::__derive_refs::behaviour::operator_signature::<#operand, #result>()
+            },
+            _ => syn::parse_quote! { starlark::typing::OperatorSignature::any() },
+        };
+        Some(syn::parse_quote! {
+            fn at_signature() -> Option<starlark::typing::OperatorSignature> {
+                Some(#signature)
+            }
+        })
     }
 
     /// `fn attr_ty()`.
@@ -525,8 +854,8 @@ impl ImplStarlarkValue {
             ));
         }
         Ok(Some(syn::parse2(quote! {
-            fn bit_or(&self, other: starlark::values::Value<'v>, heap: starlark::values::Heap<'v>) -> starlark::Result<starlark::values::Value<'v>> {
-                starlark::values::typing::macro_refs::starlark_value_bit_or_for_type(self, other, heap)
+            fn bit_or(this: Self::Get, other: starlark::values::Value<'v>, heap: starlark::values::Heap<'v>) -> starlark::Result<starlark::values::Value<'v>> {
+                starlark::values::typing::macro_refs::starlark_value_bit_or_for_type::<Self>(this, other, heap)
             }
         })?))
     }
@@ -739,9 +1068,57 @@ impl ImplStarlarkValue {
 }
 
 impl ImplStarlarkValue {
-    /// The `impl StarlarkType` for `self_ty`: `items` plus the generated members.
-    fn type_impl(&self, items: Vec<syn::ImplItem>) -> syn::Result<syn::ItemImpl> {
+    /// The `impl StarlarkType` for `self_ty`: `items`, a method written with a typed signature
+    /// replaced by the trait's method derived from it, plus the generated members. Next to it,
+    /// what the typed methods say about the type.
+    fn type_impl(&self, items: Vec<syn::ImplItem>) -> syn::Result<proc_macro2::TokenStream> {
         let lt = &self.lifetime_param;
+        let (get_items, mut items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
+            items.into_iter().partition(is_get_item);
+        let type_expr_impl = self.type_expr_impl(get_items)?;
+        let constructor = take_constructor(&mut items)?;
+        let symbol = self.type_symbol(constructor.as_ref())?;
+        let memberships = take_memberships(&mut items)?;
+        let mut always_hashes = None;
+        let mut typed = TypedMethods::new();
+        for item in &mut items {
+            if let syn::ImplItem::Fn(f) = item {
+                if let Some(derived) = derive_from_typed(f, lt)? {
+                    *f = derived.method;
+                    if let Some(typing) = derived.typing {
+                        typed.insert(f.sig.ident.to_string(), typing);
+                    }
+                    // A view's method is inlined into each representation's vtable entry (see
+                    // below), and for a derived comparison the hint is not enough: converting
+                    // the operand makes it look larger than it is once the receiver's variant
+                    // is known. Left to the hint, the list view's `compare` stays out of line
+                    // and dispatches on the variant when it runs: 3.6% more instructions on
+                    // `xs < ys`, with the `starlark` crate built as one codegen unit.
+                    //
+                    // `at`, `is_in` and `length` are forced with them. The hint is enough for
+                    // the list and tuple views, and leaves the enum type view's `at` out of
+                    // line: 1.8% more instructions on `Enum[i]`.
+                    //
+                    // An operator is left to the hint. Forced, the conversion goes into each
+                    // entry and the body, which allocates and is not small, stays behind one
+                    // more call: 2.5% more instructions on `xs * 3`.
+                    if self.impl_of == ImplOf::Type
+                        && derived.small
+                        && !f.attrs.iter().any(|a| a.path().is_ident("inline"))
+                    {
+                        f.attrs.push(syn::parse_quote! { #[inline(always)] });
+                    }
+                    if derived.always_hashes {
+                        always_hashes = Some(always_hashes_impl(&self.input, lt));
+                    }
+                }
+            }
+        }
+        for item in &mut items {
+            if let syn::ImplItem::Fn(f) = item {
+                self.bind_receiver(f)?;
+            }
+        }
         let mut type_impl = self.input.clone();
         if self.impl_of == ImplOf::Value {
             let (_, for_token) = type_impl.trait_.take().expect("checked to be a trait impl");
@@ -755,69 +1132,141 @@ impl ImplStarlarkValue {
             0..0,
             [self.const_type()?, self.get_type_value_static()?]
                 .into_iter()
-                .chain(self.get_items()?)
+                .chain(self.methods().1)
                 .chain(self.get_type_starlark_repr()?)
                 .chain(self.attr_ty()?)
                 .chain(self.bit_or()?)
-                .chain(self.bin_op_ty()?)
-                .chain(self.rbin_op_ty()?),
+                .chain(self.bin_op_signatures(&typed))
+                .chain(self.rbin_op_signatures(&typed))
+                .chain(self.un_op_result(&typed))
+                .chain(self.at_signature(&typed)),
         );
         let has_fn_flags = self.has_fn_flags(&type_impl)?;
         type_impl.items.extend(has_fn_flags);
-        if self.impl_of == ImplOf::Type {
-            // A view's methods are the bodies of each representation's vtable entries, which
-            // build the view with a constant variant; inlined there, the dispatch on the variant
-            // folds away and the code is what one `impl` per representation would have been.
-            for item in &mut type_impl.items {
-                if let syn::ImplItem::Fn(f) = item {
-                    if !f.attrs.iter().any(|a| a.path().is_ident("inline")) {
-                        f.attrs.push(syn::parse_quote! { #[inline] });
-                    }
+        // A method is the body of a vtable entry and is hinted into it. For a view, each
+        // representation's entry builds the view with a constant variant; inlined there, the
+        // dispatch on the variant folds away and the code is what one `impl` per representation
+        // would have been. For a type that is its own representation the entry is the method's
+        // one caller, and left out of line it is a frame around a call wherever the result
+        // comes back through memory: 7 instructions on `x in range(..)`.
+        for item in &mut type_impl.items {
+            if let syn::ImplItem::Fn(f) = item {
+                if !f.attrs.iter().any(|a| a.path().is_ident("inline")) {
+                    f.attrs.push(syn::parse_quote! { #[inline] });
                 }
             }
         }
-        Ok(type_impl)
+        let memberships = memberships_impl(&memberships, &self.input, lt);
+        let before = self.methods().0;
+        Ok(quote! {
+            #before
+
+            #symbol
+
+            #type_impl
+
+            #type_expr_impl
+
+            #always_hashes
+
+            #memberships
+        })
     }
 
-    /// `with_type` for a representation whose `Type` is a view that
-    /// `#[derive(StarlarkRepresentations)]` wrote.
-    fn with_type_via_from(&self) -> syn::ImplItem {
+    /// `get_typed` for a representation whose `Type` is a view that
+    /// `#[derive(StarlarkRepresentations)]` wrote: the view of this representation.
+    fn get_typed_via_from(&self) -> syn::ImplItem {
         let lt = &self.lifetime_param;
         syn::parse_quote! {
             #[inline]
-            fn with_type<StarlarkWithTypeResult>(
+            fn get_typed(
                 this: starlark::values::ValueTyped<#lt, Self>,
-                f: impl FnOnce(&Self::Type) -> StarlarkWithTypeResult,
-            ) -> StarlarkWithTypeResult {
-                f(&<Self::Type as std::convert::From<starlark::values::ValueTyped<#lt, Self>>>::from(this))
+            ) -> <Self::Type as starlark::values::StarlarkTypeExpr<#lt>>::Get {
+                <Self::Type as std::convert::From<starlark::values::ValueTyped<#lt, Self>>>::from(this)
             }
         }
     }
 
-    /// `with_type` and `with_type_at` for a representation that is its own type.
-    fn with_type_identity(&self) -> [syn::ImplItem; 2] {
+    /// `get_typed` for a representation that is its own type: the handle to the
+    /// representation is the type's `Get`. A block that writes a `Get` of its own writes
+    /// `get_typed` as well.
+    fn get_typed_identity(&self) -> syn::Result<Option<syn::ImplItem>> {
+        if self.writes_get() {
+            return Ok(None);
+        }
         let lt = &self.lifetime_param;
-        [
-            syn::parse_quote! {
-                #[inline]
-                fn with_type<StarlarkWithTypeResult>(
-                    this: starlark::values::ValueTyped<#lt, Self>,
-                    f: impl FnOnce(&Self::Type) -> StarlarkWithTypeResult,
-                ) -> StarlarkWithTypeResult {
-                    f(this.as_ref())
+        Ok(Some(syn::parse_quote! {
+            #[inline]
+            fn get_typed(
+                this: starlark::values::ValueTyped<#lt, Self>,
+            ) -> <Self::Type as starlark::values::StarlarkTypeExpr<#lt>>::Get {
+                this
+            }
+        }))
+    }
+
+    /// A method of the block as the method of `StarlarkType`, which takes the type's `Get`.
+    ///
+    /// The method's first parameter is its receiver. It is named `this` and declared with any
+    /// type that converts from the type; the body runs with it bound from the `Get`. A
+    /// receiver declared `Self::Get` is the trait's own, and the method stays as written.
+    fn bind_receiver(&self, f: &mut syn::ImplItemFn) -> syn::Result<()> {
+        if WITHOUT_RECEIVER.iter().any(|name| f.sig.ident == name) {
+            return Ok(());
+        }
+        let (binding, this): (syn::Stmt, syn::Ident) = match f.sig.inputs.first() {
+            Some(syn::FnArg::Typed(param)) if is_named_this(&param.pat) => {
+                if is_self_get(&param.ty) {
+                    return Ok(());
                 }
-            },
-            syn::parse_quote! {
-                #[inline]
-                fn with_type_at<StarlarkWithTypeResult>(
-                    payload: &#lt Self,
-                    _this: starlark::values::ValueTyped<#lt, Self>,
-                    f: impl FnOnce(&Self::Type) -> StarlarkWithTypeResult,
-                ) -> StarlarkWithTypeResult {
-                    f(payload)
-                }
-            },
-        ]
+                let this = syn::Ident::new("__starlark_this", param.pat.span());
+                let pat = &param.pat;
+                let ty = &param.ty;
+                // Spanned to the parameter, which is what a receiver type that does not
+                // convert from the type is an error about.
+                let binding = syn::parse_quote_spanned! { param.span() =>
+                    let #pat: #ty = starlark::__derive_refs::behaviour::receiver::<Self, _>(#this);
+                };
+                (binding, this)
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &f.sig,
+                    "the first parameter of a `StarlarkType` method is its receiver: a parameter \
+                     named `this` of a type that converts from the type, such as `this: &Self`",
+                ));
+            }
+        };
+        f.sig.inputs[0] = syn::parse_quote! { #this: Self::Get };
+        let body = &f.block;
+        f.block = syn::parse_quote! {
+            {
+                #binding
+                #body
+            }
+        };
+        Ok(())
+    }
+}
+
+/// The functions of `StarlarkType` that are not about a value. Every other function of the trait
+/// takes the value as its first parameter.
+const WITHOUT_RECEIVER: &[&str] = &[
+    "get",
+    "get_type_value_static",
+    "get_type_starlark_repr",
+    "attr_ty",
+    "bin_op_signatures",
+    "rbin_op_signatures",
+    "un_op_result",
+    "at_signature",
+];
+
+/// The parameter is named `this`, with or without the underscores of an unused one.
+fn is_named_this(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Ident(pat) => pat.ident.to_string().trim_start_matches('_') == "this",
+        _ => false,
     }
 }
 
@@ -838,7 +1287,11 @@ fn derive_starlark_value_impl(
             ));
         }
         let type_impl = impl_starlark_value.type_impl(input.items.clone())?;
-        let union_payload = impl_starlark_value.union_payload_is_self();
+        let union_payload = if impl_starlark_value.attrs.type_expr_by_hand {
+            None
+        } else {
+            Some(impl_starlark_value.union_payload_is_self())
+        };
         return Ok(quote! { #type_impl #union_payload });
     }
 
@@ -872,16 +1325,16 @@ fn derive_starlark_value_impl(
                 "the `type()` string is the `Type`'s; it is not given on a representation",
             ));
         }
-        let with_type = if impl_starlark_value.has_fn("with_type") {
+        let get_typed = if impl_starlark_value.has_fn("get_typed") {
             None
         } else {
-            Some(impl_starlark_value.with_type_via_from())
+            Some(impl_starlark_value.get_typed_via_from())
         };
         rep_impl.items.splice(
             0..0,
             [please_use_starlark_type_macro]
                 .into_iter()
-                .chain(with_type),
+                .chain(get_typed),
         );
         return Ok(quote! {
             #rep_impl
@@ -896,12 +1349,12 @@ fn derive_starlark_value_impl(
     let type_self: syn::ImplItem = syn::parse_quote! {
         type Type = Self;
     };
-    let with_type = impl_starlark_value.with_type_identity();
+    let get_typed = impl_starlark_value.get_typed_identity()?;
     rep_impl.items.splice(
         0..0,
         [please_use_starlark_type_macro, type_self]
             .into_iter()
-            .chain(with_type),
+            .chain(get_typed),
     );
 
     Ok(quote! {

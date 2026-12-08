@@ -12,7 +12,6 @@ use allocative::Allocative;
 use derivative::Derivative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
@@ -22,6 +21,7 @@ use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 
 use crate::bxl::starlark_defs::file_set::FileSetExpr;
@@ -57,14 +57,8 @@ impl StarlarkLazyUqueryCtx {
 
 starlark_simple_value!(StarlarkLazyUqueryCtx);
 
-starlark::methods_static!(LAZY_UQUERY_METHODS = lazy_uquery_methods);
-
-#[starlark_value(type = "bxl.LazyUqueryContext")]
-impl<'v> StarlarkValue<'v> for StarlarkLazyUqueryCtx {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(LAZY_UQUERY_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.LazyUqueryContext", methods = lazy_uquery_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkLazyUqueryCtx {}
 
 /// The context for performing lazy `uquery` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the query functions available within uquery command.
@@ -82,7 +76,7 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] from: TargetListExprArg<'v>,
         #[starlark(require = pos)] to: TargetListExprArg<'v>,
-        #[starlark(require = named, default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let from = OwnedTargetListExprArg::from_ref(&from)?;
@@ -105,7 +99,7 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] from: TargetListExprArg<'v>,
         #[starlark(require = pos)] to: TargetListExprArg<'v>,
-        #[starlark(require = named, default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let from = OwnedTargetListExprArg::from_ref(&from)?;
@@ -194,8 +188,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     fn deps<'v>(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] universe: TargetListExprArg<'v>,
-        #[starlark(require = pos, default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(require = named, default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(require = pos, default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let universe = OwnedTargetListExprArg::from_ref(&universe)?;
@@ -222,8 +216,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] universe: TargetListExprArg<'v>,
         #[starlark(require = pos)] from: TargetListExprArg<'v>,
-        #[starlark(require = pos, default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(require = named, default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(require = pos, default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let universe = OwnedTargetListExprArg::from_ref(&universe)?;
@@ -426,7 +420,7 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     fn eval<'v>(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] query: &'v str,
-        #[starlark(require = named, default = NoneOr::None)] query_args: NoneOr<
+        #[starlark(require = named, default = NoneType)] query_args: NoneOr<
             UnpackUnconfiguredQueryArgs<'v>,
         >,
         heap: Heap<'v>,

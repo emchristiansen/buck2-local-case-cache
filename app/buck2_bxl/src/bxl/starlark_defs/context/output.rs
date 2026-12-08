@@ -26,7 +26,6 @@ use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::S
 use buck2_build_api::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 use buck2_build_api::interpreter::rule_defs::cmd_args::SimpleCommandLineArtifactVisitor;
 use buck2_build_api::interpreter::rule_defs::cmd_args::StarlarkCommandLineInputs;
-use buck2_build_api::interpreter::rule_defs::cmd_args::value_as::ValueAsCommandLineLike;
 use buck2_common::events::HasEvents;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::project::ProjectRoot;
@@ -47,10 +46,10 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeSeq;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -59,18 +58,15 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictRef;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListRef;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::record::Record;
-use starlark::values::set::SetRef;
+use starlark::values::set::StarlarkSet;
 use starlark::values::starlark_value;
 use starlark::values::structs::Struct;
-use starlark::values::tuple::TupleRef;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::bxl::starlark_defs::artifacts::EnsuredArtifact;
 use crate::bxl::starlark_defs::artifacts::EnsuredArtifactGroup;
@@ -466,71 +462,88 @@ impl StarlarkOutputStream {
             }
         }
 
+        /// What is serialized here: an ensured artifact as its path, and a container item by
+        /// item, to get to the ensured artifacts inside. Any other value is serialized as its
+        /// own `Serialize` says.
+        #[derive(UnpackValue)]
+        enum SerializedHere<'v> {
+            EnsuredArtifact(ValueOf<'v, EnsuredArtifact>),
+            EnsuredArtifactGroup(ValueOf<'v, EnsuredArtifactGroup<'v>>),
+            List(ValueOf<'v, StarlarkList<'v>>),
+            Tuple(ValueOf<'v, StarlarkTuple<'v>>),
+            Set(ValueOf<'v, StarlarkSet<'v>>),
+            Dict(ValueOf<'v, StarlarkDict<'v>>),
+            Struct(ValueOf<'v, Struct<'v>>),
+            Record(ValueOf<'v, Record<'v>>),
+        }
+
         impl Serialize for SerializeValue<'_, '_, '_, '_> {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
             where
                 S: Serializer,
             {
-                if let Some(ensured) = <&EnsuredArtifact>::unpack_value(self.value)
-                    .map_err(|e| serde::ser::Error::custom(format!("{e:#}")))?
-                {
-                    let path = get_artifact_path_display(
-                        ensured.get_artifact_path(),
-                        ensured.abs(),
-                        self.project_fs,
-                        self.artifact_fs,
-                    )
-                    .map_err(|err| serde::ser::Error::custom(format!("{err:#}")))?;
-                    serializer.serialize_str(&path)
-                } else if let Some(ensured) = <&EnsuredArtifactGroup>::unpack_value(self.value)
-                    .map_err(|e| serde::ser::Error::custom(format!("{e:#}")))?
-                {
-                    let mut seq_ser = serializer.serialize_seq(None)?;
-
-                    self.async_ctx
-                        .borrow_mut()
-                        .via(|dice| {
-                            ensured
-                                .visit_artifact_path_without_associated_deduped(
-                                    |artifact_path, abs| {
-                                        let path = get_artifact_path_display(
-                                            artifact_path,
-                                            abs,
-                                            self.project_fs,
-                                            self.artifact_fs,
-                                        )?;
-                                        seq_ser.serialize_element(&path).map_err(|err| {
-                                            buck2_error!(
-                                                buck2_error::ErrorTag::Tier0,
-                                                "{}",
-                                                format!("{:#}", err)
-                                            )
-                                        })?;
-                                        Ok(())
-                                    },
-                                    dice,
-                                )
-                                .boxed_local()
-                        })
+                match SerializedHere::unpack_value_opt(self.value) {
+                    Some(SerializedHere::EnsuredArtifact(ensured)) => {
+                        let path = get_artifact_path_display(
+                            ensured.get_artifact_path(),
+                            ensured.abs(),
+                            self.project_fs,
+                            self.artifact_fs,
+                        )
                         .map_err(|err| serde::ser::Error::custom(format!("{err:#}")))?;
-                    seq_ser.end()
-                } else if let Some(x) = ListRef::from_value(self.value) {
-                    serializer.collect_seq(x.iter().map(|v| self.with_value(v)))
-                } else if let Some(x) = TupleRef::from_value(self.value) {
-                    serializer.collect_seq(x.iter().map(|v| self.with_value(v)))
-                } else if let Some(x) = SetRef::from_value(self.value) {
-                    serializer.collect_seq(x.iter().map(|v| self.with_value(v)))
-                } else if let Some(x) = DictRef::from_value(self.value) {
-                    serializer.collect_map(
-                        x.iter()
+                        serializer.serialize_str(&path)
+                    }
+                    Some(SerializedHere::EnsuredArtifactGroup(ensured)) => {
+                        let mut seq_ser = serializer.serialize_seq(None)?;
+
+                        self.async_ctx
+                            .borrow_mut()
+                            .via(|dice| {
+                                ensured
+                                    .visit_artifact_path_without_associated_deduped(
+                                        |artifact_path, abs| {
+                                            let path = get_artifact_path_display(
+                                                artifact_path,
+                                                abs,
+                                                self.project_fs,
+                                                self.artifact_fs,
+                                            )?;
+                                            seq_ser.serialize_element(&path).map_err(|err| {
+                                                buck2_error!(
+                                                    buck2_error::ErrorTag::Tier0,
+                                                    "{}",
+                                                    format!("{:#}", err)
+                                                )
+                                            })?;
+                                            Ok(())
+                                        },
+                                        dice,
+                                    )
+                                    .boxed_local()
+                            })
+                            .map_err(|err| serde::ser::Error::custom(format!("{err:#}")))?;
+                        seq_ser.end()
+                    }
+                    Some(SerializedHere::List(x)) => {
+                        serializer.collect_seq(x.values().map(|v| self.with_value(v)))
+                    }
+                    Some(SerializedHere::Tuple(x)) => {
+                        serializer.collect_seq(x.values().map(|v| self.with_value(v)))
+                    }
+                    Some(SerializedHere::Set(x)) => {
+                        serializer.collect_seq(x.values().map(|v| self.with_value(v)))
+                    }
+                    Some(SerializedHere::Dict(x)) => serializer.collect_map(
+                        x.entries()
                             .map(|(k, v)| (self.with_value(k), self.with_value(v))),
-                    )
-                } else if let Some(x) = Struct::from_value(self.value) {
-                    serializer.collect_map(x.iter().map(|(k, v)| (k, self.with_value(v))))
-                } else if let Some(x) = Record::from_value(self.value) {
-                    serializer.collect_map(x.iter().map(|(k, v)| (k, self.with_value(v))))
-                } else {
-                    self.value.serialize(serializer)
+                    ),
+                    Some(SerializedHere::Struct(x)) => {
+                        serializer.collect_map(x.iter().map(|(k, v)| (k, self.with_value(v))))
+                    }
+                    Some(SerializedHere::Record(x)) => {
+                        serializer.collect_map(x.iter().map(|(k, v)| (k, self.with_value(v))))
+                    }
+                    None => self.value.serialize(serializer),
                 }
             }
         }
@@ -559,23 +572,17 @@ impl StarlarkOutputStream {
     }
 }
 
-starlark::methods_static!(OUTPUT_STREAM_METHODS = output_stream_methods);
-
-#[starlark_value(type = "bxl.OutputStream", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkOutputStream {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(OUTPUT_STREAM_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.OutputStream", no_freeze, methods = output_stream_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkOutputStream {}
 
 #[derive(UnpackValue)]
 enum EnsureMultipleArtifactsArg<'v> {
     None(NoneType),
-    EnsuredArtifactArgs(ValueOf<'v, ListType<StarlarkArtifactView<'v>>>),
+    EnsuredArtifactArgs(ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>),
     ProvidersArtifactIterable(ValueOf<'v, StarlarkProvidersArtifactIterable<'v>>),
     BxlBuildResult(ValueOf<'v, StarlarkBxlBuildResult>),
-    Dict(ValueOf<'v, DictType<Value<'v>, StarlarkBxlBuildResult>>),
-    CmdLine(ValueAsCommandLineLike<'v>),
+    Dict(ValueOf<'v, StarlarkDict<'v, Value<'v>, StarlarkBxlBuildResult>>),
+    CmdLine(&'v dyn CommandLineArgLike<'v>),
 }
 
 /// The output stream for bxl to print values to the console as their result
@@ -602,7 +609,7 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     /// ```
     fn print<'v>(
         this: &'v StarlarkOutputStream,
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         #[starlark(default = " ")] sep: &'v str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -675,11 +682,11 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     /// ```
     fn stream<'v>(
         this: &'v StarlarkOutputStream,
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         #[starlark(default = " ")] sep: &'v str,
-        #[starlark(require = named, default = ValueOf::empty_list())] wait_on: ValueOf<
+        #[starlark(require = named, default = EmptyList)] wait_on: ValueOf<
             'v,
-            ListType<Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
+            StarlarkList<'v, Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -740,9 +747,9 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
         this: &'v StarlarkOutputStream,
         value: Value<'v>,
         #[starlark(require=named, default=true)] pretty: bool,
-        #[starlark(require = named, default = ValueOf::empty_list())] wait_on: ValueOf<
+        #[starlark(require = named, default = EmptyList)] wait_on: ValueOf<
             'v,
-            ListType<Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
+            StarlarkList<'v, Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -886,7 +893,7 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
                 //   If we pass random string to this function,
                 //   it will be interpreted as a command line without inputs,
                 //   and this function will return empty `EnsuredArtifactGroup`.
-                let inputs = get_cmd_line_inputs(cmd_line.0)?;
+                let inputs = get_cmd_line_inputs(cmd_line)?;
                 let mut result = Vec::new();
 
                 for artifact_group in &inputs.inputs {

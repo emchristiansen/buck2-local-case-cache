@@ -3,10 +3,6 @@ load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_core_tests")
 oncall("build_infra")
 
 buck2_core_tests(
-    materializer_variants = [
-        "test_tenant_paging",
-        "test_unidaemon",
-    ],
     target_extra_attrs = {
         "test_agent_host_guard": {
             "compatible_with": [
@@ -25,6 +21,15 @@ buck2_core_tests(
                 "fbsource//third-party/rust:regex",
                 "fbsource//third-party/rust:uuid",
                 "//buck2/tests/core/common:unidaemon",
+            ],
+        },
+        "test_daemon_killed_for_memory": {
+            "compatible_with": [
+                "ovr_config//os:macos",
+            ],
+            "deps": [
+                "fbsource//third-party/rust:libc",
+                "fbsource//third-party/rust:uuid",
             ],
         },
         "test_daemon_killed_on_checkout_removal": {

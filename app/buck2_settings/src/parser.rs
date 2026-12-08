@@ -9,7 +9,6 @@
  */
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use buck2_core::buck2_env;
@@ -48,7 +47,7 @@ pub enum SettingOrigin {
     /// The repository's `.bucksettings.toml`.
     #[display("repository settings file `{_0}`")]
     Repository(AbsPathBuf),
-    /// A `.bucksettings.local.toml`, or the `BUCK2_SETTINGS_OVERRIDE` file.
+    /// A `.bucksettings.local.toml`.
     #[display("local settings file `{_0}`")]
     Local(AbsPathBuf),
     /// The wrapper's rollout cache.
@@ -145,8 +144,6 @@ impl ResolvedSettings {
 enum SettingsError {
     #[error("Error parsing buck settings: {0}")]
     Parse(toml::de::Error),
-    #[error("BUCK2_SETTINGS_OVERRIDE file `{0}` does not exist")]
-    OverrideFileMissing(String),
     #[error("Buck setting `{key}` cannot be overridden from {origin}")]
     InvalidOverride {
         key: String,
@@ -527,61 +524,33 @@ pub fn resolve_settings(
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
     let repo_root = project_fs.root().as_abs_path();
-    let home_dir = buck2_env!("BUCK2_TEST_SETTINGS_HOME_DIR", applicability = testing)?
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
+    // Under the harness variable the command takes no home settings and no
+    // rollout cache; with no home, both are skipped below.
+    let e2e_defaults = buck2_env!(
+        crate::E2E_TEST_DEFAULTS_ENV_VAR,
+        bool,
+        applicability = testing
+    )?;
+    let home_dir = if e2e_defaults { None } else { dirs::home_dir() };
     let home_dir = home_dir.map(AbsPathBuf::new).transpose()?;
-    let override_file = buck2_env!("BUCK2_SETTINGS_OVERRIDE", applicability = testing)?
-        .map(|path| {
-            // Absolute only: this parses in the daemon, whose cwd is not the
-            // caller's, so a relative path has nothing sound to resolve
-            // against.
-            AbsPathBuf::new(PathBuf::from(path))
-                .buck_error_context("`BUCK2_SETTINGS_OVERRIDE` must be an absolute path")
-        })
-        .transpose()?;
-    resolve_settings_with_home(
-        repo_root,
-        home_dir.as_deref(),
-        override_file.as_deref(),
-        settings_args,
-    )
+    resolve_settings_with_home(repo_root, home_dir.as_deref(), settings_args)
 }
 
 #[cfg(test)]
 fn parse_settings_with_home(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
-    override_file: Option<&AbsPath>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<BuckSettings> {
-    Ok(resolve_settings_with_home(repo_root, home_dir, override_file, settings_args)?.settings)
+    Ok(resolve_settings_with_home(repo_root, home_dir, settings_args)?.settings)
 }
 
 pub(crate) fn resolve_settings_with_home(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
-    override_file: Option<&AbsPath>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
     let (mut layers, mut reports) = parse_layers(repo_root, home_dir, rollout_layer(home_dir))?;
-    // Outranks every on-disk layer so a harness can pin settings; only
-    // per-command `--setting` flags are more specific.
-    if let Some(path) = override_file {
-        // Unlike ordinary layers, missing is an error: the caller asked for
-        // this file by name, so running without it is the silent wrong answer.
-        let table = parse_table(path)?
-            .ok_or_else(|| SettingsError::OverrideFileMissing(path.display().to_string()))?;
-        reports.push(SettingsLayerReport {
-            origin: SettingOrigin::Local(path.to_owned()),
-            applied: true,
-            ignored: Vec::new(),
-        });
-        layers.push(SettingsLayer::new(
-            SettingOrigin::Local(path.to_owned()),
-            table,
-        ));
-    }
     for table in settings_args {
         reports.push(SettingsLayerReport {
             origin: SettingOrigin::CommandLine,
@@ -742,7 +711,6 @@ mod tests {
             parse_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )
         }
@@ -762,7 +730,7 @@ mod tests {
             let repo_root = repo.path().root().as_abs_path();
             let home_dir = home.path().root().as_abs_path();
 
-            let settings = parse_settings_with_home(repo_root, Some(home_dir), None, &[])?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
             assert_eq!(
                 settings
                     .daemon
@@ -776,7 +744,7 @@ mod tests {
                 DOT_BUCKSETTINGS_LOCAL,
                 "[log_download]\nlog_url = \"https://home-local/\"\n",
             );
-            let settings = parse_settings_with_home(repo_root, Some(home_dir), None, &[])?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
             assert_eq!(
                 settings
                     .daemon
@@ -790,7 +758,7 @@ mod tests {
                 DOT_BUCKSETTINGS_LOCAL,
                 "[log_download]\nlog_url = \"https://repo-local/\"\n",
             );
-            let settings = parse_settings_with_home(repo_root, Some(home_dir), None, &[])?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
             assert_eq!(
                 settings
                     .daemon
@@ -800,34 +768,8 @@ mod tests {
                 Some("https://repo-local/")
             );
 
-            let override_dir = ProjectRootTemp::new()?;
-            override_dir.write_file(
-                "override.toml",
-                "[log_download]\nlog_url = \"https://override/\"\n",
-            );
-            let override_file = override_dir
-                .path()
-                .root()
-                .as_abs_path()
-                .join("override.toml");
-            let settings =
-                parse_settings_with_home(repo_root, Some(home_dir), Some(&override_file), &[])?;
-            assert_eq!(
-                settings
-                    .daemon
-                    .log_download
-                    .log_url(&mut NoBuckconfig)?
-                    .as_deref(),
-                Some("https://override/")
-            );
-
             let settings_args = [table("[log_download]\nlog_url = \"https://command-line/\"")];
-            let settings = parse_settings_with_home(
-                repo_root,
-                Some(home_dir),
-                Some(&override_file),
-                &settings_args,
-            )?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &settings_args)?;
             assert_eq!(
                 settings
                     .daemon
@@ -835,14 +777,6 @@ mod tests {
                     .log_url(&mut NoBuckconfig)?
                     .as_deref(),
                 Some("https://command-line/")
-            );
-
-            // A missing override file is an error, not an absent layer.
-            let missing = override_dir.path().root().as_abs_path().join("nope.toml");
-            let result = parse_settings_with_home(repo_root, Some(home_dir), Some(&missing), &[]);
-            assert!(
-                result.is_err(),
-                "a missing BUCK2_SETTINGS_OVERRIDE file must refuse, not fall through"
             );
             Ok(())
         }
@@ -889,7 +823,6 @@ mod tests {
             let resolved = resolve_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )?;
             assert_eq!(
@@ -932,7 +865,6 @@ mod tests {
             let settings = parse_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )?;
             assert_eq!(
@@ -963,7 +895,6 @@ mod tests {
             parse_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )
         }
@@ -1006,6 +937,23 @@ mod tests {
         }
 
         #[test]
+        fn recursive_pattern_rollout_preserves_existing_guards() -> buck2_error::Result<()> {
+            for enabled in [false, true] {
+                let rollout = format!(
+                    "[agent_interactive.1]\nenabled = true\nclean_enabled = true\n\
+                     [agent_recursive_patterns.0]\nenabled = {enabled}"
+                );
+                let settings = settings_with_rollout(Some(rollout.as_bytes()))?;
+                assert!(settings.invocation.agent_interactive.clean_enabled());
+                assert_eq!(
+                    settings.invocation.agent_recursive_patterns.enabled(),
+                    enabled
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
         fn agent_build_rollout_preserves_existing_guards() -> buck2_error::Result<()> {
             for enabled in [false, true] {
                 let rollout = format!(
@@ -1032,7 +980,6 @@ mod tests {
         let settings = parse_settings_with_home(
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
-            None,
             &[],
         )?;
         assert_eq!(
@@ -1219,6 +1166,8 @@ mod tests {
         Ok(())
     }
 
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
     #[test]
     fn test_rejects_disallowed_local_settings_override() {
         let local = ProjectRootTemp::new().unwrap();
@@ -1244,6 +1193,8 @@ mod tests {
         );
     }
 
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
     #[test]
     fn test_rejects_disallowed_command_line_override() {
         let error = resolve_with_metadata::<TestBuckSettingsData>(
@@ -1272,6 +1223,30 @@ mod tests {
                 ),
                 table("[test_section]\ntest_flag = true"),
             )],
+            TEST_FLAG_NOT_OVERRIDABLE,
+        )?;
+        assert_eq!(resolved.test_section.unwrap().test_flag, Some(true));
+        Ok(())
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[test]
+    fn test_oss_overrides_bypass_policy() -> buck2_error::Result<()> {
+        let local = ProjectRootTemp::new()?;
+        let resolved = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![
+                SettingsLayer::new(
+                    SettingOrigin::Local(
+                        local
+                            .path()
+                            .root()
+                            .as_abs_path()
+                            .join(".bucksettings.local.toml"),
+                    ),
+                    table("[test_section]\ntest_flag = false"),
+                ),
+                SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
+            ],
             TEST_FLAG_NOT_OVERRIDABLE,
         )?;
         assert_eq!(resolved.test_section.unwrap().test_flag, Some(true));

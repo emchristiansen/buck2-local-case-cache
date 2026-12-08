@@ -25,6 +25,7 @@ use starlark::eval::Evaluator;
 use starlark::starlark_module;
 use starlark::values::ValueTyped;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 
 use crate::actions::impls::cas_artifact::ArtifactKind;
 use crate::actions::impls::cas_artifact::DirectoryKind;
@@ -52,12 +53,12 @@ pub(crate) fn analysis_actions_methods_download(methods: &mut MethodsBuilder) {
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
         #[starlark(require = pos)] url: &str,
-        #[starlark(require = named, default = NoneOr::None)] vpnless_url: NoneOr<&str>,
-        #[starlark(require = named, default = NoneOr::None)] sha1: NoneOr<&str>,
-        #[starlark(require = named, default = NoneOr::None)] sha256: NoneOr<&str>,
-        #[starlark(require = named, default = NoneOr::None)] size_bytes: NoneOr<u64>,
+        #[starlark(require = named, default = NoneType)] vpnless_url: NoneOr<&str>,
+        #[starlark(require = named, default = NoneType)] sha1: NoneOr<&str>,
+        #[starlark(require = named, default = NoneType)] sha256: NoneOr<&str>,
+        #[starlark(require = named, default = NoneType)] size_bytes: NoneOr<u64>,
         #[starlark(require = named, default = false)] is_executable: bool,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         let mut this = this.state()?;
@@ -95,10 +96,11 @@ pub(crate) fn analysis_actions_methods_download(methods: &mut MethodsBuilder) {
     ///   enough (preferably, in years).
     /// * `is_executable`: indicates the resulting file should be marked with executable
     ///   permissions
-    /// * `is_tree`: digest must point to a blob of type
-    ///   [RE.Tree](https://fburl.com/code/95rqgju0)
-    /// * `is_directory`: digest must point to a blob of type
-    ///   [RE.Directory](https://fburl.com/code/4eg40nnp)
+    /// * `is_tree`: digest must point to a blob of type `Tree`, as the
+    ///   [Remote Execution API](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto)
+    ///   defines it
+    /// * `is_directory`: digest must point to a blob of type `Directory`, as the Remote Execution
+    ///   API defines it
     fn cas_artifact<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -108,9 +110,7 @@ pub(crate) fn analysis_actions_methods_download(methods: &mut MethodsBuilder) {
         #[starlark(require = named, default = false)] is_executable: bool,
         #[starlark(require = named, default = false)] is_tree: bool,
         #[starlark(require = named, default = false)] is_directory: bool,
-        #[starlark(require = named, default = NoneOr::Other(true))] has_content_based_path: NoneOr<
-            bool,
-        >,
+        #[starlark(require = named, default = true)] has_content_based_path: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         let mut registry = this.state()?;

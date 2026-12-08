@@ -911,6 +911,7 @@ impl BootstrapBuckdClient {
     ) -> LocalBoxFuture<'a, buck2_error::Result<Self>> {
         Box::pin(async move {
             let shared = paths.routing()?.is_shared();
+            let deadline = StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?;
             let tenant_lifecycle = if shared && matches!(&options, BuckdConnectOptions::Options(_))
             {
                 Some(
@@ -978,12 +979,25 @@ impl BootstrapBuckdClient {
                         let reuse = proxy.is_some_and(|proxy| proxy.key == key);
                         drop(slot);
                         if !reuse && let Some(lifecycle) = &tenant_lifecycle {
+                            let had_owner =
+                                BuckdProcessInfo::load_if_exists(lifecycle.daemon_dir())?.is_some();
                             kill::kill_unidaemon_tenant(
                                 lifecycle,
                                 kill::TenantShutdownCommand::Replace,
                                 None,
                             )
                             .await?;
+                            // A vacant slot can be a shared tenant whose first registration is
+                            // still publishing its proxy. Its disk ownership must be joined, not
+                            // waited out while holding the lifecycle lock needed for publication.
+                            if had_owner {
+                                paths
+                                    .tenant_paths()
+                                    .wait_until_disk_unowned(deadline.rem_duration(
+                                        "waiting for the previous daemon to release its outputs",
+                                    )?)
+                                    .await??;
+                            }
                         }
                         key
                     }
@@ -1179,6 +1193,26 @@ pub async fn establish_connection_existing(
                     .await?
                     .upgrade()
                     .await
+            },
+        )
+        .await
+}
+
+/// The status of the daemon in `daemon_dir`, for a command that reports on daemons it does not
+/// run anything in: asked once and within `timeout`, without following the daemon's logs.
+pub async fn existing_daemon_status(
+    daemon_dir: &DaemonDir,
+    timeout: Duration,
+    snapshot: bool,
+    include_tokio_runtime_metrics: bool,
+) -> buck2_error::Result<buck2_cli_proto::StatusResponse> {
+    let deadline = StartupDeadline::duration_from_now(timeout)?;
+    deadline
+        .run(
+            "asking an existing Buck daemon for its status",
+            async move {
+                let mut channel = BuckdProcessInfo::load(daemon_dir)?.create_channel().await?;
+                request_status(&mut channel.client, snapshot, include_tokio_runtime_metrics).await
             },
         )
         .await
@@ -1542,17 +1576,8 @@ async fn start_new_buckd_and_connect(
         .start_server(options, &deadline)
         .await
         .buck_error_context("Error starting buck2 daemon")?;
-    // It might take a little bit for the daemon server to start up. We could wait for the buckd.info
-    // file to appear, but it's just as easy to just retry the connection itself.
 
-    let channel = deadline
-        .retrying(
-            "connect to buckd after server start",
-            Duration::from_millis(5),
-            Duration::from_millis(100),
-            || async { BuckdProcessInfo::load_and_create_channel(&paths.daemon_dir()?).await },
-        )
-        .await?;
+    let channel = connect_to_started_daemon(&paths.daemon_dir()?, &deadline).await?;
 
     let client = channel.upgrade().await?;
 
@@ -1572,6 +1597,33 @@ async fn start_new_buckd_and_connect(
         .await?;
 
     Ok(client)
+}
+
+/// Connects to the daemon that was just started in `daemon_dir`, waiting for it to come up.
+///
+/// Stops waiting once the daemon has reported that it failed to start: it exits after writing its
+/// error log, possibly before this client's first attempt, and nothing would ever answer.
+async fn connect_to_started_daemon(
+    daemon_dir: &DaemonDir,
+    deadline: &StartupDeadline,
+) -> buck2_error::Result<BuckdChannel> {
+    deadline
+        .retrying(
+            "connect to buckd after server start",
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+            // We could wait for the buckd.info file to appear, but it's just as easy to just retry
+            // the connection itself.
+            || async {
+                match BuckdProcessInfo::load_and_create_channel(daemon_dir).await {
+                    Ok(channel) => Ok(Ok(channel)),
+                    // Retrying cannot succeed.
+                    Err(e) if daemon_dir.buckd_error_log().exists() => Ok(Err(e)),
+                    Err(e) => Err(e),
+                }
+            },
+        )
+        .await?
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1756,31 +1808,38 @@ struct DaemonStatus {
     start_instant: Option<Instant>,
 }
 
-async fn get_daemon_status(
+async fn request_status(
     client: &mut DaemonApiClient<InterceptedService<Channel, BuckAddAuthTokenInterceptor>>,
-) -> buck2_error::Result<DaemonStatus> {
-    // NOTE: No tailers in bootstrap client, we capture logs if we fail to connect, but
-    // otherwise we leave them alone.
+    snapshot: bool,
+    include_tokio_runtime_metrics: bool,
+) -> buck2_error::Result<buck2_cli_proto::StatusResponse> {
+    // No tailers: a status request does not follow the daemon's logs.
     let mut events_ctx = EventsCtx::new(None, vec![Box::new(StdoutStderrForwarder)]);
-    // Subtracting server uptime from the request start makes RPC latency move the estimated
-    // daemon start earlier, so it cannot exclude a relevant OOM record.
-    let status_request_start = Instant::now();
     let status = DaemonEventsCtx::without_tailers(&mut events_ctx)
         .unpack_oneshot({
             client.status(tonic::Request::new(buck2_cli_proto::StatusRequest {
-                snapshot: false,
-                include_tokio_runtime_metrics: false,
+                snapshot,
+                include_tokio_runtime_metrics,
             }))
         })
         .await?;
 
-    let status: buck2_cli_proto::StatusResponse = match status {
+    match status {
         CommandOutcome::Success(r) => Ok(r),
         CommandOutcome::Failure(_) => Err(buck2_error!(
             ErrorTag::DaemonStatus,
             "Unexpected failure message in status()"
         )),
-    }?;
+    }
+}
+
+async fn get_daemon_status(
+    client: &mut DaemonApiClient<InterceptedService<Channel, BuckAddAuthTokenInterceptor>>,
+) -> buck2_error::Result<DaemonStatus> {
+    // Subtracting server uptime from the request start makes RPC latency move the estimated
+    // daemon start earlier, so it cannot exclude a relevant OOM record.
+    let status_request_start = Instant::now();
+    let status = request_status(client, false, false).await?;
 
     let start_instant = status
         .uptime
@@ -2561,5 +2620,25 @@ mod tests {
             .to_string(),
             "Daemon process info from /tmp/buckd/buckd.info:\n    daemon dir: /tmp/buckd\n    status: unavailable: failed to load buckd.info (internal error)"
         );
+    }
+
+    /// A daemon that fails to start can be gone before the client's first attempt to connect.
+    /// Waiting out the startup deadline for it only delays reporting its error.
+    #[tokio::test]
+    async fn test_does_not_wait_for_a_daemon_that_failed_to_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().to_owned()).unwrap(),
+        };
+        std::fs::write(daemon_dir.buckd_error_log(), "{}").unwrap();
+
+        let deadline = StartupDeadline::duration_from_now(Duration::from_secs(3600)).unwrap();
+        let connected = tokio::time::timeout(
+            Duration::from_secs(60),
+            connect_to_started_daemon(&daemon_dir, &deadline),
+        )
+        .await
+        .expect("Waited for a daemon that reported that it failed to start");
+        assert!(connected.is_err());
     }
 }

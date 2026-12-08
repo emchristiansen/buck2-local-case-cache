@@ -27,18 +27,6 @@ use syn::spanned::Spanned;
 use crate::module::parse::ModuleKind;
 use crate::module::simple_param::SimpleParam;
 use crate::module::util::is_type_name;
-use crate::module::util::unpack_option;
-
-/// A type entry from `#[starlark_types(RustType as StarlarkName, ...)]`.
-#[derive(Debug)]
-pub(crate) struct StarTypeEntry {
-    /// The Rust type (e.g., `StarlarkInt`).
-    pub(crate) rust_type: syn::Path,
-    /// The name to expose in Starlark (e.g., `Int`).
-    pub(crate) starlark_name: syn::Ident,
-    /// Whether to use `new_no_docs()` instead of `new()`.
-    pub(crate) no_docs: bool,
-}
 
 #[derive(Debug)]
 pub(crate) struct StarModule {
@@ -49,8 +37,6 @@ pub(crate) struct StarModule {
     pub(crate) docstring: Option<String>,
     pub(crate) stmts: Vec<StarStmt>,
     pub(crate) generics: StarGenerics,
-    /// Types declared via `#[starlark_types(RustType as StarlarkName, ...)]`.
-    pub(crate) starlark_types: Vec<StarTypeEntry>,
 }
 
 /// The generics the user provided on the starlark module
@@ -99,6 +85,9 @@ pub(crate) enum StarStmt {
     Const(StarConst),
     Fun(StarFun),
     Attr(StarAttr),
+    /// A call of a method of the builder, such as `globals.type_symbol::<Foo>();`, with the
+    /// receiver replaced by the name the generated code has for the builder.
+    BuilderCall(syn::ExprMethodCall),
 }
 
 #[derive(Debug)]
@@ -243,30 +232,13 @@ pub(crate) enum StarFunSource {
 }
 
 impl StarArg {
-    pub fn is_option(&self) -> bool {
-        is_type_name(&self.param.ty, "Option")
-    }
-
-    /// Remove the `Option` if it exists, otherwise return the real type.
-    pub fn without_option(&self) -> &Type {
-        unpack_option(&self.param.ty).unwrap_or(&self.param.ty)
-    }
-
     pub fn is_value(&self) -> bool {
         is_type_name(&self.param.ty, "Value")
-    }
-
-    /// Parameter type is `Option<Value>`.
-    pub(crate) fn is_option_value(&self) -> bool {
-        self.is_option() && is_type_name(self.without_option(), "Value")
     }
 
     pub fn requires_signature(&self) -> bool {
         // We need to use a signature if something has a name
         // There are *args
-        // There is a default that needs promoting to a Value (since the signature stores that value)
-        (self.pass_style != StarArgPassStyle::PosOnly
-            && self.pass_style != StarArgPassStyle::Kwargs)
-            || (self.is_value() && self.default.is_some())
+        self.pass_style != StarArgPassStyle::PosOnly && self.pass_style != StarArgPassStyle::Kwargs
     }
 }

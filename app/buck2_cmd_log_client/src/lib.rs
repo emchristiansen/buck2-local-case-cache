@@ -15,14 +15,13 @@ use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::common::BuckArgMatches;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 use buck2_log_common::chrome_trace::ChromeTraceCommand;
 use dupe::Dupe;
 
 mod critical_path;
 mod diff;
 mod external_configs;
+mod graph;
 pub(crate) mod path_log;
 mod replay;
 mod shed;
@@ -130,6 +129,8 @@ pub enum LogCommand {
     WhatMaterialized(what_materialized::WhatMaterializedCommand),
     WhatUploaded(what_uploaded::WhatUploadedCommand),
     CriticalPath(critical_path::CriticalPathCommand),
+    #[clap(hide = true)]
+    Graph(graph::GraphCommand),
     SlowestPath(critical_path::SlowestPathCommand),
     Replay(replay::ReplayCommand),
     Snoop(snoop::SnoopCommand),
@@ -166,6 +167,7 @@ impl LogCommand {
             Self::WhatMaterialized(cmd) => ctx.exec(cmd, matches, events_ctx),
             Self::WhatUploaded(cmd) => ctx.exec(cmd, matches, events_ctx),
             Self::CriticalPath(cmd) => ctx.exec(cmd, matches, events_ctx),
+            Self::Graph(cmd) => ctx.exec(cmd, matches, events_ctx),
             Self::SlowestPath(cmd) => ctx.exec(cmd, matches, events_ctx),
             Self::Replay(cmd) => ctx.exec(cmd, matches, events_ctx),
             Self::Snoop(cmd) => ctx.exec(cmd, matches, events_ctx),
@@ -180,10 +182,6 @@ impl LogCommand {
         }
     }
 
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
-    }
-
     pub fn command_name(&self) -> &'static str {
         match self {
             Self::WhatRan(cmd) => cmd.logging_name(),
@@ -195,6 +193,7 @@ impl LogCommand {
             Self::WhatMaterialized(cmd) => cmd.logging_name(),
             Self::WhatUploaded(cmd) => cmd.logging_name(),
             Self::CriticalPath(cmd) => cmd.logging_name(),
+            Self::Graph(cmd) => cmd.logging_name(),
             Self::SlowestPath(cmd) => cmd.logging_name(),
             Self::Replay(cmd) => cmd.logging_name(),
             Self::Snoop(cmd) => cmd.logging_name(),

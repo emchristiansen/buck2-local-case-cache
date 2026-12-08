@@ -14,7 +14,6 @@ use allocative::Allocative;
 use async_trait::async_trait;
 use buck2_core::fs::i_project_rel_path::IProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
-use buck2_core::soft_error;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
 use buck2_fs::paths::file_name::FileName;
@@ -42,11 +41,9 @@ use crate::dice::data::HasIoProvider;
 use crate::file_ops::baseline::HasFileSystemBaseline;
 use crate::file_ops::metadata::FileType;
 use crate::file_ops::metadata::RawPathMetadata;
-use crate::file_ops::metadata::RawSymlink;
+use crate::file_ops::path_check::HasDirectoryGenerations;
 use crate::file_ops::path_check::PathCheck;
-use crate::file_ops::path_check::PathCheckError;
 use crate::file_ops::path_check::PathCheckKey;
-use crate::file_ops::path_check::ReadKind;
 use crate::file_ops::path_check::check_ignored_path;
 use crate::file_ops::path_check::check_path;
 use crate::file_ops::path_check::read_ignored_path;
@@ -120,9 +117,6 @@ impl Key for IoReadDirKey {
         ctx.get_file_system_baseline().await?;
         match check_path(ctx, self.0).await? {
             PathCheck::Present(FileType::Directory) => {}
-            check @ (PathCheck::Present(FileType::Symlink) | PathCheck::ParentSymlink { .. }) => {
-                read_through_symlink(ctx, self.0, check, ReadKind::Directory).await?
-            }
             check => return Ok(DirListing::Refused(check)),
         }
         let entries = read_dir_cached(ctx, self.0).await?;
@@ -195,6 +189,10 @@ fn without_ignored(
 ///
 /// Reading through this rather than `IoReadDirKey` records no dependency on the listing; callers
 /// that use it must be invalidated by the file watcher themselves.
+///
+/// A caller computes the check of `path` first, in the same transaction, or for a path below an
+/// ignored one the check of the directory that one is in. `DirectoryGenerations` relies on it:
+/// no listing from before a directory was replaced goes with the check from after.
 pub(super) async fn read_dir_cached(
     ctx: &mut DiceComputations<'_>,
     path: IProjectRelativePath,
@@ -235,45 +233,6 @@ async fn list_dir(
         builder.push(&e.file_name, e.file_type);
     }
     Ok(builder.sort_and_build())
-}
-
-/// Lets a read through a symlink go ahead, the way it did before the check existed, and reports
-/// it; under `BUCK2_HARD_ERROR` the report is the error, as for any soft error.
-///
-/// A later release refuses these reads. Until then the soft errors show where they happen, and
-/// everything that calls this is a candidate for refusal. A symlink out of the repo, such as one
-/// into `/mnt/gvfs`, is counted apart from one into the repo: the two are cleaned up differently,
-/// and the first would otherwise drown out the second. The extra logview samples are keyed by the
-/// symlink, which makes them the list of what to clean up.
-async fn read_through_symlink(
-    ctx: &mut DiceComputations<'_>,
-    path: IProjectRelativePath,
-    check: PathCheck,
-    kind: ReadKind,
-) -> buck2_error::Result<()> {
-    let link = match check {
-        PathCheck::ParentSymlink { at } => at,
-        _ => path,
-    };
-    let external = matches!(
-        ctx.compute(&IoPathMetadataKey(link)).await?.dupe()?,
-        Some(RawPathMetadata::Symlink {
-            to: RawSymlink::External(_),
-            ..
-        })
-    );
-    let category = match (check, external) {
-        (PathCheck::ParentSymlink { .. }, false) => "path_check_symlink_in_parent",
-        (PathCheck::ParentSymlink { .. }, true) => "path_check_external_symlink_in_parent",
-        (_, false) => "path_check_symlink_at_path",
-        (_, true) => "path_check_external_symlink_at_path",
-    };
-    soft_error!(
-        category,
-        PathCheckError::new(ctx, path, check, kind).into(),
-        low_cardinality_key_for_additional_logview_samples: Some(Box::new(link.as_str().to_owned())),
-    );
-    Ok(())
 }
 
 #[derive(Clone, Display, Debug, Eq, Hash, PartialEq, Allocative, Pagable)]
@@ -369,8 +328,7 @@ impl Key for IoPathMetadataKey {
     }
 }
 
-/// The contents of the file at the path, or the check that found no file there. A symlink at the
-/// path or above it is read through, under a soft error, until `read_through_symlink` is retired.
+/// The contents of the file at the path, or the check that found no file there.
 pub(super) async fn read_file(
     ctx: &mut DiceComputations<'_>,
     path: IProjectRelativePath,
@@ -382,10 +340,6 @@ pub(super) async fn read_file(
         .duped_err()?;
     match check {
         PathCheck::Present(FileType::File | FileType::Unknown) => {
-            read_present_file(ctx, path).await
-        }
-        check @ (PathCheck::Present(FileType::Symlink) | PathCheck::ParentSymlink { .. }) => {
-            read_through_symlink(ctx, path, check, ReadKind::File).await?;
             read_present_file(ctx, path).await
         }
         check => Ok(Err(check)),
@@ -422,22 +376,16 @@ pub(super) async fn read_path_metadata_if_exists(
     ctx.compute(&IoPathMetadataKey(path)).await?.dupe()
 }
 
-/// Whether something is at the path, spelled exactly like that and not under an ignored prefix.
+/// Whether something is at the path, spelled exactly like that and not behind a symlink or an
+/// ignored prefix.
 pub(super) async fn exists(
     ctx: &mut DiceComputations<'_>,
     path: IProjectRelativePath,
 ) -> buck2_error::Result<bool> {
-    match check_path(ctx, path).await? {
-        PathCheck::Present(_) => Ok(true),
-        check @ PathCheck::ParentSymlink { .. } => {
-            read_through_symlink(ctx, path, check, ReadKind::File).await?;
-            let Some((parent, name)) = path.split_last() else {
-                return Ok(true);
-            };
-            Ok(read_dir_cached(ctx, parent).await?.lookup(name).is_some())
-        }
-        _ => Ok(false),
-    }
+    Ok(matches!(
+        check_path(ctx, path).await?,
+        PathCheck::Present(_)
+    ))
 }
 
 struct ReadDirCache(
@@ -459,6 +407,7 @@ pub struct FileChangeTracker {
     checks_to_dirty: BuckMutSet<PathCheckKey>,
 
     maybe_modified_dirs: BuckMutSet<IProjectRelativePath>,
+    dir_trees_added_or_removed: BuckMutSet<IProjectRelativePath>,
 }
 
 impl FileChangeTracker {
@@ -469,6 +418,7 @@ impl FileChangeTracker {
             paths_to_dirty: Default::default(),
             maybe_modified_dirs: Default::default(),
             checks_to_dirty: Default::default(),
+            dir_trees_added_or_removed: Default::default(),
         }
     }
 
@@ -482,6 +432,11 @@ impl FileChangeTracker {
             }
         }
 
+        if !self.dir_trees_added_or_removed.is_empty() {
+            ctx.global_data()
+                .get_directory_generations()
+                .added_or_removed(self.dir_trees_added_or_removed);
+        }
         ctx.changed(self.files_to_dirty)?;
         ctx.changed(self.dirs_to_dirty)?;
         ctx.changed(self.paths_to_dirty)?;
@@ -509,8 +464,35 @@ impl FileChangeTracker {
         self.entry_added_or_removed(path);
     }
 
+    /// A directory added or removed at `path` by a change that reports every entry it adds or
+    /// removes with the directory as well: a file watcher that walks the directory, or source
+    /// control for a change of commit. What was read below the path and is not reported stays
+    /// as read.
+    ///
+    /// A file watcher that reports the rename of a directory and nothing for what is in it must
+    /// use `dir_tree_added_or_removed`: otherwise what was read below the path stays as read
+    /// when another directory is renamed onto it.
     pub fn dir_added_or_removed(&mut self, path: IProjectRelativePath) {
         self.entry_added_or_removed(path);
+    }
+
+    /// A directory added or removed at `path` together with what is in it, none of which is
+    /// reported: a renamed directory, for the file watchers that report the rename only. A
+    /// directory added like that is taken for another than any buck2 read at the path before, so
+    /// that everything read below the path is read again.
+    ///
+    /// Not for a directory whose entries or attributes changed: every read below it would be
+    /// repeated each time.
+    pub fn dir_tree_added_or_removed(&mut self, path: IProjectRelativePath) {
+        self.entry_added_or_removed(path);
+        self.dir_trees_added_or_removed.insert(path);
+    }
+
+    /// The paths reported with `dir_tree_added_or_removed`, for the tests of a file watcher.
+    pub fn testing_dir_trees_added_or_removed(&self) -> Vec<IProjectRelativePath> {
+        let mut paths: Vec<_> = self.dir_trees_added_or_removed.iter().copied().collect();
+        paths.sort();
+        paths
     }
 
     /// Also covers the file having been replaced by something of another type, which watchers do

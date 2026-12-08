@@ -61,40 +61,39 @@ pub(crate) fn iterate_chars<'v>(
     string: StringValue<'v>,
     heap: Heap<'v>,
 ) -> ValueOf<'v, StarlarkIter<StarlarkStr>> {
-    ValueOf::new_unchecked(heap.alloc_complex(StringIterable {
+    ValueOf::new(heap.alloc_complex(StringIterable {
         string,
         produce_char: true,
     }))
+    .expect("a `StringIterable` iterates")
 }
 
 pub(crate) fn iterate_codepoints<'v>(
     string: StringValue<'v>,
     heap: Heap<'v>,
 ) -> ValueOf<'v, StarlarkIter<IntView<'v>>> {
-    ValueOf::new_unchecked(heap.alloc_complex(StringIterable {
+    ValueOf::new(heap.alloc_complex(StringIterable {
         string,
         produce_char: false,
     }))
+    .expect("a `StringIterable` iterates")
 }
 
 #[starlark_value(type = "iterator")]
 impl<'v> StarlarkValue<'v> for StringIterable<'v> {
-    unsafe fn iterate(&self, _me: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    unsafe fn iterate(this: &Self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         // Lazy implementation: we allocate a tuple and then iterate over it.
-        let iter = if self.produce_char {
-            heap.alloc_tuple_iter(
-                self.string
-                    .as_str()
-                    .chars()
-                    .map(|c| heap.alloc(c).to_value()),
-            )
+        let iter = if this.produce_char {
+            heap.alloc_tuple_iter(this.string.as_str().chars().map(|c| heap.alloc(c)))
+                .to_value()
         } else {
             heap.alloc_tuple_iter(
-                self.string
+                this.string
                     .as_str()
                     .chars()
-                    .map(|c| heap.alloc(u32::from(c)).to_value()),
+                    .map(|c| heap.alloc(u32::from(c))),
             )
+            .to_value()
         };
         Ok(iter)
     }

@@ -16,7 +16,6 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
@@ -25,7 +24,7 @@ use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::ValueOf;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -75,7 +74,7 @@ impl StarlarkBuckRegex {
     /// without matching the remaining elements.
     fn multi_match<'v>(
         &self,
-        strings: ValueOf<'v, ListType<StarlarkStr>>,
+        strings: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
         any: bool,
     ) -> starlark::Result<bool> {
         for string in strings.iter() {
@@ -94,14 +93,8 @@ impl StarlarkBuckRegex {
     }
 }
 
-starlark::methods_static!(REGEX_METHODS = regex_methods);
-
-#[starlark_value(type = "BuckRegex")] // "regex" is used for "experimental_regex" in starlark-rust.
-impl<'v> StarlarkValue<'v> for StarlarkBuckRegex {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(REGEX_METHODS.methods())
-    }
-}
+#[starlark_value(type = "BuckRegex", methods = regex_methods)] // "regex" is used for "experimental_regex" in starlark-rust.
+impl<'v> StarlarkValue<'v> for StarlarkBuckRegex {}
 
 impl Display for StarlarkBuckRegex {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -112,7 +105,7 @@ impl Display for StarlarkBuckRegex {
 
 starlark_simple_value!(StarlarkBuckRegex);
 
-/// Type created by the [`regex`](../regex) function.
+/// Type created by the [`regex`](../#regex) function.
 #[starlark_module]
 fn regex_methods(builder: &mut MethodsBuilder) {
     /// Determine if the regex matches any substring of the given string.
@@ -131,7 +124,7 @@ fn regex_methods(builder: &mut MethodsBuilder) {
     /// lists because it crosses from Starlark into native code only once.
     fn any_match<'v>(
         this: &StarlarkBuckRegex,
-        #[starlark(require = pos)] strings: ValueOf<'v, ListType<StarlarkStr>>,
+        #[starlark(require = pos)] strings: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
     ) -> starlark::Result<bool> {
         this.multi_match(strings, true)
     }
@@ -144,7 +137,7 @@ fn regex_methods(builder: &mut MethodsBuilder) {
     /// lists because it crosses from Starlark into native code only once.
     fn all_match<'v>(
         this: &StarlarkBuckRegex,
-        #[starlark(require = pos)] strings: ValueOf<'v, ListType<StarlarkStr>>,
+        #[starlark(require = pos)] strings: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
     ) -> starlark::Result<bool> {
         this.multi_match(strings, false)
     }
@@ -172,11 +165,10 @@ fn regex_methods(builder: &mut MethodsBuilder) {
 }
 
 #[starlark_module]
-#[starlark_types(StarlarkBuckRegex as BuckRegex)]
 pub fn register_buck_regex(builder: &mut GlobalsBuilder) {
     /// Compile a regular expression from a string.
     ///
-    /// ## Fanciness
+    /// ### Fanciness
     ///
     /// Buck2 regexes support two backing implementations:
     ///
@@ -189,7 +181,6 @@ pub fn register_buck_regex(builder: &mut GlobalsBuilder) {
     ///   crate](https://docs.rs/fancy-regex/latest/fancy_regex/#syntax) is used, which does support
     ///   look-around and backreferences, but is slower to match (exponential time in the worst
     ///   case).
-    #[starlark(as_type = StarlarkBuckRegex)]
     fn regex<'v>(
         #[starlark(require = pos)] regex: &str,
         #[starlark(require = named, default = false)] fancy: bool,
@@ -205,6 +196,8 @@ pub fn register_buck_regex(builder: &mut GlobalsBuilder) {
         };
         Ok(ValueOf::alloc(heap, regex))
     }
+
+    builder.type_symbol_as::<StarlarkBuckRegex>("BuckRegex");
 }
 
 #[cfg(test)]
@@ -280,11 +273,11 @@ str(regex("foo")) == 'regex("foo")'
     }
 
     #[test]
-    fn test_as_type() {
+    fn test_type() {
         let mut a = Assert::new();
         a.globals_add(register_buck_regex);
-        a.is_true("isinstance(regex('foo'), regex)");
-        a.is_false("isinstance(1, regex)");
+        a.is_true("isinstance(regex('foo'), BuckRegex)");
+        a.is_false("isinstance(1, BuckRegex)");
     }
 
     #[test]

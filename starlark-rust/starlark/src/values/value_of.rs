@@ -36,6 +36,7 @@ use crate as starlark;
 use crate::any::IsStaticType;
 use crate::any::ProvidesStaticType;
 use crate::any::ReinfectStatic;
+use crate::collections::StarlarkHasher;
 use crate::values::AllocFrozenValue;
 use crate::values::AllocValue;
 use crate::values::Freeze;
@@ -53,13 +54,14 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::type_expr::StarlarkTypeExprHashable;
 use crate::values::type_expr::StarlarkTypeExprStable;
 
 /// A [`Value`] known to be of the type `T`: it was checked when it was constructed.
 ///
 /// `T` is a [`StarlarkTypeExpr`], spelled as the type is: `Foo` for a nominal type, its view
-/// for a type with several representations, [`ListType<T>`](crate::values::list::ListType)
-/// for `list[T]`, [`NoneOr<T>`](crate::values::none::NoneOr) for `None | T`, a
+/// for a type with several representations,
+/// [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) for `list[T]`, [`NoneOr<T>`](crate::values::none::NoneOr) for `None | T`, a
 /// `#[derive(UnpackValue)]` enum for a union. A `ValueOf<T>` is an `UnpackValue` and an
 /// `AllocValue`, so it is both a parameter binding and a return type; and it is the field type
 /// for a Starlark value that Rust code holds on to, because it freezes to a `ValueOf` at the
@@ -81,17 +83,14 @@ pub struct ValueOf<'v, T: StarlarkTypeExpr<'v>>(Value<'v>, PhantomData<fn() -> T
 
 impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     /// `value` if it is a `T`.
-    #[inline]
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
     pub fn new(value: Value<'v>) -> Option<Self> {
-        let matches = T::matches(value);
-        #[cfg(debug_assertions)]
-        crate::values::unpack::check_matches_agreement::<T>(value, matches);
-        matches.then(|| Self::new_unchecked(value))
+        Self::new_with_get(value).map(|(value, _get)| value)
     }
 
     /// `value` and what it is read as, if it is a `T`: [`new`](Self::new) and
     /// [`get`](Self::get) in one read.
-    #[inline]
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
     pub fn new_with_get(value: Value<'v>) -> Option<(Self, T::Get)> {
         let get = T::get(value);
         #[cfg(debug_assertions)]
@@ -181,6 +180,51 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
+    /// Hashes the value into `hasher`, as its type's
+    /// [`write_hash`](StarlarkType::write_hash) does: an error if the value does not hash.
+    /// For a `T` whose values all hash, [`write_hash`](Self::write_hash) is this without the
+    /// `Result`.
+    #[inline]
+    pub fn try_write_hash(self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
+        self.0.write_hash(hasher)
+    }
+
+    /// Whether the two values are equal, as `==` in Starlark says. An error only on excessive
+    /// recursion.
+    #[inline]
+    pub fn try_equals(self, other: ValueOf<'v, T>) -> crate::Result<bool> {
+        self.0.equals(other.0)
+    }
+}
+
+impl<'v, T: StarlarkTypeExprHashable<'v>> ValueOf<'v, T> {
+    /// Hashes the value into `hasher`, as its type's
+    /// [`write_hash`](StarlarkType::write_hash) does. This cannot fail: `T` says that every
+    /// value of it hashes. It is how a type that holds a value of `T` hashes it in a
+    /// `write_hash` that has no `Result` of its own.
+    ///
+    /// Not named `hash`: a string handle is [`Hash`](std::hash::Hash) by its content, which is
+    /// not what a string writes here, and a method of that name would be called in its place.
+    #[inline]
+    pub fn write_hash(self, hasher: &mut StarlarkHasher) {
+        if let Err(e) = self.0.write_hash(hasher) {
+            self.did_not_hash(e)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn did_not_hash(self, e: crate::Error) -> ! {
+        unreachable!(
+            "`{}` is `StarlarkTypeExprHashable`, yet value `{}` did not hash: {}",
+            T::starlark_type_repr(),
+            self.0,
+            e,
+        )
+    }
+}
+
 impl<'v, T: StarlarkType<'v>> ValueOf<'v, T> {
     /// A typed value of a representation of `T`, which is a `T` by construction as for
     /// [`alloc`](Self::alloc).
@@ -202,14 +246,32 @@ impl<'v, T: StarlarkValue<'v> + StarlarkType<'v, Get = ValueTyped<'v, T>>> Value
     }
 }
 
-impl<'v, T: StarlarkValue<'v> + StarlarkType<'v, Get = ValueTyped<'v, T>>> Deref
-    for ValueOf<'v, T>
-{
+/// A type whose handle derefs to what a value of it is used as: a nominal type with one
+/// representation to that representation, a
+/// [predicate type](crate::values::predicate) to its trait object.
+pub trait DerefHandle<'v>: StarlarkTypeExprStable<'v> {
+    /// What the handle derefs to.
+    type Target: ?Sized + 'v;
+
+    /// What `value` is used as.
+    fn deref_handle(value: ValueOf<'v, Self>) -> &'v Self::Target;
+}
+
+impl<'v, T: StarlarkValue<'v> + StarlarkType<'v, Get = ValueTyped<'v, T>>> DerefHandle<'v> for T {
     type Target = T;
 
     #[inline]
-    fn deref(&self) -> &T {
-        self.as_ref()
+    fn deref_handle(value: ValueOf<'v, T>) -> &'v T {
+        value.as_ref()
+    }
+}
+
+impl<'v, T: DerefHandle<'v>> Deref for ValueOf<'v, T> {
+    type Target = T::Target;
+
+    #[inline]
+    fn deref(&self) -> &T::Target {
+        T::deref_handle(*self)
     }
 }
 
@@ -218,7 +280,7 @@ impl<T: StarlarkTypeExpr<'static>> ValueOf<'static, T> {
     ///
     /// Data at the `'static` brand is immortal, so it can be used at every brand; see
     /// [`HeapEdge::immortal`]. The type follows the brand: a
-    /// `ValueOf<'static, ListType<Value<'static>>>` becomes a `ValueOf<'v, ListType<Value<'v>>>`.
+    /// `ValueOf<'static, StarlarkList<'static>>` becomes a `ValueOf<'v, StarlarkList<'v>>`.
     #[inline]
     pub fn at<'v>(self) -> ValueOf<'v, ReinfectStatic<'v, T>>
     where
@@ -239,12 +301,12 @@ impl<'v> From<Value<'v>> for ValueOf<'v, Value<'v>> {
 }
 
 /// A typed value of a single-representation type is a handle to the type by construction.
-impl<'v, T: StarlarkValue<'v> + StarlarkType<'v, Get = ValueTyped<'v, T>>> From<ValueTyped<'v, T>>
+impl<'v, T: StarlarkValue<'v, Type = T> + StarlarkType<'v>> From<ValueTyped<'v, T>>
     for ValueOf<'v, T>
 {
     #[inline]
     fn from(value: ValueTyped<'v, T>) -> Self {
-        Self::new_unchecked(value.to_value())
+        Self::from_representation(value)
     }
 }
 

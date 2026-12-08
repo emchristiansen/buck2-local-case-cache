@@ -26,7 +26,6 @@ use starlark::collections::StarlarkHasher;
 use starlark::eval::Evaluator;
 use starlark::eval::ParametersParser;
 use starlark::typing::Ty;
-use starlark::values::Demand;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
@@ -36,6 +35,7 @@ use starlark::values::Value;
 use starlark::values::starlark_value;
 
 use crate::interpreter::rule_defs::provider::ProviderLike;
+use crate::interpreter::rule_defs::provider::StarlarkProvider;
 use crate::interpreter::rule_defs::provider::callable::UserProviderCallableData;
 use crate::interpreter::rule_defs::provider::callable::UserProviderCallableDataValue;
 
@@ -72,6 +72,11 @@ impl<'v> UserProvider<'v> {
         &self.callable.as_ref().value
     }
 
+    fn field(&self, name: Hashed<&str>) -> Option<Value<'v>> {
+        let index = self.callable_data().fields.get_index_of_hashed(name)?;
+        Some(self.attributes[index])
+    }
+
     fn iter_items(&self) -> impl Iterator<Item = (&str, Value<'v>)> {
         let callable_data = self.callable_data();
         assert_eq!(callable_data.fields.len(), self.attributes.len());
@@ -97,33 +102,28 @@ impl<'v> Display for UserProvider<'v> {
 
 #[starlark_value(type = "Provider")]
 impl<'v> StarlarkValue<'v> for UserProvider<'v> {
-    fn dir_attr(&self) -> Vec<String> {
-        self.callable_data().fields.keys().cloned().collect()
+    fn dir_attr(this: &Self) -> Vec<String> {
+        this.callable_data().fields.keys().cloned().collect()
     }
 
-    fn get_attr(&self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.get_attr_hashed(Hashed::new(attribute), _heap)
+    fn get_attr(this: &Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.field(Hashed::new(attribute))
     }
 
-    fn get_attr_hashed(&self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
-        let index = self.callable_data().fields.get_index_of_hashed(attribute)?;
-        Some(self.attributes[index])
+    fn get_attr_hashed(this: &Self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.field(attribute)
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        let other: &UserProvider = match UserProvider::from_value(other) {
-            Some(other) => other,
-            None => return Ok(false),
-        };
-        if self.callable_data().provider_id != other.callable_data().provider_id {
+    fn equals(this: &Self, other: &Self) -> starlark::Result<bool> {
+        if this.callable_data().provider_id != other.callable_data().provider_id {
             return Ok(false);
         }
-        if self.attributes.len() != other.attributes.len() {
+        if this.attributes.len() != other.attributes.len() {
             // If provider ids are equal, then providers point to the same provider callable,
             // and lengths should be equal. So this code is unreachable.
             return Ok(false);
         }
-        for ((k1, v1), (k2, v2)) in self.iter_items().zip(other.iter_items()) {
+        for ((k1, v1), (k2, v2)) in this.iter_items().zip(other.iter_items()) {
             if k1 != k2 {
                 // If provider ids are equal, then providers point to the same provider callable,
                 // and keys should be equal. So this code is unreachable.
@@ -136,17 +136,18 @@ impl<'v> StarlarkValue<'v> for UserProvider<'v> {
         Ok(true)
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        self.callable_data().provider_id.hash(hasher);
-        for (k, v) in self.iter_items() {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
+        this.callable_data().provider_id.hash(hasher);
+        for (k, v) in this.iter_items() {
             k.hash(hasher);
             v.write_hash(hasher)?;
         }
         Ok(())
     }
 
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_value::<&dyn ProviderLike>(self);
+    #[starlark(implements = StarlarkProvider)]
+    fn provider(this: &Self) -> &'v dyn ProviderLike<'v> {
+        this
     }
 }
 

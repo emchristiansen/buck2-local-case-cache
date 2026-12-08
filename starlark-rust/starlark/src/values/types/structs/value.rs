@@ -36,6 +36,7 @@ use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
 use crate::docs::DocMember;
 use crate::docs::DocProperty;
+use crate::eval::Arguments;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
 use crate::typing::TyStruct;
@@ -45,11 +46,12 @@ use crate::values::StarlarkPagable;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
-use crate::values::ValueError;
+use crate::values::ValueOf;
 use crate::values::comparison::compare_small_map;
 use crate::values::comparison::equals_small_map;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::structs::unordered_hasher::UnorderedHasher;
+use crate::values::types::structs::structs::StructType;
 
 impl<'v> Struct<'v> {
     /// The result of calling `type()` on a struct.
@@ -75,7 +77,11 @@ impl<'v> Struct<'v> {
 
     /// The field named `name`, if there is one.
     pub fn get(&self, name: &str) -> Option<Value<'v>> {
-        self.fields.get_hashed(Hashed::new(name)).copied()
+        self.field(Hashed::new(name))
+    }
+
+    fn field(&self, name: Hashed<&str>) -> Option<Value<'v>> {
+        self.fields.get_hashed(name).copied()
     }
 
     /// The number of fields.
@@ -137,43 +143,50 @@ impl<'v> Display for Struct<'v> {
 
 #[starlark_value(type = Struct::TYPE)]
 impl<'v> StarlarkValue<'v> for Struct<'v> {
-    fn collect_repr_cycle(&self, collector: &mut String) {
+    #[starlark(constructor, ty_custom_function = StructType)]
+    fn r#struct(
+        args: &Arguments<'v, '_>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, Struct<'v>>> {
+        args.no_positional_args(heap)?;
+        // TODO(nga): missing optimization: practically most `struct` invocations are
+        //   performed with fixed named arguments, e.g. `struct(a = 1, b = 2)`.
+        //   In this case we can avoid allocating the map, but instead
+        //   allocate field index once at compilation time and store field values in a vector.
+        Ok(heap.alloc(Struct::new(args.names_map()?)))
+    }
+
+    fn collect_repr_cycle(_this: &Self, collector: &mut String) {
         collector.push_str("struct(...)");
     }
 
-    fn equals(&self, other: Value<'v>) -> crate::Result<bool> {
-        match Struct::from_value(other) {
-            None => Ok(false),
-            Some(other) => equals_small_map(&self.fields, &other.fields, |x, y| x.equals(*y)),
-        }
+    fn equals(this: &Self, other: &Self) -> crate::Result<bool> {
+        equals_small_map(&this.fields, &other.fields, |x, y| x.equals(*y))
     }
 
-    fn compare(&self, other: Value<'v>) -> crate::Result<Ordering> {
-        match Struct::from_value(other) {
-            None => ValueError::unsupported_with(self, "cmp()", other),
-            Some(other) => compare_small_map(
-                &self.fields,
-                &other.fields,
-                |k| k.as_str(),
-                |x, y| x.compare(*y),
-            ),
-        }
+    fn compare(this: &Self, other: &Self) -> crate::Result<Ordering> {
+        compare_small_map(
+            &this.fields,
+            &other.fields,
+            |k| k.as_str(),
+            |x, y| x.compare(*y),
+        )
     }
 
-    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        self.get_attr_hashed(Hashed::new(attribute), heap)
+    fn get_attr(this: &Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.field(Hashed::new(attribute))
     }
 
-    fn get_attr_hashed(&self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.fields.get_hashed(attribute).copied()
+    fn get_attr_hashed(this: &Self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.field(attribute)
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
         // Must use unordered hash because equality is unordered,
         // and `a = b  =>  hash(a) = hash(b)`.
         let mut unordered_hasher = UnorderedHasher::new();
 
-        for (k, v) in self.fields.iter_hashed() {
+        for (k, v) in this.fields.iter_hashed() {
             // Should hash key and value together, so two structs
             // `a=1 b=2` and `a=2 b=1` would produce different hashes.
             let mut entry_hasher = StarlarkHasher::new();
@@ -187,16 +200,16 @@ impl<'v> StarlarkValue<'v> for Struct<'v> {
         Ok(())
     }
 
-    fn dir_attr(&self) -> Vec<String> {
-        self.fields.keys().map(|x| x.as_str().to_owned()).collect()
+    fn dir_attr(this: &Self) -> Vec<String> {
+        this.fields.keys().map(|x| x.as_str().to_owned()).collect()
     }
 
-    fn documentation(&self) -> DocItem {
+    fn documentation(this: &Self) -> DocItem {
         // This treats structs as being value-like, and intentionally generates bad docs in the case
         // of namespace-like usage. See
         // <https://fb.workplace.com/groups/starlark/permalink/1463680027654154/> for some
         // additional discussion
-        let typ = self.self_ty();
+        let typ = this.self_ty();
         DocItem::Member(DocMember::Property(DocProperty { docs: None, typ }))
     }
 
@@ -204,8 +217,8 @@ impl<'v> StarlarkValue<'v> for Struct<'v> {
         Ty::any_struct()
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        Some(self.self_ty())
+    fn typechecker_ty(this: &Self) -> Option<Ty> {
+        Some(this.self_ty())
     }
 }
 

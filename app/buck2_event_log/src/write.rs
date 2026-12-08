@@ -17,8 +17,10 @@ use std::time::SystemTime;
 use buck2_cli_proto::*;
 use buck2_common::argv::SanitizedArgv;
 use buck2_error::BuckErrorContext;
+use buck2_error::internal_error;
 use buck2_events::BuckEvent;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
+use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::working_dir::AbsWorkingDir;
 use buck2_wrapper_common::invocation_id::TraceId;
@@ -39,19 +41,38 @@ use crate::user_event_types::try_get_user_event;
 use crate::utils::Encoding;
 use crate::utils::EventLogErrors;
 use crate::utils::Invocation;
-use crate::wait_for_child_and_log;
 use crate::writer::EventLogType;
 use crate::writer::NamedEventLogWriter;
 use crate::writer::SerializeForLog;
+use crate::writer_lock::WriterLock;
+
+/// The files that a `WriteEventLog` writes.
+pub enum EventLogFiles {
+    /// The command's event log in `logdir`. The oldest logs in `logdir` are removed to leave
+    /// `retained_event_logs` with this one.
+    ///
+    /// The writer holds the log's `WriterLock` while it writes it, for a process that uploads
+    /// the log from its file: see `start_event_log_uploader`.
+    Command {
+        logdir: AbsNormPathBuf,
+        command_name: String,
+        retained_event_logs: usize,
+    },
+    /// Copies of the event log at paths the user chose: of all of it, and of its user events.
+    Copies {
+        event_log: Option<AbsPathBuf>,
+        user_event_log: Option<AbsPathBuf>,
+    },
+}
 
 enum LogWriterState {
     Unopened {
-        logdir: AbsNormPathBuf,
-        extra_path: Option<AbsPathBuf>,
-        extra_user_event_log_path: Option<AbsPathBuf>,
+        files: EventLogFiles,
     },
     Opened {
         writers: Vec<NamedEventLogWriter>,
+        /// Held if the command's event log is what is written.
+        writer_lock: Option<WriterLock>,
     },
     Closed,
 }
@@ -59,40 +80,36 @@ enum LogWriterState {
 pub struct WriteEventLog {
     state: LogWriterState,
     sanitized_argv: SanitizedArgv,
-    command_name: String,
     working_dir: AbsWorkingDir,
     start_time: SystemTime,
     /// Allocation cache. Must be cleaned before use.
     buf: Vec<u8>,
     log_size_counter_bytes: Option<Arc<AtomicU64>>,
-    retained_event_logs: usize,
 }
 
 impl WriteEventLog {
     pub fn new(
-        logdir: AbsNormPathBuf,
+        files: EventLogFiles,
         working_dir: AbsWorkingDir,
-        extra_path: Option<AbsPathBuf>,
-        extra_user_event_log_path: Option<AbsPathBuf>,
         sanitized_argv: SanitizedArgv,
-        command_name: String,
         start_time: SystemTime,
         log_size_counter_bytes: Option<Arc<AtomicU64>>,
-        retained_event_logs: usize,
     ) -> Self {
         Self {
-            state: LogWriterState::Unopened {
-                logdir,
-                extra_path,
-                extra_user_event_log_path,
-            },
+            state: LogWriterState::Unopened { files },
             sanitized_argv,
-            command_name,
             working_dir,
             start_time,
             buf: Vec::new(),
             log_size_counter_bytes,
-            retained_event_logs,
+        }
+    }
+
+    /// The file of the command's event log, once it is open, if that is what is written.
+    pub fn command_log(&self) -> Option<&AbsPath> {
+        match &self.state {
+            LogWriterState::Opened { writer_lock, .. } => writer_lock.as_ref().map(|l| l.log()),
+            LogWriterState::Unopened { .. } | LogWriterState::Closed => None,
         }
     }
 
@@ -150,76 +167,98 @@ impl WriteEventLog {
         }
     }
 
-    async fn ensure_log_writers_opened(&mut self, event: &BuckEvent) -> buck2_error::Result<()> {
-        let (logdir, maybe_extra_path, maybe_extra_user_event_log_path) = match &self.state {
-            LogWriterState::Unopened {
+    /// Opens the log files and writes their header. The files are of the command `trace_id`,
+    /// and `timestamp` goes into the name of the command's log. `write_events` does this
+    /// with its first event, for a log that is not open by then.
+    pub async fn open(
+        &mut self,
+        trace_id: TraceId,
+        timestamp: SystemTime,
+    ) -> buck2_error::Result<()> {
+        let LogWriterState::Unopened { files } = &self.state else {
+            return Err(internal_error!("Event log is opened once"));
+        };
+        let mut writer_lock = None;
+        let writers = match files {
+            EventLogFiles::Command {
                 logdir,
-                extra_path,
-                extra_user_event_log_path,
-            } => (logdir, extra_path, extra_user_event_log_path),
-            LogWriterState::Opened { .. } => return Ok(()),
-            LogWriterState::Closed => {
-                return Err(buck2_error::buck2_error!(
-                    buck2_error::ErrorTag::Tier0,
-                    "Received events after logs were closed"
-                ));
+                command_name,
+                retained_event_logs,
+            } => {
+                tokio::fs::create_dir_all(logdir)
+                    .await
+                    .with_buck_error_context(|| {
+                        format!("Error creating event log directory: `{logdir}`")
+                    })?;
+                remove_old_logs(logdir, *retained_event_logs).await;
+
+                let encoding = Encoding::PROTO_ZSTD;
+                let file_name = &get_logfile_name(timestamp, &trace_id, encoding, command_name)?;
+                let path = EventLogPathBuf {
+                    path: logdir.as_abs_path().join(file_name),
+                    encoding,
+                };
+                let lock = WriterLock::acquire(path.path.clone()).await?;
+                let counter = self.log_size_counter_bytes.clone();
+                match open_event_log_for_writing(path, counter, EventLogType::System).await {
+                    Ok(writer) => {
+                        writer_lock = Some(lock);
+                        vec![writer]
+                    }
+                    Err(e) => {
+                        // Nothing else removes the lock file of a log that does not exist.
+                        lock.release().await;
+                        return Err(e);
+                    }
+                }
+            }
+            EventLogFiles::Copies {
+                event_log,
+                user_event_log,
+            } => {
+                let mut writers = Vec::new();
+                // Gzipped JSON if the path has no extension that says otherwise.
+                if let Some(event_log) = event_log {
+                    writers.push(
+                        open_event_log_for_writing(
+                            EventLogPathBuf::infer_opt(event_log)?.unwrap_or_else(|| {
+                                EventLogPathBuf {
+                                    path: event_log.clone(),
+                                    encoding: Encoding::JSON_GZIP,
+                                }
+                            }),
+                            self.log_size_counter_bytes.clone(),
+                            EventLogType::System,
+                        )
+                        .await?,
+                    );
+                }
+                // JSON lines with no compression if the path has no extension that says
+                // otherwise.
+                if let Some(user_event_log) = user_event_log {
+                    writers.push(
+                        open_event_log_for_writing(
+                            EventLogPathBuf::infer_opt(user_event_log)?.unwrap_or_else(|| {
+                                EventLogPathBuf {
+                                    path: user_event_log.clone(),
+                                    encoding: Encoding::JSON,
+                                }
+                            }),
+                            self.log_size_counter_bytes.clone(),
+                            EventLogType::User,
+                        )
+                        .await?,
+                    );
+                }
+                writers
             }
         };
-        tokio::fs::create_dir_all(logdir)
-            .await
-            .with_buck_error_context(|| {
-                format!("Error creating event log directory: `{logdir}`")
-            })?;
-        remove_old_logs(logdir, self.retained_event_logs).await;
 
-        let encoding = Encoding::PROTO_ZSTD;
-        let file_name = &get_logfile_name(event, encoding, &self.command_name)?;
-        let path = EventLogPathBuf {
-            path: logdir.as_abs_path().join(file_name),
-            encoding,
+        self.state = LogWriterState::Opened {
+            writers,
+            writer_lock,
         };
-        let writer = start_persist_event_log_subprocess(
-            path,
-            event.trace_id()?.clone(),
-            self.log_size_counter_bytes.clone(),
-        )
-        .await?;
-        let mut writers = vec![writer];
-
-        // Also open the user's log file, if any as provided, with no encoding.
-        if let Some(extra_path) = maybe_extra_path {
-            writers.push(
-                open_event_log_for_writing(
-                    EventLogPathBuf::infer_opt(extra_path)?.unwrap_or_else(|| EventLogPathBuf {
-                        path: extra_path.clone(),
-                        encoding: Encoding::JSON_GZIP,
-                    }),
-                    self.log_size_counter_bytes.clone(),
-                    EventLogType::System,
-                )
-                .await?,
-            );
-        }
-
-        // Also open the user's simple log file, if any as provided, json-line formatted with no compression if no extensions are detected.
-        if let Some(extra_user_event_log_path) = maybe_extra_user_event_log_path {
-            writers.push(
-                open_event_log_for_writing(
-                    EventLogPathBuf::infer_opt(extra_user_event_log_path)?.unwrap_or_else(|| {
-                        EventLogPathBuf {
-                            path: extra_user_event_log_path.clone(),
-                            encoding: Encoding::JSON,
-                        }
-                    }),
-                    self.log_size_counter_bytes.clone(),
-                    EventLogType::User,
-                )
-                .await?,
-            );
-        }
-
-        self.state = LogWriterState::Opened { writers };
-        self.log_invocation(event.trace_id()?).await
+        self.log_invocation(trace_id).await
     }
 
     pub fn exit(&mut self) -> impl Future<Output = ()> + 'static + Send + Sync + use<> {
@@ -227,8 +266,11 @@ impl WriteEventLog {
         let state = std::mem::replace(&mut self.state, LogWriterState::Closed);
 
         async move {
-            let mut writers = match state {
-                LogWriterState::Opened { writers } => writers,
+            let (mut writers, writer_lock) = match state {
+                LogWriterState::Opened {
+                    writers,
+                    writer_lock,
+                } => (writers, writer_lock),
                 LogWriterState::Unopened { .. } | LogWriterState::Closed => {
                     // Nothing to do in this case, though this should be unreachable
                     // since we just did a write_ln.
@@ -239,25 +281,26 @@ impl WriteEventLog {
             for writer in writers.iter_mut() {
                 writer.shutdown().await
             }
-
-            // NOTE: We call `into_iter()` here and that implicitly drops the `writer.file`, which
-            // is necessary for an actual `close` call to be send to the child FD (it is a bit of
-            // an odd behavior in Tokio that `shutdown` doesn't do that).
-            let futs = writers
-                .into_iter()
-                .filter_map(|w| w.child())
-                .map(|proc| wait_for_child_and_log(proc, "Event Log"));
-
-            buck2_util::future::join_all(futs.collect::<Vec<_>>()).await;
+            if let Some(writer_lock) = writer_lock {
+                writer_lock.release().await;
+            }
         }
     }
 }
 
-async fn start_persist_event_log_subprocess(
-    path: EventLogPathBuf,
-    trace_id: TraceId,
-    bytes_written: Option<Arc<AtomicU64>>,
-) -> buck2_error::Result<NamedEventLogWriter> {
+/// Starts a process that uploads the event log at `path` of the command `trace_id` while its
+/// writer writes it. It reads the file until the writer releases the log's `WriterLock`, and
+/// so does not end with the process that starts it.
+///
+/// Returns the process, for the caller to report its failure when the command ends. Starts
+/// none if event logs are not uploaded.
+pub fn start_event_log_uploader(
+    path: &AbsPath,
+    trace_id: &TraceId,
+) -> buck2_error::Result<Option<FutureChildOutput>> {
+    if !should_upload_log()? {
+        return Ok(None);
+    }
     let current_exe = std::env::current_exe().buck_error_context("No current_exe")?;
     let mut command = buck2_util::process::async_background_command(current_exe);
     // @oss-disable: #[cfg(unix)]
@@ -266,17 +309,14 @@ async fn start_persist_event_log_subprocess(
         // Ensure that if we get CTRL-C, the persist-event-logs process does not get it.
         command.process_group(0);
     }
-    let manifold_name = &format!("{}{}", trace_id, path.extension());
+    let manifold_name = &format!("{trace_id}{}", Encoding::PROTO_ZSTD.extensions[0]);
     // TODO T184566736: detach subprocess
     command
         .args(["debug", "persist-event-logs"])
         .args(["--manifold-name", manifold_name])
-        .args(["--local-path".as_ref(), path.path.as_os_str()])
+        .args(["--local-path".as_ref(), path.as_os_str()])
         .args(["--trace-id", &trace_id.to_string()]);
-    if !should_upload_log()? {
-        command.arg("--no-upload");
-    };
-    command.stdout(Stdio::null()).stdin(Stdio::piped());
+    command.stdin(Stdio::null()).stdout(Stdio::null());
 
     let block = should_block_on_log_upload()?;
     if block {
@@ -285,28 +325,13 @@ async fn start_persist_event_log_subprocess(
         command.stderr(Stdio::null());
     }
 
-    let mut child = command.spawn().with_buck_error_context(|| {
+    let child = command.spawn().with_buck_error_context(|| {
         format!(
-            "Failed to open event log subprocess for writing at `{}`",
-            path.path.display()
+            "Failed to start the upload of the event log at `{}`",
+            path.display()
         )
     })?;
-    let pipe = child.stdin.take().expect("stdin was piped");
-
-    // Only spawn this if we are going to wait.
-    let process_to_wait_for = if block {
-        Some(FutureChildOutput::new(child))
-    } else {
-        None
-    };
-
-    Ok(NamedEventLogWriter::new(
-        path,
-        pipe,
-        bytes_written,
-        EventLogType::System,
-        process_to_wait_for,
-    ))
+    Ok(Some(FutureChildOutput::new(child, block)))
 }
 
 async fn open_event_log_for_writing(
@@ -331,26 +356,22 @@ async fn open_event_log_for_writing(
         file,
         bytes_written,
         event_log_type,
-        None,
     ))
 }
 
 impl WriteEventLog {
     pub async fn write_events(&mut self, events: &[Arc<BuckEvent>]) -> buck2_error::Result<()> {
-        let mut event_refs = Vec::new();
-        let mut first = true;
-        for event in events {
-            if first {
-                self.ensure_log_writers_opened(event).await?;
-                first = false;
-            }
-
-            event_refs.push(StreamValueForWrite::Event(event.event()));
-        }
-
-        if event_refs.is_empty() {
+        let Some(first) = events.first() else {
             return Ok(());
+        };
+        if let LogWriterState::Unopened { .. } = &self.state {
+            self.open(first.trace_id()?, first.timestamp()).await?;
         }
+
+        let event_refs: Vec<_> = events
+            .iter()
+            .map(|event| StreamValueForWrite::Event(event.event()))
+            .collect();
 
         self.write_ln(&event_refs).await
     }
@@ -378,7 +399,7 @@ impl WriteEventLog {
 
     pub async fn flush_files(&mut self) -> buck2_error::Result<()> {
         let writers = match &mut self.state {
-            LogWriterState::Opened { writers } => writers,
+            LogWriterState::Opened { writers, .. } => writers,
             LogWriterState::Unopened { .. } | LogWriterState::Closed => return Ok(()),
         };
 
@@ -413,6 +434,13 @@ impl SerializeForLog for Invocation {
 pub enum StreamValueForWrite<'a> {
     Result(&'a CommandResult),
     Event(&'a buck2_data::BuckEvent),
+}
+
+impl StreamValueForWrite<'_> {
+    /// Appends this value to `buf` as an uncompressed protobuf event log (`.pb`) holds it.
+    pub fn encode_for_protobuf_log(&self, buf: &mut Vec<u8>) -> buck2_error::Result<()> {
+        self.serialize_to_protobuf_length_delimited(buf)
+    }
 }
 
 impl SerializeForLog for StreamValueForWrite<'_> {
@@ -490,7 +518,7 @@ where
             )
         })?;
 
-    let mut writer = NamedEventLogWriter::new(output_log, file, None, EventLogType::System, None);
+    let mut writer = NamedEventLogWriter::new(output_log, file, None, EventLogType::System);
 
     let mut buf = Vec::new();
     writer.write_events(&mut buf, &[&invocation]).await?;
@@ -568,6 +596,7 @@ mod tests {
     use crate::tail::TailOptions;
     use crate::tail::WriterState;
     use crate::utils::Compression;
+    use crate::writer_lock::is_writer_finished;
 
     impl WriteEventLog {
         async fn new_test(log: EventLogPathBuf) -> buck2_error::Result<Self> {
@@ -576,20 +605,23 @@ mod tests {
                     writers: vec![
                         open_event_log_for_writing(log, None, EventLogType::System).await?,
                     ],
+                    writer_lock: None,
                 },
-                sanitized_argv: Argv {
-                    argv: vec!["buck2".to_owned()],
-                    expanded_argv: ExpandedArgv::from_literals(vec!["buck2".to_owned()]),
-                }
-                .no_need_to_sanitize(),
-                command_name: "testtest".to_owned(),
+                sanitized_argv: sanitized_argv(),
                 working_dir: AbsWorkingDir::current_dir()?,
+                start_time: SystemTime::UNIX_EPOCH,
                 buf: Vec::new(),
                 log_size_counter_bytes: None,
-                start_time: SystemTime::UNIX_EPOCH,
-                retained_event_logs: 5,
             })
         }
+    }
+
+    fn sanitized_argv() -> SanitizedArgv {
+        Argv {
+            argv: vec!["buck2".to_owned()],
+            expanded_argv: ExpandedArgv::from_literals(vec!["buck2".to_owned()]),
+        }
+        .no_need_to_sanitize()
     }
 
     fn make_event() -> BuckEvent {
@@ -876,6 +908,35 @@ mod tests {
             "expecting the stream to end after the writer is reported finished"
         );
 
+        Ok(())
+    }
+
+    /// The writer of a command's event log holds the log's writer lock from when it opens the
+    /// log until it has written all of it.
+    #[tokio::test]
+    async fn test_writer_lock_is_held_while_the_log_is_written() -> buck2_error::Result<()> {
+        let dir = TempDir::new()?;
+        let files = EventLogFiles::Command {
+            logdir: AbsNormPathBuf::try_from(dir.path().canonicalize()?)?,
+            command_name: "build".to_owned(),
+            retained_event_logs: 2,
+        };
+        let mut log = WriteEventLog::new(
+            files,
+            AbsWorkingDir::current_dir()?,
+            sanitized_argv(),
+            SystemTime::UNIX_EPOCH,
+            None,
+        );
+        assert!(log.command_log().is_none());
+
+        log.write_events(&[Arc::new(make_event())]).await?;
+        let path = log.command_log().unwrap().to_owned();
+        assert!(path.exists());
+        assert!(!is_writer_finished(&path).await?);
+
+        log.exit().await;
+        assert!(is_writer_finished(&path).await?);
         Ok(())
     }
 

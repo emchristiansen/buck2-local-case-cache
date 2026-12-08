@@ -1301,18 +1301,10 @@ async fn build_simple_dep_file_for_platform(
     Ok(())
 }
 
-#[buck_test(
-    // test uses symlinks that mess up with eden symlink redirection on MacOS
-    setup_eden = false,
-    data_dir = "dep_files",
-    skip_for_os = ["windows"],
-)]
-async fn test_dep_file_hit_across_configurations_with_stale_entry(
+async fn test_dep_file_hit_across_configurations_with_stale_entry_impl(
     buck: &Buck,
+    expect_hit: bool,
 ) -> anyhow::Result<()> {
-    // TODO(T297763500): This test documents a BUG and asserts the buggy behavior, so it must be
-    // updated once the task is fixed.
-    //
     // platform_b holds its own entry when platform_a builds the action with a changed input, as a
     // test's configuration does when an edited library is built in its default configuration
     // before the test runs. platform_b's entry is then stale and platform_a's is identical.
@@ -1323,26 +1315,72 @@ async fn test_dep_file_hit_across_configurations_with_stale_entry(
     build_simple_dep_file_for_platform(buck, "platform_a", &new_contents).await?;
     check_execution_kind(buck, &[ACTION_EXECUTION_KIND_LOCAL], &WRITE_KINDS).await?;
 
-    // platform_a's identical entry should serve this build. Instead the identical-action lookup
-    // stops at platform_b's own entry, whose dep-file check then misses on `used_input1`, and the
-    // action executes again.
     build_simple_dep_file_for_platform(buck, "platform_b", &new_contents).await?;
-    check_execution_kind(buck, &[ACTION_EXECUTION_KIND_LOCAL], &WRITE_KINDS).await?;
-    check_match_dep_files_events(
-        buck,
-        &[
-            MatchDepFilesEvent {
+    if expect_hit {
+        // platform_a's entry serves the action before platform_b's stale entry gets a dep-file
+        // check.
+        check_execution_kind(
+            buck,
+            &[ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE],
+            &WRITE_KINDS,
+        )
+        .await?;
+        check_match_dep_files_events(
+            buck,
+            &[MatchDepFilesEvent {
                 remote_cache: false,
                 checking_filtered_inputs: false,
-            },
-            MatchDepFilesEvent {
-                remote_cache: false,
-                checking_filtered_inputs: true,
-            },
-        ],
-    )
-    .await?;
+            }],
+        )
+        .await?;
+    } else {
+        // The identical-action lookup stops at platform_b's own entry, whose dep-file check then
+        // misses on `used_input1`.
+        check_execution_kind(buck, &[ACTION_EXECUTION_KIND_LOCAL], &WRITE_KINDS).await?;
+        check_match_dep_files_events(
+            buck,
+            &[
+                MatchDepFilesEvent {
+                    remote_cache: false,
+                    checking_filtered_inputs: false,
+                },
+                MatchDepFilesEvent {
+                    remote_cache: false,
+                    checking_filtered_inputs: true,
+                },
+            ],
+        )
+        .await?;
+    }
     Ok(())
+}
+
+#[buck_test(
+    // test uses symlinks that mess up with eden symlink redirection on MacOS
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["windows"],
+)]
+async fn test_dep_file_hit_across_configurations_with_stale_entry(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.toml"),
+        "[dep_files]\ncross_config_lookup_on_stale_entry = true\n",
+    )?;
+    test_dep_file_hit_across_configurations_with_stale_entry_impl(buck, true).await
+}
+
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["windows"],
+    meta_only = "pins the internal default: cross-config lookup is on by default in open source builds",
+)]
+async fn test_no_dep_file_hit_across_configurations_with_stale_entry_by_default(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    test_dep_file_hit_across_configurations_with_stale_entry_impl(buck, false).await
 }
 
 #[buck_test(setup_eden = false, data_dir = "dep_files", skip_for_os = ["windows"])]
@@ -2636,10 +2674,11 @@ async fn test_canonical_input_paged_analysis(
     // The page-in below needs the page-out to evict, which the default
     // `eviction_policy`, `on_memory_pressure`, does not.
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         concat!(
             "[hydration]\n",
             "enable_paging = true\n",
+            "page_on_remote_volume = true\n",
             "page_out_on_idle = true\n",
             "page_out_min_free_disk_gb = 0\n",
             "eviction_policy = \"on_idle\"\n",

@@ -37,17 +37,18 @@ use crate::docs::multipage::DocModuleInfo;
 use crate::docs::multipage::render_markdown_multipage;
 use crate::environment::Globals;
 use crate::environment::GlobalsBuilder;
-use crate::environment::Methods;
 use crate::environment::MethodsBuilder;
+use crate::values::Absent;
+use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::dict::DictType;
-use crate::values::list::ListType;
+use crate::values::dict::StarlarkDict;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::int::view::IntView;
 
 fn docs_golden_test(test_file_name: &str, doc: DocItem) -> String {
@@ -124,7 +125,6 @@ impl<'v> StarlarkValue<'v> for Magic {}
 
 /// These are where the module docs go
 #[starlark_module]
-#[starlark_types(Obj as Obj)]
 fn module(builder: &mut GlobalsBuilder) {
     const MAGIC: i32 = 42;
 
@@ -162,7 +162,7 @@ fn module(builder: &mut GlobalsBuilder) {
     #[starlark(as_type = Magic)]
     fn Magic(
         #[starlark(require = pos)] a1: i32,
-        #[starlark(require = pos)] a2: Option<i32>,
+        #[starlark(require = pos, default = Absent)] a2: Option<i32>,
         #[starlark(require = pos, default = 1)] step: i32,
     ) -> anyhow::Result<String> {
         let _ = (a1, a2, step);
@@ -170,11 +170,13 @@ fn module(builder: &mut GlobalsBuilder) {
     }
 
     fn with_defaults<'v>(
-        #[starlark(default = ValueOf::empty_list())] explicit_default: ValueOf<
+        #[starlark(default = EmptyList)] explicit_default: ValueOf<
             'v,
-            ListType<StarlarkStr>,
+            StarlarkList<'v, StarlarkStr>,
         >,
-        hidden_default: Option<ValueOf<'v, ListType<StarlarkStr>>>,
+        #[starlark(default = Absent)] hidden_default: Option<
+            ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
+        >,
         #[starlark(default = "my_default")] string_default: &str,
     ) -> anyhow::Result<NoneType> {
         let _unused = (explicit_default, hidden_default, string_default);
@@ -191,6 +193,8 @@ fn module(builder: &mut GlobalsBuilder) {
         let _unused = (a, b, c, undocumented);
         Ok(ValueOf::alloc(heap, Magic))
     }
+
+    builder.type_symbol_as::<Obj>("Obj");
 }
 
 #[starlark_module]
@@ -200,14 +204,14 @@ fn submodule(builder: &mut GlobalsBuilder) {
     }
 
     fn starlark_args<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<StarlarkStr>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkStr>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = args;
         Ok(NoneType)
     }
 
     fn starlark_kwargs<'v>(
-        #[starlark(kwargs)] kwargs: ValueOf<'v, DictType<StarlarkStr, IntView<'v>>>,
+        #[starlark(kwargs)] kwargs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, IntView<'v>>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = kwargs;
         Ok(NoneType)
@@ -238,14 +242,8 @@ struct Obj;
 
 starlark_simple_value!(Obj);
 
-starlark::methods_static!(OBJ_METHODS = object);
-
-#[starlark_value(type = "obj")]
-impl<'v> StarlarkValue<'v> for Obj {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(OBJ_METHODS.methods())
-    }
-}
+#[starlark_value(type = "obj", methods = object)]
+impl<'v> StarlarkValue<'v> for Obj {}
 
 /// These are where the module docs go
 #[starlark_module]
@@ -372,6 +370,16 @@ fn globals_render_signature_at_bottom() {
 #[test]
 fn globals_render_signature_at_bottom_with_linked_type() {
     test_globals_docs_render(true, true);
+}
+
+/// An item rendered alone that is a type is headed "`name` type", and its constructor is
+/// printed with the type's name.
+#[test]
+fn constructor_of_a_type_rendered_alone_has_the_name_of_the_type() {
+    let docs = get_globals().get("Magic").unwrap().documentation();
+    let res = render_doc_item_no_link("Magic", &docs);
+    assert!(res.starts_with("# `Magic` type"), "{res}");
+    assert!(res.contains("def Magic("), "{res}");
 }
 
 #[test]

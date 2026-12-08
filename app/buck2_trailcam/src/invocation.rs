@@ -38,7 +38,7 @@ pub struct InvocationInfo {
     pub command_outcome: Option<String>,
     pub username: Option<String>,
     pub hostname: Option<String>,
-    pub client: Option<String>,
+    pub clients: Vec<String>,
     pub duration_ms: Option<f64>,
     pub command_duration_ms: Option<f64>,
     /// Unix seconds.
@@ -295,7 +295,10 @@ mod tests {
     use super::*;
 
     fn result(r: command_result::Result) -> StreamValue {
-        StreamValue::Result(Box::new(buck2_cli_proto::CommandResult { result: Some(r) }))
+        StreamValue::Result(Box::new(buck2_cli_proto::CommandResult {
+            result: Some(r),
+            event_log_size_bytes: None,
+        }))
     }
 
     fn error(message: &str) -> buck2_data::ErrorReport {

@@ -20,7 +20,6 @@ use serde::Serializer;
 use serde::ser::SerializeMap;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_complex_value;
@@ -35,7 +34,7 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -45,7 +44,7 @@ use starlark::values::string::StarlarkStr;
 pub enum StarlarkSelector<'v> {
     /// Simplest form, backed by dictionary representation
     /// wrapped into `select` function call.
-    Primary(ValueOf<'v, DictType<StarlarkStr, Value<'v>>>),
+    Primary(ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>),
     Sum(Value<'v>, Value<'v>),
 }
 
@@ -88,7 +87,7 @@ impl<'v> Serialize for StarlarkSelector<'v> {
 starlark_complex_value!(pub StarlarkSelector);
 
 impl<'v> StarlarkSelector<'v> {
-    pub fn new(d: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>) -> Self {
+    pub fn new(d: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>) -> Self {
         StarlarkSelector::Primary(d)
     }
 
@@ -249,48 +248,35 @@ impl<'v> StarlarkSelector<'v> {
     }
 }
 
-#[starlark_value(type = "Select")]
+#[starlark_value(type = "Select", methods = selector_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkSelector<'v> {
-    fn to_bool(&self) -> bool {
+    fn to_bool(_this: &Self) -> bool {
         true
     }
 
-    fn radd(&self, left: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
-        let right = heap
-            .alloc(match self {
-                StarlarkSelector::Primary(x) => StarlarkSelector::Primary(*x),
-                StarlarkSelector::Sum(x, y) => StarlarkSelector::Sum(x.to_value(), y.to_value()),
-            })
-            .to_value();
-        Some(Ok(StarlarkSelector::sum(left, right, heap)))
+    fn radd(
+        this: ValueOf<'v, Self>,
+        left: Value<'v>,
+        heap: Heap<'v>,
+    ) -> Option<starlark::Result<Value<'v>>> {
+        Some(Ok(StarlarkSelector::sum(left, this.to_value(), heap)))
     }
 
-    fn add(&self, other: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
-        match self {
-            Self::Primary(v) => {
-                let this = heap.alloc(StarlarkSelector::new(*v)).to_value();
-                Some(Ok(StarlarkSelector::sum(this, other, heap)))
-            }
-            Self::Sum(l, r) => {
-                let this = StarlarkSelector::sum(l.to_value(), r.to_value(), heap);
-                Some(Ok(StarlarkSelector::sum(this, other, heap)))
-            }
-        }
+    fn add(
+        this: ValueOf<'v, Self>,
+        other: Value<'v>,
+        heap: Heap<'v>,
+    ) -> Option<starlark::Result<Value<'v>>> {
+        Some(Ok(StarlarkSelector::sum(this.to_value(), other, heap)))
     }
 
     // used to provide the type documentation here
-    fn get_methods() -> Option<&'static Methods> {
-        Some(SELECTOR_METHODS.methods())
-    }
 }
 
-starlark::methods_static!(SELECTOR_METHODS = selector_methods);
-
 #[starlark_module]
-#[starlark_types(StarlarkSelector<'_> as Select)]
 pub fn register_select(globals: &mut GlobalsBuilder) {
     fn select<'v>(
-        #[starlark(require = pos)] d: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+        #[starlark(require = pos)] d: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkSelector<'v>>> {
         Ok(ValueOf::alloc(heap, StarlarkSelector::new(d)))
@@ -417,6 +403,8 @@ pub fn register_select(globals: &mut GlobalsBuilder) {
     ) -> starlark::Result<bool> {
         StarlarkSelector::select_test(d, eval, func)
     }
+
+    globals.type_symbol::<StarlarkSelector>();
 }
 #[starlark_module]
 pub fn register_select_internal(globals: &mut GlobalsBuilder) {

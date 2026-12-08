@@ -9,6 +9,7 @@
  */
 
 use std::future::Future;
+use std::ops::Deref;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ use buck2_common::legacy_configs::cells::BuckConfigBasedCells;
 use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_common::legacy_configs::parse_buckconfig_metadata;
+use buck2_common::manifold::SharedManifoldClient;
 use buck2_common::sqlite::sqlite_db::SqliteDb;
 use buck2_common::sqlite::sqlite_db::SqliteIdentity;
 use buck2_common::tenant::TenantKey;
@@ -63,6 +65,7 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
+use buck2_events::EventSink;
 use buck2_events::EventSinkWithStats;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
@@ -87,6 +90,7 @@ use buck2_execute::re::ttl_refresh::ReChecker;
 use buck2_execute::re::ttl_refresh::StandaloneTtlRefreshCounters;
 use buck2_execute::re::ttl_refresh::TtlRefresher;
 use buck2_execute_impl::executors::local::ForkserverAccess;
+use buck2_execute_impl::executors::worker::WorkerPool;
 use buck2_execute_impl::materializers::deferred::AccessTimesUpdates;
 use buck2_execute_impl::materializers::deferred::DeferredMaterializer;
 use buck2_execute_impl::materializers::deferred::DeferredMaterializerConfigs;
@@ -123,9 +127,9 @@ use buck2_server_ctx::ctx::LockedPreviousCommandData;
 use buck2_settings::DaemonBuckSettings;
 use buck2_settings::PackageVisibilityDefaultIntersection;
 use buck2_util::future::join_all;
+use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dice::Dice;
-use dice::EvictionPolicy;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
 use fbinit::FacebookInit;
@@ -150,7 +154,8 @@ use crate::daemon::disk_state::delete_unknown_disk_state;
 use crate::daemon::disk_state::maybe_initialize_dep_file_sqlite_db;
 use crate::daemon::disk_state::maybe_initialize_incremental_sqlite_db;
 use crate::daemon::disk_state::maybe_initialize_materializer_sqlite_db;
-use crate::daemon::forkserver::maybe_launch_forkserver;
+use crate::daemon::event_log::DaemonEventLogSender;
+use crate::daemon::forkserver::launch_forkserver;
 use crate::daemon::io_provider::create_io_provider;
 use crate::daemon::panic::DaemonStatePanicDiceDump;
 use crate::daemon::server::BuckdServerInitPreferences;
@@ -190,6 +195,9 @@ pub(crate) struct PersistedDepFileCache {
 /// to be shared independently of tenant-specific DICE state.
 #[derive(Allocative)]
 pub struct TenantState {
+    /// Ahead of `dice_manager`, because fields drop in this order and this one holds the
+    /// generation's disk lease: an eviction waits for the lease, and must not wait for the
+    /// engine's memory behind it.
     pub repo: Arc<RepoState>,
 
     /// Which generation of which tenant this is. Reported in command telemetry.
@@ -204,6 +212,37 @@ pub struct TenantState {
     pub(crate) eviction_gate: Arc<EvictionGate>,
     #[allocative(skip)]
     disk_ownership: Arc<Semaphore>,
+}
+
+/// Drops its value on a thread of its own.
+///
+/// For a tenant generation's state and engine, where they may be the last reference. Freeing
+/// them can take seconds, and longer once they have been swapped out, which is too long for a
+/// thread of either runtime.
+pub(crate) struct DropOnOwnThread<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> DropOnOwnThread<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+}
+
+impl<T: Send + 'static> Deref for DropOnOwnThread<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("Present until dropped")
+    }
+}
+
+impl<T: Send + 'static> Drop for DropOnOwnThread<T> {
+    fn drop(&mut self) {
+        let value = self.0.take();
+        // A closure that gets no thread is dropped here, and the value with it.
+        if let Err(error) = thread_spawn("buck2-tenant-drop", move || drop(value)) {
+            tracing::warn!("Dropped tenant state without a thread for it: {error:#}");
+        }
+    }
 }
 
 /// Identity of one tenant generation.
@@ -334,12 +373,8 @@ pub struct RepoState {
     /// If enabled, paranoid RE downloads.
     pub paranoid: Option<ParanoidDownloader>,
 
-    /// The RE connection for this repo, managed such that all concurrently active build commands
-    /// use the same connection. Once there are no active build commands, the connection is
-    /// terminated.
-    pub re_client_manager: Arc<ReConnectionManager>,
     /// The use case this repo's own RE traffic runs under, such as the daemon's TTL refresh
-    /// when it asks the CAS through this repo's connection.
+    /// when it asks the CAS on this repo's behalf.
     pub(crate) re_use_case: RemoteExecutorUseCase,
 
     /// Executor for blocking I/O against this repo's project root.
@@ -381,6 +416,11 @@ pub struct RepoState {
     /// Resource-pressure thresholds for automatic idle page-out, selected for this tenant's
     /// isolation. `None` disables automatic idle page-out for this tenant.
     pub(crate) page_out_on_idle: Option<PageOutThresholds>,
+
+    /// The worker pool of the commands that keep persistent workers across commands
+    /// (`buck2.persistent_workers_across_commands`). The first such command creates it.
+    #[allocative(skip)]
+    shared_worker_pool: parking_lot::Mutex<Option<Arc<WorkerPool>>>,
 }
 
 struct TenantStateInit<'a> {
@@ -425,6 +465,7 @@ impl IoRequest for TenantInitializationGate {
 }
 
 struct DaemonSharedServices<'a> {
+    re_client_manager: &'a Arc<ReConnectionManager>,
     blocking_executor_factory: &'a BlockingExecutorFactory,
     scribe_sink: Option<&'a Arc<dyn EventSinkWithStats>>,
     memory_tracker: Option<&'a MemoryTrackerHandle>,
@@ -593,11 +634,6 @@ impl TenantState {
             .buck_error_context("Error initializing DigestConfig")?;
         init_induced_cache_misses(digest_config.cas_digest_config())?;
 
-        // TODO(rafaelc): merge configs from all cells once they are consistent
-        let static_metadata = Arc::new(RemoteExecutionStaticMetadata::from_legacy_config(
-            root_config,
-        )?);
-
         let mut cell_configs: BuckMutMap<CellName, _> = BuckMutMap::default();
         for (cell, _) in cells.cells() {
             let config = legacy_cells.parse_single_cell(cell, &fs).await?;
@@ -644,11 +680,8 @@ impl TenantState {
         let cache_dir_path = paths.cache_dir_path();
         let valid_cache_dirs = paths.valid_cache_dirs();
 
-        let disk_state_core = init_ctx
-            .daemon_startup_config
-            .startup_options
-            .materializer_v2_version
-            .is_some_and(|wanted| disk_state::ROLLOUT_VERSION >= wanted);
+        let disk_state_core =
+            disk_state::selected_by(&init_ctx.daemon_startup_config.startup_options);
         let deferred_materializer_configs = {
             let defer_write_actions = root_config
                 .parse::<RolloutPercentage>(BuckconfigKeyRef {
@@ -815,15 +848,7 @@ impl TenantState {
         let incremental_db_state = Arc::new(incremental_db_state);
         let materializer_state_identity = materializer_db.as_ref().map(|d| d.identity().clone());
 
-        let re_client_manager = Arc::new(ReConnectionManager::new(
-            fb,
-            false,
-            10,
-            static_metadata.dupe(),
-            Some(paths.re_logs_dir()),
-            paths.buck_out_path(),
-            init_ctx.daemon_startup_config.startup_options.paranoid,
-        ));
+        let re_client_manager = shared.re_client_manager.dupe();
         // Used only to dispatch events to scribe that are not associated with a specific command
         // (ex. materializer clean up events).
         let daemon_dispatcher = if let Some(sink) = shared.scribe_sink {
@@ -962,7 +987,7 @@ impl TenantState {
             .startup_options
             .hydration
             .as_ref()
-            .is_some_and(|hydration| hydration.eviction_policy == EvictionPolicy::OnMemoryPressure);
+            .is_some_and(|hydration| hydration.eviction_policy.evicts_on_memory_pressure());
         // Under `on_memory_pressure` only the memory tracker evicts, so without one an idle
         // page-out would write rows for values that never leave memory.
         let evictions_impossible = evicts_on_memory_pressure && shared.memory_tracker.is_none();
@@ -996,7 +1021,7 @@ impl TenantState {
             #[cfg(fbcode_build)]
             format!(
                 "respect-file-symlinks:{}",
-                static_metadata.respect_file_symlinks
+                re_client_manager.static_metadata().respect_file_symlinks
             ),
             "disable-eager-write-dispatch-v2:true".to_owned(),
             format!("use-eden-thrift-read:{}", use_eden_thrift_read),
@@ -1028,7 +1053,6 @@ impl TenantState {
             persisted_dep_file_cache,
             dep_file_cache,
             paranoid,
-            re_client_manager,
             re_use_case: invocation_re_use_case(root_config)?,
             blocking_executor,
             buckconfig_metadata: parse_buckconfig_metadata(root_config),
@@ -1045,6 +1069,7 @@ impl TenantState {
                 .unwrap_or_else(RolloutPercentage::never)
                 .roll(),
             page_out_on_idle,
+            shared_worker_pool: parking_lot::Mutex::new(None),
         });
 
         #[cfg(fbcode_build)]
@@ -1083,6 +1108,23 @@ impl TenantState {
 }
 
 impl RepoState {
+    /// The worker pool kept across the commands of this repo, with a command's settings applied.
+    pub(crate) fn shared_worker_pool(
+        &self,
+        graceful_shutdown_timeout_s: Option<u32>,
+        idle_timeout: Duration,
+    ) -> Arc<WorkerPool> {
+        let pool = self
+            .shared_worker_pool
+            .lock()
+            .get_or_insert_with(|| {
+                WorkerPool::across_commands(graceful_shutdown_timeout_s, idle_timeout)
+            })
+            .dupe();
+        pool.begin_command(graceful_shutdown_timeout_s, idle_timeout);
+        pool
+    }
+
     fn create_materializer(
         disk_state_core: bool,
         fs: ProjectRoot,
@@ -1765,7 +1807,18 @@ impl TenantStateRegistry {
                     )
                 })
                 .collect();
-            drop(entries);
+            // The generations' work refers to their state too. Waiting for it first makes
+            // the references given up below the last ones, so that the state is dropped
+            // there and not by whichever task ends last.
+            futures::stream::iter(scopes.clone())
+                .map(|scope| async move { scope.wait_for_spawned().await })
+                .buffer_unordered(16)
+                .collect::<Vec<_>>()
+                .await;
+            // This releases the generations' disk leases part of the way through: a
+            // `TenantState` drops what holds its lease first. The rest is memory, which the
+            // eviction does not wait for.
+            drop(DropOnOwnThread::new(entries));
             futures::stream::iter(scopes)
                 .map(|scope| async move { scope.wait().await })
                 .buffer_unordered(16)
@@ -1809,6 +1862,7 @@ impl TenantStateRegistry {
                 key: entry.spec.key().clone(),
                 generation: entry.generation,
                 initialized: entry.is_initialized(),
+                pending_registrations: entry.registrants.load(Ordering::Acquire),
             })
             .collect();
         result.sort_by(|a, b| {
@@ -1846,6 +1900,8 @@ pub struct TenantStateInfo {
     pub key: TenantKey,
     pub generation: u64,
     pub initialized: bool,
+    /// Registrations of the generation that have not completed.
+    pub pending_registrations: usize,
 }
 
 /// Whether the daemon may drain when the evicted generation was its last tenant.
@@ -1899,27 +1955,23 @@ fn tenant_paths_from_client_context(
     )))
 }
 
-/// Asks the CAS through whichever tenant the daemon serves at the time of the pass. The walk
-/// over the digest interner is the daemon's, not a tenant's: a shared daemon outlives the
-/// tenant it started with, and that tenant's RE connection and log directory go with it when
-/// it is cleaned.
+/// Asks the CAS under the use case of whichever tenant the daemon serves at the time of the
+/// pass. The walk over the digest interner is the daemon's, not a tenant's: a shared daemon
+/// outlives the tenant it started with.
 struct LiveTenantPresenceChecker {
     data: Arc<OnceLock<Weak<DaemonStateData>>>,
 }
 
 impl PresenceChecker for LiveTenantPresenceChecker {
     fn begin_pass(&self) -> Box<dyn PassPresenceChecker> {
-        let tenant = self
-            .data
-            .get()
-            .and_then(Weak::upgrade)
-            .and_then(|data| data.tenants.live_tenant());
+        let data = self.data.get().and_then(Weak::upgrade);
+        let tenant = data
+            .as_ref()
+            .and_then(|data| Some((data, data.tenants.live_tenant()?)));
         match tenant {
-            Some(tenant) => ReChecker::new(
-                tenant.repo.re_client_manager.dupe(),
-                tenant.repo.re_use_case,
-            )
-            .begin_pass(),
+            Some((data, tenant)) => {
+                ReChecker::new(data.re_client_manager.dupe(), tenant.repo.re_use_case).begin_pass()
+            }
             None => Box::new(NoTenantPresenceChecker),
         }
     }
@@ -1948,6 +2000,12 @@ impl PassPresenceChecker for NoTenantPresenceChecker {
 pub struct DaemonStateData {
     tenants: TenantStateRegistry,
     tenant_state_factory: TenantStateFactory,
+
+    /// The daemon's RE connection, shared by the commands of every tenant so that they use one
+    /// RE client: constructing an RE client reconfigures logging for the whole process, taking
+    /// it away from any other that is live. The connection is open while a command of any
+    /// tenant holds it, and closed once none does.
+    pub(crate) re_client_manager: Arc<ReConnectionManager>,
 
     /// Daemon-wide scheduling resources for repo-scoped blocking executors.
     pub blocking_executor_factory: Arc<BlockingExecutorFactory>,
@@ -2002,6 +2060,7 @@ fn _assert_send_sync(
     DaemonStateData {
         tenants,
         tenant_state_factory,
+        re_client_manager,
         blocking_executor_factory,
         forkserver,
         scribe_sink,
@@ -2020,6 +2079,7 @@ fn _assert_send_sync(
     fn assert<T: Send + Sync>(_: &T) {}
     assert(tenants);
     assert(tenant_state_factory);
+    assert(re_client_manager);
     assert(blocking_executor_factory);
     assert(forkserver);
     assert(scribe_sink);
@@ -2080,6 +2140,7 @@ impl DaemonStateData {
 
     fn repo_shared_services(&self) -> DaemonSharedServices<'_> {
         DaemonSharedServices {
+            re_client_manager: &self.re_client_manager,
             blocking_executor_factory: &self.blocking_executor_factory,
             scribe_sink: self.scribe_sink.as_ref(),
             memory_tracker: self.memory_tracker.as_ref(),
@@ -2129,6 +2190,17 @@ impl DaemonStateData {
                 },
             )
             .await
+    }
+
+    /// The paths of the tenant a client command addresses, without setting that tenant up.
+    pub(crate) fn tenant_paths_for_client_context(
+        &self,
+        client_context: &ClientContext,
+    ) -> buck2_error::Result<TenantPaths> {
+        match tenant_paths_from_client_context(client_context)? {
+            Some(paths) => Ok(paths),
+            None => Ok(self.tenant_for_legacy_client()?.repo.paths.without_lease()),
+        }
     }
 
     /// Select a tenant for an RPC added before requests carried a client context.
@@ -2519,8 +2591,7 @@ impl DaemonState {
             // the materializer creating buck-out first. One daemon-global forkserver serves every
             // repo; requests carry an absolute cwd.
             tracing::info!("Launching forkserver...");
-            let forkserver = maybe_launch_forkserver(
-                root_config,
+            let forkserver = launch_forkserver(
                 &invocation_paths,
                 memory_tracker.as_ref().map(|m| &m.cgroup_tree),
                 &invocation_paths.isolation,
@@ -2533,6 +2604,20 @@ impl DaemonState {
                 .startup_options
                 .routing
                 .is_shared();
+            // Configured from the tenant the daemon starts with: every tenant of a daemon
+            // configures RE the same way, which is part of what selects the daemon.
+            // TODO(rafaelc): merge configs from all cells once they are consistent
+            let re_client_manager = Arc::new(ReConnectionManager::new(
+                fb,
+                false,
+                10,
+                Arc::new(RemoteExecutionStaticMetadata::from_legacy_config(
+                    root_config,
+                )?),
+                Some(invocation_paths.re_logs_dir()?),
+                invocation_paths.daemon_working_dir()?,
+                init_ctx.daemon_startup_config.startup_options.paranoid,
+            ));
             let shared_stash = unidaemon
                 .then(|| -> buck2_error::Result<_> {
                     Ok(SharedStash {
@@ -2564,6 +2649,7 @@ impl DaemonState {
                     &legacy_cells,
                     root_config,
                     DaemonSharedServices {
+                        re_client_manager: &re_client_manager,
                         blocking_executor_factory: &blocking_executor_factory,
                         scribe_sink: scribe_sink.as_ref(),
                         memory_tracker: memory_tracker.as_ref(),
@@ -2599,6 +2685,7 @@ impl DaemonState {
             let data = Arc::new(DaemonStateData {
                 tenants,
                 tenant_state_factory,
+                re_client_manager,
                 blocking_executor_factory,
                 forkserver,
                 scribe_sink,
@@ -2629,25 +2716,25 @@ impl DaemonState {
             .map(|maybe_scribe| maybe_scribe.map(|scribe| Arc::new(scribe) as _))
     }
 
-    /// Prepares an event stream for a request by bootstrapping an event source and EventDispatcher pair. The given
-    /// EventDispatcher will log to the returned EventSource and (optionally) to Scribe if enabled via buckconfig.
-    pub async fn prepare_events(
+    /// The source of a command's events for its client, and the dispatcher that sends them
+    /// there, to Scribe, and to `event_log` if the daemon writes one of the command.
+    pub(crate) async fn prepare_events(
         &self,
         trace_id: TraceId,
+        event_log: Option<DaemonEventLogSender>,
     ) -> buck2_error::Result<(ChannelEventSource, EventDispatcher)> {
         // facebook only: logging events to Scribe.
         facebook_only();
         let (events, sink) = buck2_events::create_source_sink_pair();
         let data = self.data();
-        let dispatcher = if let Some(scribe_sink) = data.scribe_sink.dupe() {
-            EventDispatcher::new(
-                trace_id,
-                self.data.daemon_id.dupe(),
-                TeeSink::new(scribe_sink.to_event_sync(), sink),
-            )
-        } else {
-            EventDispatcher::new(trace_id, self.data.daemon_id.dupe(), sink)
-        };
+        let mut sink: Arc<dyn EventSink> = Arc::new(sink);
+        if let Some(event_log) = event_log {
+            sink = Arc::new(event_log.tee(sink));
+        }
+        if let Some(scribe_sink) = data.scribe_sink.dupe() {
+            sink = Arc::new(TeeSink::new(scribe_sink.to_event_sync(), sink));
+        }
+        let dispatcher = EventDispatcher::new(trace_id, self.data.daemon_id.dupe(), sink);
         Ok((events, dispatcher))
     }
 
@@ -2709,6 +2796,7 @@ impl DaemonState {
             events: dispatcher,
             tenant,
             daemon: data.dupe(),
+            manifold_client: SharedManifoldClient::new(),
             _drop_guard: drop_guard,
         })
     }

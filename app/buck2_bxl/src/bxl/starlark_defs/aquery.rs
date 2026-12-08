@@ -26,7 +26,6 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
@@ -37,8 +36,9 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 
 use crate::bxl::starlark_defs::context::BxlContext;
@@ -73,14 +73,8 @@ pub(crate) struct StarlarkAQueryCtx<'v> {
     global_cfg_options_override: GlobalCfgOptions,
 }
 
-starlark::methods_static!(AQUERY_METHODS = aquery_methods);
-
-#[starlark_value(type = "bxl.AqueryContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(AQUERY_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.AqueryContext", no_freeze, methods = aquery_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {}
 
 impl<'v> StarlarkAQueryCtx<'v> {
     pub(crate) fn new(
@@ -111,11 +105,11 @@ pub(crate) async fn get_aquery_env(
 
 #[derive(UnpackValue)]
 enum UnpackActionNodes<'v> {
-    ActionQueryNodes(ValueOf<'v, ListType<StarlarkActionQueryNode>>),
+    ActionQueryNodes(ValueOf<'v, StarlarkList<'v, StarlarkActionQueryNode>>),
     ActionQueryNodesSet(ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>),
     ConfiguredProviders(AnyProvidersExprArg<'v>),
     ConfiguredTargets(ConfiguredTargetListExprArg<'v>),
-    StarlarkActions(ValueOf<'v, ListType<StarlarkAction>>),
+    StarlarkActions(ValueOf<'v, StarlarkList<'v, StarlarkAction>>),
 }
 
 // Aquery operates on `ActionQueryNode`s. Under the hood, the target set of action query nodes is obtained
@@ -199,8 +193,8 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkAQueryCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
         universe: UnpackActionNodes<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
         let set = this
@@ -331,7 +325,7 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
     fn eval<'v>(
         this: &StarlarkAQueryCtx<'v>,
         query: &'v str,
-        #[starlark(default = NoneOr::None)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
+        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let query_args = match query_args {

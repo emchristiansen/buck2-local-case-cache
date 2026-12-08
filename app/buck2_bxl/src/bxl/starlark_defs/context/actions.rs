@@ -38,7 +38,6 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use pagable::Pagable;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::values::Heap;
@@ -48,7 +47,7 @@ use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::starlark_value;
 use strong_hash::StrongHash;
 
@@ -197,7 +196,7 @@ pub(crate) struct BxlActions<'v> {
 
 /// Dependencies configured for the bxl action's execution platform, by the label they were
 /// requested as.
-type Deps<'v> = ValueOf<'v, DictType<StarlarkProvidersLabel, Dependency<'v>>>;
+type Deps<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkProvidersLabel, Dependency<'v>>>;
 
 impl<'v> BxlActions<'v> {
     pub(crate) async fn new<'c>(
@@ -267,14 +266,8 @@ async fn alloc_deps<'v>(
     Ok(heap.alloc(AllocDict(deps)))
 }
 
-starlark::methods_static!(BXL_ACTIONS_METHODS = bxl_actions_methods);
-
-#[starlark_value(type = "bxl.Actions", no_freeze)]
-impl<'v> StarlarkValue<'v> for BxlActions<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_ACTIONS_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.Actions", no_freeze, methods = bxl_actions_methods)]
+impl<'v> StarlarkValue<'v> for BxlActions<'v> {}
 
 /// The bxl action context is the context for creating actions. This context is obtained after
 /// performing execution platform resolution based on a set of given dependencies and toolchains.

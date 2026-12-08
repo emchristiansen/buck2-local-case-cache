@@ -32,7 +32,9 @@ separate output and cache state. The key accepts a hostname share such as
 testing; every client of a host then agrees on its routing. Hosts that cannot
 run a shared daemon (today: anything but Linux) keep one daemon per isolation
 directory whatever the share says, as does `--no-buckd`. The `daemon_routing`
-command metadata records the mode in use.
+command metadata records the mode in use. A shared daemon runs the disk-state
+materializer whatever `[buck2] materializer_v2_version` says of its rollout;
+unshared daemons follow that rollout.
 
 A tenant is a `(project root, isolation directory)` pair. Clients select the
 shared daemon by a compatibility key, a BLAKE3 hash of the binary version, user
@@ -47,7 +49,9 @@ daemon for its own key. A client of the same release connects to the same proxy
 to learn which namespace and generation serve the tenant, and sends that
 generation with every command; the proxy's connection files are the only
 record of the tenant. Routing is a daemon startup setting, so a daemon only
-serves tenants routed the same way.
+serves tenants routed the same way. So is the `[buck2_re_client]` section of
+the root `.buckconfig`, apart from `override_use_case`: tenants that configure
+remote execution differently do not share a daemon.
 
 `buck2 kill` evicts the selected tenant from the daemon and cancels its work.
 Eviction waits for cancellation and cleanup before returning. A later command
@@ -121,7 +125,11 @@ directory of the checkout that started the daemon, keyed by the daemon id,
 outside every disposable tenant tree. So is the disk-state materializer's
 stash of local content, keyed by namespace next to the forkserver state, so
 that cleaning or evicting any tenant leaves what the others are served from in
-place; the CAS TTL refresh runs through whichever tenant is live.
+place; the CAS TTL refresh runs under the use case of whichever tenant is live.
+The remote execution connection is the daemon's as well: commands of every
+tenant share one session, the client-side limits in `[buck2_re_client]` bound
+the daemon rather than each tenant, and the session's client logs are kept
+next to the stash.
 Evicting a tenant releases its roots after admitted commands finish; other
 tenants keep running on the shared engine.
 
@@ -132,13 +140,13 @@ run. Note that they won't kill the daemon associated with custom isolation dirs.
 To do that, run using the `--isolation-dir` option
 (`buck2 --isolation-dir <dir> <command>`)
 
+The `buck2 killall` command also kills the daemon. By default it kills every
+buck2 process on the machine; pass `--in-isolation-dir <dir>` and/or `--repo` to
+only kill processes using that isolation dir and/or running in the current
+repository.
+
 <FbInternalOnly>
 
-The Daemon is also killed when:
-
-- The `buck2 killall` command is run. By default it kills every buck2 process
-  on the machine; pass `--in-isolation-dir <dir>` and/or `--repo` to only kill
-  processes using that isolation dir and/or running in the current repository.
-- A new buck2 version is available.
+The Daemon is also killed when a new buck2 version is available.
 
 </FbInternalOnly>

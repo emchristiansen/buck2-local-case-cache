@@ -40,33 +40,55 @@ use syn::spanned::Spanned;
 /// #[buck_settings_section(name = "hydration", version = 3, scope = daemon)]
 /// pub struct Hydration {
 ///     /// What the setting does.
-///     #[setting(default = false, overridable_in(CommandLine, LocalSettings))]
+///     #[setting(
+///         internal_default = false,
+///         oss_default = false,
+///         overridable_in(CommandLine, LocalSettings)
+///     )]
 ///     defer_field_reads: Option<bool>,
 /// }
 /// ```
 ///
 /// Every field is an `Option<T>` holding what the settings layers set, `None`
-/// when no layer did, and carries one `#[setting(...)]` with:
+/// when no layer did. A list is an `Option<Vec<T>>`, written as a TOML array;
+/// a higher layer replaces the whole list. Each field carries one
+/// `#[setting(...)]` with:
 ///
 /// - `overridable_in(...)`, required: which override sources may set the
 ///   key, from `CommandLine` and `LocalSettings`. The repository file and
 ///   rollouts always may. `overridable_in()` makes the key an enforcement
 ///   control nothing local can change.
-/// - `default = <expr>`: the value when no layer set the key, in both
-///   internal and OSS builds. `internal_default` and `oss_default` set one
-///   side. A key with both defaults gets an accessor returning `T`; a key
+/// - `internal_default = <expr>` and `oss_default = <expr>`: the values when
+///   no layer set the key, for internal and OSS builds respectively. Fill
+///   them out separately: the two builds migrate differently, so an internal
+///   default that preserves existing behavior during a migration usually
+///   differs from the OSS default, which typically flips to the new behavior
+///   at once. A key with both defaults gets an accessor returning `T`; a key
 ///   missing either gets one returning `Option<T>`, for keys whose unset
 ///   value means "fall back to buckconfig".
+/// - `internal_e2e_test_default = <expr>` and `oss_e2e_test_default = <expr>`, both
+///   optional: the values when no layer or buckconfig fallback set the key
+///   and the command runs with `$BUCK2_TEST_E2E_DEFAULTS`, for internal and
+///   OSS builds respectively. A key without the flavor for this build keeps
+///   its usual default under the variable.
 /// - `buckconfig_fallback = "section.property"`: the buckconfig key read,
 ///   before the defaults apply, when no layer set the key, for keys whose
-///   values still live in buckconfigs. The accessor then takes a
+///   values still live in buckconfigs. Add one only when migrating a
+///   buckconfig key that already exists in use. A new setting that
+///   never lived in a buckconfig should not get a fallback. The accessor
+///   then takes a
 ///   `&mut dyn BuckconfigSource` and returns a `Result`, so every call site
 ///   says which config the fallback is read from, and dropping the fallback
 ///   later breaks exactly those call sites. `oss_buckconfig_fallback` is the
 ///   same for a fallback only open source builds still read. `T` must
-///   implement `FromStr`.
+///   implement `FromStr`; for a list its elements must, and the buckconfig
+///   value is split on commas, buckconfig having no lists of its own.
 /// - `accessor = <name>`: the accessor's name when the field's name is taken
 ///   by a hand-written one.
+///
+/// The struct and every key need a doc comment, written for someone setting
+/// the key: `buck2 docs settings` publishes them as the settings reference,
+/// and `buck2 audit settings --detailed` prints them.
 ///
 /// The struct gets the serde and `Allocative` derives, an accessor per key,
 /// and an implementation of `SettingsSection` whose metadata carries the doc
@@ -141,6 +163,8 @@ fn parse_section_args(attr: proc_macro2::TokenStream) -> syn::Result<SectionArgs
 struct SettingArgs {
     internal_default: Option<Expr>,
     oss_default: Option<Expr>,
+    internal_e2e_test_default: Option<Expr>,
+    oss_e2e_test_default: Option<Expr>,
     overridable_in: Option<Vec<Ident>>,
     accessor: Option<Ident>,
     /// `section.property`, and whether only open source builds read it.
@@ -161,9 +185,6 @@ fn parse_setting_args(attrs: &[Attribute], field: &Ident) -> syn::Result<Setting
             ));
         }
         found = true;
-        // Explicit sides win over `default`, whatever the order they are written in.
-        let mut internal_explicit = false;
-        let mut oss_explicit = false;
         attr.parse_args_with(|input: ParseStream| {
             while !input.is_empty() {
                 let key: Ident = input.parse()?;
@@ -187,25 +208,21 @@ fn parse_setting_args(attrs: &[Attribute], field: &Ident) -> syn::Result<Setting
                         args.buckconfig_fallback =
                             Some((fallback, option == "oss_buckconfig_fallback"));
                     }
-                    "default" => {
-                        input.parse::<Token![=]>()?;
-                        let expr: Expr = input.parse()?;
-                        if !internal_explicit {
-                            args.internal_default = Some(expr.clone());
-                        }
-                        if !oss_explicit {
-                            args.oss_default = Some(expr);
-                        }
-                    }
                     "internal_default" => {
                         input.parse::<Token![=]>()?;
                         args.internal_default = Some(input.parse()?);
-                        internal_explicit = true;
                     }
                     "oss_default" => {
                         input.parse::<Token![=]>()?;
                         args.oss_default = Some(input.parse()?);
-                        oss_explicit = true;
+                    }
+                    "internal_e2e_test_default" => {
+                        input.parse::<Token![=]>()?;
+                        args.internal_e2e_test_default = Some(input.parse()?);
+                    }
+                    "oss_e2e_test_default" => {
+                        input.parse::<Token![=]>()?;
+                        args.oss_e2e_test_default = Some(input.parse()?);
                     }
                     "overridable_in" => {
                         let content;
@@ -229,8 +246,9 @@ fn parse_setting_args(attrs: &[Attribute], field: &Ident) -> syn::Result<Setting
                         return Err(syn::Error::new(
                             key.span(),
                             format!(
-                                "unknown setting option `{other}`; expected `default`, \
-                                `internal_default`, `oss_default`, `overridable_in`, \
+                                "unknown setting option `{other}`; expected \
+                                `internal_default`, `oss_default`, `internal_e2e_test_default`, \
+                                `oss_e2e_test_default`, `overridable_in`, \
                                 `buckconfig_fallback`, `oss_buckconfig_fallback` or `accessor`"
                             ),
                         ));
@@ -279,11 +297,20 @@ fn docs(attrs: &[Attribute]) -> String {
 }
 
 fn option_inner(ty: &Type) -> Option<&Type> {
+    single_type_argument(ty, "Option")
+}
+
+fn vec_inner(ty: &Type) -> Option<&Type> {
+    single_type_argument(ty, "Vec")
+}
+
+/// `T` of a type written as `wrapper<T>`.
+fn single_type_argument<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
     let Type::Path(path) = ty else {
         return None;
     };
     let segment = path.path.segments.last()?;
-    if segment.ident != "Option" {
+    if segment.ident != wrapper {
         return None;
     }
     let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
@@ -315,6 +342,13 @@ fn expand(
         ));
     };
     let section_doc = docs(&item.attrs);
+    if section_doc.trim().is_empty() {
+        return Err(syn::Error::new(
+            item.ident.span(),
+            "a settings section needs a doc comment: it is the section's entry in the settings \
+            reference (`buck2 docs settings`) and in `buck2 audit settings --detailed`",
+        ));
+    }
     let struct_name = item.ident.clone();
     let scope = Ident::new(
         if scope == "daemon" {
@@ -340,6 +374,9 @@ fn expand(
                 )
             })?
             .clone();
+        // As written in the declaration; token streams print with spaces
+        // around punctuation.
+        let type_name = quote!(#inner).to_string().replace(' ', "");
         let setting = parse_setting_args(&field.attrs, &name)?;
         field.attrs.retain(|attr| !attr.path().is_ident("setting"));
         let doc_attrs: Vec<Attribute> = field
@@ -349,6 +386,13 @@ fn expand(
             .cloned()
             .collect();
         let doc = docs(&field.attrs);
+        if doc.trim().is_empty() {
+            return Err(syn::Error::new(
+                name.span(),
+                "a setting needs a doc comment: it is the key's entry in the settings reference \
+                (`buck2 docs settings`) and in `buck2 audit settings --detailed`",
+            ));
+        }
         let name_str = name.to_string();
         let accessor = setting.accessor.clone().unwrap_or_else(|| name.clone());
         let sources = setting.overridable_in.expect("checked when parsing");
@@ -368,7 +412,13 @@ fn expand(
         };
         let internal_thunk = as_thunk(&setting.internal_default);
         let oss_thunk = as_thunk(&setting.oss_default);
-        // `value` is the `Option<T>` after the layers and the fallback.
+        let e2e_thunk = as_thunk(&setting.internal_e2e_test_default);
+        let oss_e2e_thunk = as_thunk(&setting.oss_e2e_test_default);
+        // `value` is the `Option<T>` after the layers and the fallback. Under
+        // `$BUCK2_TEST_E2E_DEFAULTS`, a declared e2e flavor takes the place of
+        // the usual default; the fallback still wins over both.
+        let e2e_internal = as_option(&setting.internal_e2e_test_default);
+        let e2e_oss = as_option(&setting.oss_e2e_test_default);
         let (returns, finish) = match (&setting.internal_default, &setting.oss_default) {
             (Some(internal), Some(oss)) => (
                 quote!(#inner),
@@ -376,7 +426,17 @@ fn expand(
                     match value {
                         ::core::option::Option::Some(value) => value,
                         ::core::option::Option::None => {
-                            if cfg!(fbcode_build) { #internal } else { #oss }
+                            if cfg!(fbcode_build) {
+                                if ::buck2_settings::e2e_test_defaults_enabled() {
+                                    #e2e_internal.unwrap_or(#internal)
+                                } else {
+                                    #internal
+                                }
+                            } else if ::buck2_settings::e2e_test_defaults_enabled() {
+                                #e2e_oss.unwrap_or(#oss)
+                            } else {
+                                #oss
+                            }
                         }
                     }
                 },
@@ -387,7 +447,15 @@ fn expand(
                 (
                     quote!(::core::option::Option<#inner>),
                     quote! {
-                        value.or_else(|| if cfg!(fbcode_build) { #internal } else { #oss })
+                        value.or_else(|| if ::buck2_settings::e2e_test_defaults_enabled() {
+                            if cfg!(fbcode_build) {
+                                #e2e_internal
+                            } else {
+                                #e2e_oss
+                            }
+                        } else {
+                            ::core::option::Option::None
+                        }).or_else(|| if cfg!(fbcode_build) { #internal } else { #oss })
                     },
                 )
             }
@@ -430,13 +498,17 @@ fn expand(
             }
             Some((_, section, property, oss_only)) => {
                 // Internal builds never read an OSS-only fallback.
+                let read_fallback = match vec_inner(&inner) {
+                    Some(element) => quote! {
+                        ::buck2_settings::buckconfig::read_fallback_list::<#element>
+                    },
+                    None => quote!(::buck2_settings::buckconfig::read_fallback::<#inner>),
+                };
                 let read = quote! {
                     if #oss_only && cfg!(fbcode_build) {
                         ::core::option::Option::None
                     } else {
-                        ::buck2_settings::buckconfig::read_fallback::<#inner>(
-                            buckconfig, #section, #property,
-                        )?
+                        #read_fallback(buckconfig, #section, #property)?
                     }
                 };
                 accessors.push(quote! {
@@ -473,10 +545,12 @@ fn expand(
             ::buck2_settings::metadata::SettingKeyMetadata {
                 name: #name_str,
                 doc: #doc,
-                type_name: stringify!(#inner),
+                type_name: #type_name,
                 overridable_in: &[#(::buck2_settings::metadata::OverrideSource::#sources),*],
                 internal_default: #internal_thunk,
                 oss_default: #oss_thunk,
+                internal_e2e_test_default: #e2e_thunk,
+                oss_e2e_test_default: #oss_e2e_thunk,
                 buckconfig_fallback: #fallback_metadata,
             }
         });
@@ -583,5 +657,52 @@ fn dice_projection(struct_name: &Ident, section_name: &str) -> proc_macro2::Toke
                 #key_name
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rejection(item: proc_macro2::TokenStream) -> String {
+        expand(
+            quote!(name = "probe", version = 0, scope = invocation),
+            item,
+        )
+        .expect_err("the declaration should be rejected")
+        .to_string()
+    }
+
+    #[test]
+    fn test_doc_comments_are_required() {
+        let section = rejection(quote! {
+            pub struct Probe {
+                /// A key.
+                #[setting(internal_default = false, oss_default = false, overridable_in())]
+                flag: Option<bool>,
+            }
+        });
+        assert!(
+            section.contains("a settings section needs a doc comment"),
+            "{section}"
+        );
+        let key = rejection(quote! {
+            /// A section.
+            pub struct Probe {
+                #[setting(internal_default = false, oss_default = false, overridable_in())]
+                flag: Option<bool>,
+            }
+        });
+        assert!(key.contains("a setting needs a doc comment"), "{key}");
+        let blank = rejection(quote! {
+            /// A section.
+            pub struct Probe {
+                ///
+                ///
+                #[setting(internal_default = false, oss_default = false, overridable_in())]
+                flag: Option<bool>,
+            }
+        });
+        assert!(blank.contains("a setting needs a doc comment"), "{blank}");
     }
 }

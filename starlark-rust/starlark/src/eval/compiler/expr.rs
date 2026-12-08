@@ -37,6 +37,7 @@ use thiserror::Error;
 use crate as starlark;
 use crate::codemap::Spanned;
 use crate::collections::symbol::symbol::Symbol;
+use crate::environment::Member;
 use crate::environment::slots::ModuleSlotId;
 use crate::errors::did_you_mean::did_you_mean;
 use crate::eval::Arguments;
@@ -71,7 +72,7 @@ use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueTyped;
 use crate::values::function::BoundMethod;
-use crate::values::list::ListRef;
+use crate::values::list::StarlarkList;
 use crate::values::range::Range;
 use crate::values::string::interpolation::parse_percent_s_one;
 use crate::values::tuple::AllocTuple;
@@ -86,7 +87,6 @@ use crate::values::types::list::value::ListData;
 use crate::values::types::string::dot_format::format_one;
 use crate::values::types::string::interpolation::percent_s_one;
 use crate::values::types::tuple::value::Tuple;
-use crate::values::types::unbound::UnboundValue;
 
 /// `bool` operation.
 #[derive(Copy, Clone, Dupe, Eq, PartialEq, Debug)]
@@ -494,9 +494,10 @@ impl<'f> IrSpanned<'f, ExprCompiled<'f>> {
         match &self.node {
             ExprCompiled::List(xs) if xs.len() <= MAX_LEN => Some(ExprShortList::Exprs(xs)),
             ExprCompiled::Value(v) => {
-                let list = ListRef::from_value(*v)?;
-                if list.len() <= MAX_LEN {
-                    Some(ExprShortList::Constants(list.content()))
+                // A constant of the compiled code: nothing changes it under the slice.
+                let content = StarlarkList::from_value(*v)?.repr().content();
+                if content.len() <= MAX_LEN {
+                    Some(ExprShortList::Constants(content))
                 } else {
                     None
                 }
@@ -868,12 +869,20 @@ impl<'f> ExprCompiled<'f> {
             Some(ExprCompiled::Value(heap.alloc(*v).to_value()))
         } else if let Some(v) = v.downcast_ref::<Range>() {
             Some(ExprCompiled::Value(heap.alloc(*v).to_value()))
-        } else if let Some(v) = ListRef::from_value(v) {
+        } else if let Some(v) = StarlarkList::from_value(v) {
             // When spec-safe function returned a non-frozen list,
             // we try to convert that list to a list of constants instruction.
+            // Every item becomes an expression, so like long strings,
+            // long lists and tuples are left to runtime.
+            if v.len() > 1000 {
+                return None;
+            }
             let items = Self::try_values(span, v.content(), ctx)?;
             Some(ExprCompiled::List(items))
         } else if let Some(v) = Tuple::from_value(v) {
+            if v.len() > 1000 {
+                return None;
+            }
             let items = Self::try_values(span, v.content(), ctx)?;
             Some(Self::tuple(items, heap))
         } else {
@@ -921,14 +930,12 @@ impl<'f> ExprCompiled<'f> {
         // We assume `getattr` has no side effects.
         let v = get_attr_hashed_raw(ctx.edge().rebrand(left), attr, ctx.heap()).ok()?;
         match v {
-            MemberOrValue::Member(m) => match m.at() {
-                UnboundValue::Method(m) => Some(
-                    ctx.frozen_heap()
-                        .alloc(BoundMethod::new(left, m))
-                        .to_value(),
-                ),
-                UnboundValue::Attr(..) => None,
-            },
+            // An attribute is not read at compile time.
+            MemberOrValue::Member(member) => Some(
+                ctx.frozen_heap()
+                    .alloc(BoundMethod::new(left, member.as_method()?))
+                    .to_value(),
+            ),
             MemberOrValue::Value(v) => ctx.demote(v),
         }
     }
@@ -1191,12 +1198,13 @@ fn get_attr_no_attr_error<'v>(x: Value<'v>, attribute: &Symbol) -> crate::Error 
 }
 
 pub(crate) enum MemberOrValue<'v> {
-    Member(&'static UnboundValue<'static>),
+    /// A member from the type's table.
+    Member(&'static Member),
     Value(Value<'v>),
 }
 
 impl<'v> MemberOrValue<'v> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn invoke(
         &self,
         this: Value<'v>,
@@ -1205,7 +1213,7 @@ impl<'v> MemberOrValue<'v> {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
         match self {
-            MemberOrValue::Member(member) => member.at().invoke_method(this, span, args, eval),
+            MemberOrValue::Member(member) => member.invoke_method(this, span, args, eval),
             MemberOrValue::Value(value) => value.invoke_with_loc(Some(span), args, eval),
         }
     }
@@ -1218,9 +1226,9 @@ pub(crate) fn get_attr_hashed_raw<'v>(
     heap: Heap<'v>,
 ) -> crate::Result<MemberOrValue<'v>> {
     let aref = x.get_ref();
-    if let Some(methods) = aref.vtable().methods() {
-        if let Some(v) = methods.get_frozen_symbol(attribute) {
-            return Ok(MemberOrValue::Member(v));
+    if let Some(members) = aref.vtable().members() {
+        if let Some(member) = members.get(attribute) {
+            return Ok(MemberOrValue::Member(member));
         }
     }
     match aref.get_attr_hashed(attribute.as_str_hashed(), heap) {
@@ -1235,18 +1243,14 @@ pub(crate) fn get_attr_hashed_bind<'v>(
     heap: Heap<'v>,
 ) -> crate::Result<Value<'v>> {
     let aref = x.get_ref();
-    if let Some(methods) = aref.vtable().methods() {
-        if let Some(v) = methods.get_frozen_symbol(attribute) {
-            return v.at().bind(x, heap);
+    if let Some(members) = aref.vtable().members() {
+        if let Some(member) = members.get(attribute) {
+            return member.bind(x, heap);
         }
     }
     match aref.get_attr_hashed(attribute.as_str_hashed(), heap) {
         None => Err(get_attr_no_attr_error(x, attribute)),
-        Some(x) => {
-            // Only `get_methods` is allowed to return unbound methods or attributes.
-            // Both types are crate private, so we assume `get_attr` never returns them.
-            Ok(x)
-        }
+        Some(x) => Ok(x),
     }
 }
 

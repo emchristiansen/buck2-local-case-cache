@@ -9,6 +9,7 @@
  */
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::io::BufWriter;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -23,6 +24,8 @@ use buck2_build_api::actions::execute::dice_data::SetCommandExecutor;
 use buck2_build_api::actions::execute::dice_data::SetLowPassFilter;
 use buck2_build_api::actions::execute::dice_data::SetReClient;
 use buck2_build_api::actions::execute::dice_data::set_fallback_executor_config;
+use buck2_build_api::actions::graph_recorder::GraphRecorder;
+use buck2_build_api::actions::graph_recorder::HasGraphRecorder;
 use buck2_build_api::actions::impls::run_action_knobs::HasRunActionKnobs;
 use buck2_build_api::actions::impls::run_action_knobs::RunActionKnobs;
 use buck2_build_api::actions::impls::run_action_knobs::WriteActionCacheMode;
@@ -51,6 +54,7 @@ use buck2_common::dice::data::SetIsolationDir;
 use buck2_common::file_ops::baseline::FileSystemBaseline;
 use buck2_common::file_ops::baseline::SetFileSystemBaseline;
 use buck2_common::file_ops::io::initialize_read_dir_cache;
+use buck2_common::file_ops::path_check::HasDirectoryGenerations;
 use buck2_common::http::SetHttpClient;
 use buck2_common::ignores::ignore_set::IgnoreSet;
 use buck2_common::io::trace::TracingIoProvider;
@@ -60,6 +64,8 @@ use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::dice::HasInjectedLegacyConfigs;
 use buck2_common::legacy_configs::file_ops::ConfigPath;
 use buck2_common::legacy_configs::key::BuckconfigKeyRef;
+use buck2_common::manifold::SetManifoldClient;
+use buck2_common::manifold::SharedManifoldClient;
 use buck2_common::tenant::tenant_instance_id;
 use buck2_core::buck2_env;
 use buck2_core::cells::name::CellName;
@@ -74,7 +80,6 @@ use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern::ParsedPatternWithModifiers;
 use buck2_core::pattern::pattern_type::ConfiguredProvidersPatternExtra;
 use buck2_core::rollout_percentage::RolloutFraction;
-use buck2_core::rollout_percentage::RolloutPercentage;
 use buck2_core::soft_error;
 use buck2_core::warn_user;
 use buck2_directory::directory::dashmap_directory_interner::DashMapDirectoryInterner;
@@ -127,6 +132,7 @@ use buck2_resource_control::HasResourceControl;
 use buck2_server_ctx::bxl::InitBxlStreamingTracker;
 use buck2_server_ctx::concurrency::DiceUpdater;
 use buck2_server_ctx::ctx::DiceAccessor;
+use buck2_server_ctx::ctx::DispatcherEvents;
 use buck2_server_ctx::ctx::LockedPreviousCommandData;
 use buck2_server_ctx::ctx::PrivateStruct;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
@@ -137,6 +143,7 @@ use buck2_server_starlark_debug::create_debugger_handle;
 use buck2_settings::BuckSettings;
 use buck2_settings::DiceBuckSettings;
 use buck2_settings::InvocationBuckSettings;
+use buck2_settings::dice::SetInvocationBuckSettings;
 use buck2_settings::telemetry::observe_settings;
 use buck2_test::local_resource_registry::InitLocalResourceRegistry;
 use buck2_util::arc_str::ArcS;
@@ -156,6 +163,7 @@ use host_sharing::HostSharingStrategy;
 use crate::active_commands::ActiveCommandDropGuard;
 use crate::agent_config_guard::check_agent_config_change;
 use crate::agent_config_guard::tag_agent_interactive_arm;
+use crate::agent_context_validation::enforcement_client_id;
 use crate::agent_context_validation::validate_agent_context;
 use crate::agent_host_guard::check_agent_host_guard;
 use crate::daemon::common::CommandExecutorFactory;
@@ -206,6 +214,9 @@ pub struct BaseServerCommandContext {
     pub(crate) tenant: Arc<TenantState>,
     /// Underlying data that isn't command-level. Read `tenant` instead for tenant or repo state.
     pub(crate) daemon: Arc<DaemonStateData>,
+    /// Per-command shared client for Manifold uploads. Built lazily on first upload and dropped
+    /// with the command, mirroring the RE connection's lifetime.
+    pub(crate) manifold_client: SharedManifoldClient,
     /// Removes this command from the set of active commands when dropped.
     pub _drop_guard: ActiveCommandDropGuard,
 }
@@ -221,6 +232,7 @@ fn _assert_send_sync(
         events,
         tenant,
         daemon,
+        manifold_client,
         _drop_guard,
     }: &BaseServerCommandContext,
 ) {
@@ -229,6 +241,7 @@ fn _assert_send_sync(
     assert(events);
     assert(tenant);
     assert(daemon);
+    assert(manifold_client);
     assert(_drop_guard);
 }
 
@@ -256,6 +269,11 @@ pub struct ServerCommandContext<'a> {
     pub oncall: Option<String>,
     /// The client ID, if one was provided via --client-metadata.
     pub client_id_from_client_metadata: Option<String>,
+    /// The `id` values from `--client-metadata`, in order. Forwarded onto
+    /// `BuildGraphExecutionInfo` so ingress can log the full `clients` union
+    /// on the critical/slowest path tables. Carries only ids rather than the
+    /// whole metadata list to send less data over the network.
+    pub client_ids: Vec<String>,
 
     host_platform_override: HostPlatformOverride,
     host_arch_override: HostArchOverride,
@@ -369,11 +387,12 @@ impl<'a> ServerCommandContext<'a> {
                         session_id: session_id.to_owned(),
                         experiment_name,
                         persistent_cache_mode: client.get_persistent_cache_mode(),
+                        logs_dir: client.get_logs_dir().map(|dir| dir.to_string()),
                     })
             }
         }
 
-        let mut re_connection_handle = base_context.repo().re_client_manager.get_re_connection();
+        let mut re_connection_handle = base_context.daemon.re_client_manager.get_re_connection();
 
         re_connection_handle.set_observer(Arc::new(Observer {
             events: base_context.events.dupe(),
@@ -403,6 +422,15 @@ impl<'a> ServerCommandContext<'a> {
             .rev()
             .find(|m| m.key == "id")
             .map(|m| m.value.clone());
+
+        // Forward just the `id` entries; ingress unions them with
+        // `metadata["client"]`. Other keys stay on `InvocationRecord` only.
+        let client_ids = client_context
+            .client_metadata
+            .iter()
+            .filter(|m| m.key == "id" && !m.value.is_empty())
+            .map(|m| m.value.clone())
+            .collect();
 
         let heartbeat_guard_handle =
             HeartbeatGuard::new(base_context.events.dupe(), snapshot_collector);
@@ -440,6 +468,7 @@ impl<'a> ServerCommandContext<'a> {
             config_overrides: client_context.config_overrides.clone(),
             oncall,
             client_id_from_client_metadata,
+            client_ids,
             re_connection_handle,
             cert_state,
             starlark_profiling_manager,
@@ -502,11 +531,17 @@ impl<'a> ServerCommandContext<'a> {
                 .use_network_action_output_cache,
             eager_dep_files,
             default_allow_cache_upload: false,
-            action_paths_interner: None,
+            action_paths_interner: DashMapDirectoryInterner::new(),
             write_cas_probe: false,
             defer_write_actions: false,
             write_action_cache: WriteActionCacheMode::Off,
             write_action_cache_populate: RolloutFraction::none(),
+            cross_config_lookup_on_stale_entry: false,
+            // The request's flag; `make_user_computation_data` ORs in `event_log.action_graph`.
+            log_action_graph: self
+                .build_options
+                .as_ref()
+                .is_some_and(|options| options.log_action_graph),
         };
 
         let concurrency = self
@@ -565,7 +600,7 @@ impl<'a> ServerCommandContext<'a> {
 
     pub fn get_re_connection(&self) -> ReConnectionHandle {
         self.base_context
-            .repo()
+            .daemon
             .re_client_manager
             .get_re_connection()
     }
@@ -701,6 +736,27 @@ async fn check_project_ignore(
 }
 
 impl ServerCommandContext<'_> {
+    fn is_nested_invocation(&self) -> bool {
+        self.daemon_uuid_from_client
+            .as_ref()
+            .is_some_and(|uuid| uuid == &self.base_context.daemon.daemon_id.to_string())
+    }
+
+    pub(crate) async fn with_shared_command_lock<Fut: Future + Send>(
+        &self,
+        exec: Fut,
+    ) -> Fut::Output {
+        self.base_context
+            .tenant
+            .dice_manager
+            .with_shared_command_lock(
+                DispatcherEvents(self.events().dupe()),
+                self.is_nested_invocation(),
+                exec,
+            )
+            .await
+    }
+
     async fn load_new_configs(
         &self,
         dice_ctx: &mut DiceComputations<'_>,
@@ -833,11 +889,14 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
             .await?;
 
         // Validate agent context against buckconfig schema if entries were provided.
+        // Enforcement looks at every asserted id, not just the last: an
+        // enforced id anywhere in the list (e.g. `-c client.id=claude_code`
+        // under a wrapper's `--client-metadata id=`) triggers validation.
         if !self.cmd_ctx.agent_context.is_empty() {
             let schema = AgentContextSchema::from_config(&cells_and_configs.root_config);
             validate_agent_context(
                 &schema,
-                self.cmd_ctx.client_id_from_client_metadata.as_deref(),
+                enforcement_client_id(&schema, &self.cmd_ctx.client_ids),
                 &self.cmd_ctx.agent_context,
             )?;
         }
@@ -869,17 +928,21 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
 
         existing_state
             .ctx()
-            .maybe_enable_detailed_aggregated_metrics(&cells_and_configs.root_config)?;
+            .maybe_enable_detailed_aggregated_metrics(
+                &self.cmd_ctx.buck_settings.invocation.build_metrics,
+                &mut &cells_and_configs.root_config,
+            )?;
 
         let cell_resolver = cells_and_configs.cell_resolver;
 
-        let infer_target_names = if cells_and_configs
-            .root_config
-            .parse::<bool>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "infer_target_names",
-            })?
-            .unwrap_or(false)
+        // Part of the interpreter configuror, which is injected below, so a change is tracked
+        // through that.
+        let infer_target_names = if self
+            .cmd_ctx
+            .buck_settings
+            .dice_sections()
+            .labels
+            .infer_target_names(&mut &cells_and_configs.root_config)?
         {
             InferTargetNames::Yes
         } else {
@@ -942,6 +1005,9 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
             }
         };
         early_timings.end_known_span();
+        if outcome == SyncOutcome::FreshInstance {
+            ctx.global_data().get_directory_generations().start_over();
+        }
 
         let mut user_data = self.make_user_computation_data(&cells_and_configs.root_config)?;
         user_data.set_mergebase(mergebase);
@@ -955,11 +1021,13 @@ impl DiceCommandUpdater<'_, '_> {
         &self,
         root_config: &LegacyBuckConfig,
     ) -> buck2_error::Result<UserComputationData> {
-        let config_threads = root_config
-            .parse(BuckconfigKeyRef {
-                section: "build",
-                property: "threads",
-            })?
+        let invocation_settings = &self.cmd_ctx.buck_settings.invocation;
+        // Unset invocation settings fall back to the command's own parse of the root buckconfig.
+        let mut buckconfig = root_config;
+
+        let config_threads = invocation_settings
+            .execution
+            .threads(&mut buckconfig)?
             .unwrap_or(0);
 
         let concurrency = self
@@ -967,61 +1035,44 @@ impl DiceCommandUpdater<'_, '_> {
             .or_else(|| parse_concurrency(config_threads))
             .unwrap_or_else(buck2_util::threads::available_parallelism_fresh);
 
-        if let Some(max_lines) = root_config.parse(BuckconfigKeyRef {
-            section: "ui",
-            property: "thread_line_limit",
-        })? {
+        if let Some(max_lines) = invocation_settings
+            .console
+            .thread_line_limit(&mut buckconfig)?
+        {
             self.cmd_ctx
                 .events()
                 .instant_event(buck2_data::ConsolePreferences { max_lines });
         }
 
-        let enable_miniperf = root_config
-            .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "miniperf2",
-            })?
-            .unwrap_or_else(RolloutPercentage::always)
-            .roll();
+        let enable_miniperf = invocation_settings.execution.miniperf(&mut buckconfig)?;
 
-        let log_action_keys = root_config
-            .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "log_action_keys",
-            })?
-            .unwrap_or_else(RolloutPercentage::always)
-            .roll();
+        let log_configured_graph_size = invocation_settings
+            .build_metrics
+            .configured_graph_size(&mut buckconfig)?;
 
-        let log_configured_graph_size = root_config
-            .parse::<bool>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "log_configured_graph_size",
-            })?
-            .unwrap_or(false);
+        let persistent_worker_shutdown_timeout_s = invocation_settings
+            .execution
+            .persistent_worker_shutdown_timeout_s(&mut buckconfig)?;
+        let persistent_workers_across_commands = invocation_settings
+            .execution
+            .persistent_workers_across_commands(&mut buckconfig)?;
+        let persistent_worker_idle_timeout = Duration::from_secs(
+            invocation_settings
+                .execution
+                .persistent_worker_idle_timeout_s(&mut buckconfig)?
+                .into(),
+        );
 
-        let persistent_worker_shutdown_timeout_s = root_config
-            .parse::<u32>(BuckconfigKeyRef {
-                section: "build",
-                property: "persistent_worker_shutdown_timeout_s",
-            })?
-            .or(Some(10));
-
-        let re_cancel_on_estimated_queue_time_exceeds = root_config
-            .parse::<u64>(BuckconfigKeyRef {
-                section: "build",
-                property: "remote_execution_cancel_on_estimated_queue_time_exceeds_s",
-            })?
+        let remote_execution = &invocation_settings.remote_execution;
+        let re_cancel_on_estimated_queue_time_exceeds = remote_execution
+            .cancel_on_estimated_queue_time_exceeds_s(&mut buckconfig)?
             .map(Duration::from_secs);
-        let re_fallback_on_estimated_queue_time_exceeds = root_config
-            .parse::<u64>(BuckconfigKeyRef {
-                section: "build",
-                property: "remote_execution_fallback_on_estimated_queue_time_exceeds_s",
-            })?
+        let re_fallback_on_estimated_queue_time_exceeds = remote_execution
+            .fallback_on_estimated_queue_time_exceeds_s(&mut buckconfig)?
             .map(Duration::from_secs);
 
         let executor_global_knobs = ExecutorGlobalKnobs {
             enable_miniperf,
-            log_action_keys,
             re_cancel_on_estimated_queue_time_exceeds,
             re_fallback_on_estimated_queue_time_exceeds,
         };
@@ -1055,12 +1106,9 @@ impl DiceCommandUpdater<'_, '_> {
             self.cmd_ctx.base_context.daemon.memory_tracker.is_some(),
         ));
 
-        let tests_inherit_client_coding_agent_metadata = root_config
-            .parse::<bool>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "tests_inherit_client_coding_agent_metadata",
-            })?
-            .unwrap_or(false);
+        let tests_inherit_client_coding_agent_metadata = invocation_settings
+            .test
+            .inherit_client_coding_agent_metadata(&mut buckconfig)?;
         data.set(ClientCodingAgentMetadata::new(
             self.cmd_ctx
                 .client_coding_agent_metadata
@@ -1075,22 +1123,9 @@ impl DiceCommandUpdater<'_, '_> {
                 property: "use_network_action_output_cache",
             })?
             .unwrap_or(false);
-        run_action_knobs.default_allow_cache_upload |= root_config
-            .parse::<bool>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "default_allow_cache_upload",
-            })?
-            .unwrap_or(false);
-
-        if root_config
-            .parse::<bool>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "share_action_paths",
-            })?
-            .unwrap_or(true)
-        {
-            run_action_knobs.action_paths_interner = Some(DashMapDirectoryInterner::new());
-        }
+        run_action_knobs.default_allow_cache_upload |= invocation_settings
+            .action_cache
+            .default_allow_upload(&mut buckconfig)?;
 
         // A write whose content the CAS already has is declared as a CAS download, so its bytes
         // then exist nowhere but the CAS. That pays only when the content would not have gone to
@@ -1099,52 +1134,21 @@ impl DiceCommandUpdater<'_, '_> {
         // the knob's (`buck2_action_impl`'s `cas_probe::probes_copies`).
         let repo = self.cmd_ctx.base_context.repo();
         run_action_knobs.defer_write_actions = repo.materializer_defers_writes;
-        run_action_knobs.write_cas_probe = root_config
-            .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "write_cas_probe",
-            })?
-            .unwrap_or_else(RolloutPercentage::never)
-            .roll()
-            && repo.materializer_defers_writes;
-        run_action_knobs.write_action_cache = root_config
-            .parse::<WriteActionCacheMode>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "write_action_cache",
-            })?
-            .unwrap_or_default();
-        run_action_knobs.write_action_cache_populate = root_config
-            .parse::<RolloutFraction>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "write_action_cache_populate",
-            })?
-            .unwrap_or_else(RolloutFraction::none);
+        let write_actions = &invocation_settings.write_actions;
+        run_action_knobs.write_cas_probe =
+            write_actions.cas_probe() && repo.materializer_defers_writes;
+        run_action_knobs.write_action_cache = write_actions.cache();
+        run_action_knobs.write_action_cache_populate = write_actions.cache_populate();
+        run_action_knobs.cross_config_lookup_on_stale_entry = invocation_settings
+            .dep_files
+            .cross_config_lookup_on_stale_entry(&mut buckconfig)?;
 
-        let output_trees_download_semaphore_size = root_config.parse::<u32>(BuckconfigKeyRef {
-            section: "buck2",
-            property: "output_trees_download_semaphore_size",
-        })?;
-
-        let fingerprint_re_output_trees_eagerly = root_config
-            .parse::<bool>(BuckconfigKeyRef {
-                section: "buck2",
-                property: "fingerprint_re_output_trees_eagerly",
-            })?
-            .unwrap_or(true);
+        run_action_knobs.log_action_graph |= invocation_settings
+            .event_log
+            .action_graph(&mut buckconfig)?;
 
         let output_trees_download_config = OutputTreesDownloadConfig::new(
-            output_trees_download_semaphore_size,
-            fingerprint_re_output_trees_eagerly,
-        );
-
-        buck2_core::faster_directories::VALUE.store(
-            root_config
-                .parse::<bool>(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "faster_directories",
-                })?
-                .unwrap_or(true),
-            std::sync::atomic::Ordering::Relaxed,
+            remote_execution.output_trees_download_max_concurrent_bytes(&mut buckconfig)?,
         );
 
         let dice = self
@@ -1168,14 +1172,24 @@ impl DiceCommandUpdater<'_, '_> {
         };
         data.set_detailed_aggregated_metrics_events_holder();
 
-        let worker_pool = Arc::new(WorkerPool::new(persistent_worker_shutdown_timeout_s));
+        let worker_pool = if persistent_workers_across_commands {
+            self.cmd_ctx.base_context.repo().shared_worker_pool(
+                Some(persistent_worker_shutdown_timeout_s),
+                persistent_worker_idle_timeout,
+            )
+        } else {
+            Arc::new(WorkerPool::new(Some(persistent_worker_shutdown_timeout_s)))
+        };
 
-        let critical_path_backend = root_config
-            .parse(BuckconfigKeyRef {
-                section: "buck2",
-                property: "critical_path_backend2",
-            })?
-            .unwrap_or(CriticalPathBackendName::LongestPathGraph);
+        let critical_path_backend = if buck2_env!(
+            "BUCK2_TEST_CRITICAL_PATH_LOGGING_BACKEND",
+            bool,
+            applicability = testing
+        )? {
+            CriticalPathBackendName::Logging
+        } else {
+            CriticalPathBackendName::LongestPathGraph
+        };
 
         let override_use_case =
             root_config.parse::<RemoteExecutorUseCase>(RE_USE_CASE_OVERRIDE_KEY)?;
@@ -1185,7 +1199,7 @@ impl DiceCommandUpdater<'_, '_> {
         let cas_configured = self
             .cmd_ctx
             .base_context
-            .repo()
+            .daemon
             .re_client_manager
             .cas_configured();
         let invocation_re_settings = InvocationReSettings {
@@ -1232,6 +1246,7 @@ impl DiceCommandUpdater<'_, '_> {
         )));
         data.set_blocking_executor(self.cmd_ctx.base_context.repo().blocking_executor.dupe());
         data.set_http_client(self.cmd_ctx.base_context.daemon.http_client.dupe());
+        data.set_manifold_client(self.cmd_ctx.base_context.manifold_client.clone());
         data.set_materializer(self.cmd_ctx.base_context.repo().materializer.dupe());
         data.set_dep_file_cache(self.cmd_ctx.base_context.repo().dep_file_cache.dupe());
         data.set_incremental_store(Some(
@@ -1248,7 +1263,9 @@ impl DiceCommandUpdater<'_, '_> {
         data.init_materialization_queue_tracker();
         data.set_build_signals(self.build_signals.build_signals.dupe());
         data.set_run_action_knobs(run_action_knobs);
+        data.set_graph_recorder(GraphRecorder::default());
         data.set_invocation_re_settings(invocation_re_settings);
+        data.set_invocation_buck_settings(self.cmd_ctx.buck_settings.invocation.dupe());
         data.set_create_unhashed_symlink_lock(
             self.cmd_ctx
                 .base_context
@@ -1441,16 +1458,10 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
     ) -> buck2_error::Result<DiceAccessor<'s>> {
         let (build_signals_installer, deferred_build_signals) = create_build_signals();
 
-        let is_nested_invocation = if let Some(uuid) = &self.daemon_uuid_from_client {
-            uuid == &self.base_context.daemon.daemon_id.to_string()
-        } else {
-            false
-        };
-
         Ok(DiceAccessor {
             dice_handler: self.base_context.tenant.dice_manager.dupe(),
             setup: Box::new(self.dice_updater(build_signals_installer).await?),
-            is_nested_invocation,
+            is_nested_invocation: self.is_nested_invocation(),
             sanitized_argv: self.sanitized_argv.clone(),
             preemptible: self.preemptible,
             build_signals: deferred_build_signals,
@@ -1488,6 +1499,10 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
             cli_args: self.sanitized_argv.clone(),
             tags: self.base_context.repo().tags.clone(),
         })
+    }
+
+    fn client_ids(&self) -> &[String] {
+        &self.client_ids
     }
 
     /// Gathers metadata to attach to events for when a command starts and stops.

@@ -28,17 +28,19 @@ use crate as starlark;
 use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
+use crate::values::Absent;
 use crate::values::Heap;
 use crate::values::StringValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::list::AllocList;
-use crate::values::list::ListType;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneOr;
+use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
 use crate::values::string::dot_format;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::int::view::IntView;
 use crate::values::types::string::iter::iterate_chars;
 use crate::values::types::string::iter::iterate_codepoints;
@@ -102,7 +104,7 @@ fn rsplitn_whitespace(s: &str, maxsplit: usize) -> Vec<String> {
 #[derive(UnpackValue)]
 enum StringOrTuple<'v> {
     String(ValueOf<'v, StarlarkStr>),
-    Tuple(ValueOf<'v, TupleType<StarlarkStr>>),
+    Tuple(ValueOf<'v, StarlarkTuple<'v, StarlarkStr>>),
 }
 
 /// A letter with a case: upper, lower, or titlecase such as `ǅ`, which is neither but maps to
@@ -249,8 +251,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn count(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { haystack, .. }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -279,8 +281,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn endswith(
         this: &str,
         #[starlark(require = pos)] suffix: StringOrTuple,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<bool> {
         let haystack = match convert_str_indices(this, start.into_option(), end.into_option()) {
             Some(StrIndices { haystack, .. }) => haystack,
@@ -317,8 +319,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn find(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -418,8 +420,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn index(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -740,7 +742,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     #[starlark(speculative_exec_safe)]
     fn lstrip<'v>(
         this: StringValue<'v>,
-        #[starlark(require = pos)] chars: Option<&str>,
+        #[starlark(require = pos, default = Absent)] chars: Option<&str>,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
         let res = match chars {
@@ -805,54 +807,46 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// `S.replace(old, new[, count])` returns a copy of string S with all
     /// occurrences of substring `old` replaced by `new`. If the optional
     /// argument `count`, which must be an `int`, is non-negative, it
-    /// specifies a maximum number of occurrences to replace.
+    /// specifies a maximum number of occurrences to replace. A negative
+    /// `count`, which is what leaving it out is, sets no maximum.
     ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// "banana".replace("a", "o") == "bonono"
     /// "banana".replace("a", "o", 2) == "bonona"
+    /// "banana".replace("a", "o", 0) == "banana"
+    /// "banana".replace("a", "o", -2) == "bonono"
     /// "banana".replace("z", "x") == "banana"
     /// "banana".replace("", "x") == "xbxaxnxaxnxax"
     /// "banana".replace("", "x", 2) == "xbxanana"
     /// "".replace("", "x") == "x"
     /// # "# );
-    /// # starlark::assert::fail(r#"
-    /// "banana".replace("a", "o", -2)  # error: argument was negative
-    /// # "#, "argument was negative");
     /// ```
     #[starlark(speculative_exec_safe)]
     fn replace<'v>(
         this: StringValue<'v>,
         #[starlark(require = pos)] old: &str,
         #[starlark(require = pos)] new: &str,
-        #[starlark(require = pos)] count: Option<i32>,
+        #[starlark(require = pos, default = -1)] count: i32,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
-        match count {
-            Some(count) if count >= 0 => {
-                Ok(heap.alloc_str(&this.replacen(old, new, count as usize)))
+        if count >= 0 {
+            Ok(heap.alloc_str(&this.replacen(old, new, count as usize)))
+        } else {
+            // Optimise `replace` using the Rust standard library definition,
+            // but avoiding redundant allocation in the last step
+            let x = this.as_str();
+            let mut result = String::new();
+            let mut last_end = 0;
+            for (start, part) in x.match_indices(old) {
+                result.push_str(unsafe { x.get_unchecked(last_end..start) });
+                result.push_str(new);
+                last_end = start + part.len();
             }
-            Some(count) => Err(anyhow::anyhow!(
-                "Replace final argument was negative '{}'",
-                count
-            )),
-            None => {
-                // Optimise `replace` using the Rust standard library definition,
-                // but avoiding redundant allocation in the last step
-                let x = this.as_str();
-                let mut result = String::new();
-                let mut last_end = 0;
-                for (start, part) in x.match_indices(old) {
-                    result.push_str(unsafe { x.get_unchecked(last_end..start) });
-                    result.push_str(new);
-                    last_end = start + part.len();
-                }
-                if result.is_empty() && last_end == 0 {
-                    Ok(this)
-                } else {
-                    Ok(heap
-                        .alloc_str_concat(&result, unsafe { x.get_unchecked(last_end..x.len()) }))
-                }
+            if result.is_empty() && last_end == 0 {
+                Ok(this)
+            } else {
+                Ok(heap.alloc_str_concat(&result, unsafe { x.get_unchecked(last_end..x.len()) }))
             }
         }
     }
@@ -876,8 +870,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn rfind(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -911,8 +905,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn rindex(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -984,10 +978,10 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     #[starlark(speculative_exec_safe)]
     fn rsplit<'v>(
         this: &str,
-        #[starlark(require = pos, default = NoneOr::None)] sep: NoneOr<&str>,
-        #[starlark(require = pos, default = NoneOr::None)] maxsplit: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] sep: NoneOr<&str>,
+        #[starlark(require = pos, default = NoneType)] maxsplit: NoneOr<i32>,
         heap: Heap<'v>,
-    ) -> anyhow::Result<ValueOf<'v, ListType<StarlarkStr>>> {
+    ) -> anyhow::Result<ValueOf<'v, StarlarkList<'v, StarlarkStr>>> {
         if sep.into_option() == Some("") {
             return Err(anyhow::anyhow!(
                 "Empty separator cannot be used for splitting"
@@ -1035,7 +1029,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     #[starlark(speculative_exec_safe)]
     fn rstrip<'v>(
         this: StringValue<'v>,
-        #[starlark(require = pos)] chars: Option<&str>,
+        #[starlark(require = pos, default = Absent)] chars: Option<&str>,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
         let res = match chars {
@@ -1087,10 +1081,10 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     #[starlark(speculative_exec_safe)]
     fn split<'v>(
         this: &str,
-        #[starlark(require = pos, default = NoneOr::None)] sep: NoneOr<&str>,
-        #[starlark(require = pos, default = NoneOr::None)] maxsplit: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] sep: NoneOr<&str>,
+        #[starlark(require = pos, default = NoneType)] maxsplit: NoneOr<i32>,
         heap: Heap<'v>,
-    ) -> anyhow::Result<ValueOf<'v, ListType<StarlarkStr>>> {
+    ) -> anyhow::Result<ValueOf<'v, StarlarkList<'v, StarlarkStr>>> {
         if sep.into_option() == Some("") {
             return Err(anyhow::anyhow!(
                 "Empty separator cannot be used for splitting"
@@ -1207,8 +1201,8 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     fn startswith(
         this: &str,
         #[starlark(require = pos)] prefix: StringOrTuple,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<bool> {
         let haystack = match convert_str_indices(this, start.into_option(), end.into_option()) {
             Some(StrIndices { haystack, .. }) => haystack,
@@ -1236,7 +1230,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     #[starlark(speculative_exec_safe)]
     fn strip<'v>(
         this: StringValue<'v>,
-        #[starlark(require = pos)] chars: Option<&str>,
+        #[starlark(require = pos, default = Absent)] chars: Option<&str>,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
         let res = match chars {
@@ -1270,20 +1264,16 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// ```
     #[starlark(speculative_exec_safe)]
     fn title(this: &str) -> anyhow::Result<String> {
-        let mut last_space = true;
+        // As in `istitle`, a word starts at a cased letter that follows an uncased character.
+        let mut previous_is_cased = false;
         let mut result = String::with_capacity(this.len());
         for c in this.chars() {
-            if !c.is_alphabetic() {
-                last_space = true;
+            if previous_is_cased {
                 result.extend(c.to_lowercase());
             } else {
-                if last_space {
-                    result.extend(c.to_uppercase())
-                } else {
-                    result.extend(c.to_lowercase())
-                }
-                last_space = false;
+                result.extend(c.to_uppercase());
             }
+            previous_is_cased = is_cased(c);
         }
         Ok(result)
     }
@@ -1369,7 +1359,6 @@ mod tests {
     #[test]
     fn test_error_codes() {
         assert::fail(r#""bonbon".index("on", 2, 5)"#, "not found in");
-        assert::fail(r#"("banana".replace("a", "o", -2))"#, "negative");
         assert::fail(r#""bonbon".rindex("on", 2, 5)"#, "not found in");
     }
 
@@ -1439,6 +1428,17 @@ mod tests {
         assert::eq(r#""中".isupper()"#, "False");
         assert::eq(r#""aǅ".islower()"#, "False");
         assert::eq(r#""a中".islower()"#, "True");
+    }
+
+    /// `title` starts a word at a cased letter that follows an uncased character, as `istitle`
+    /// expects: a letter with no case (CJK) does not continue a word.
+    #[test]
+    fn test_title_with_uncased_letters() {
+        assert::eq(r#""中a".title()"#, r#""中A""#);
+        assert::eq(r#""a中b".title()"#, r#""A中B""#);
+        assert::eq(r#""hello 世界world".title()"#, r#""Hello 世界World""#);
+        assert::eq(r#""they're 3rd_party".title()"#, r#""They'Re 3Rd_Party""#);
+        assert::is_true(r#""hello 世界world".title().istitle()"#);
     }
 
     /// `chars` is a set of characters: ASCII at both ends of the range, non-ASCII, and

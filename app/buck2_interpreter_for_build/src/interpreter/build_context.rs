@@ -16,7 +16,6 @@ use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellResolver;
 use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
-use buck2_core::package::PackageLabel;
 use buck2_core::pattern::pattern::InferTargetNames;
 use buck2_interpreter::build_context::STARLARK_PATH_FROM_BUILD_CONTEXT;
 use buck2_interpreter::file_type::StarlarkFileType;
@@ -49,8 +48,6 @@ enum BuildContextError {
     NotPackageFile(String, StarlarkFileType),
     #[error("Expecting package file context, but current file context is {0:?}")]
     NotPackageFileNoFunction(StarlarkFileType),
-    #[error("Package can only be fetched from a build file")]
-    PackageOnlyFromBuildFile,
     #[error(
         "Base path is only defined for build file or PACKAGE file; current file context is {0:?}"
     )]
@@ -152,19 +149,14 @@ impl PerFileTypeContext {
 /// their implementation.
 #[derive(ProvidesStaticType, Debug)]
 pub struct BuildContext<'a> {
-    /// The CellInfo for the top-level module being interpreted. Note that this
-    /// is not necessarily the same as the file currently being processed
-    /// (i.e. if `cell1//BUCK` loads `cell2//defs.bzl` the cell info when
-    /// loading `cell2//defs.bzl` will be based on `cell1`).
+    /// Names the cell that the module is evaluated for, which under `BzlEvalCell::Loader`
+    /// is not the cell that a `bzl` file is in: if `cell1//BUCK` loads `cell2//defs.bzl`,
+    /// the name is `cell1` while the top level of `cell2//defs.bzl` runs.
     ///
-    /// This cell_info is used only for things that should be resolved in the
-    /// context of the top-level module. The most important of these is the
-    /// `read_config()` implementation.
-    ///
-    /// For example of where this isn't used, it is not used for resolving
-    /// `load()` statements.
+    /// The alias resolver is always the one of the cell that the module is in.
     pub cell_info: &'a InterpreterCellInfo,
 
+    /// The buckconfig of the cell that `cell_info` names, and of the root cell.
     pub(crate) buckconfigs: LegacyBuckConfigsForStarlark<'a>,
 
     pub(crate) host_info: &'a HostInfo,
@@ -175,9 +167,7 @@ pub struct BuildContext<'a> {
     /// When true, rule function is no-op.
     pub(crate) ignore_attrs_for_profiling: bool,
 
-    /// Whether to infer a target name when a label pattern does not provide one,
-    /// making `//foo/bar` equivalent to `//foo/bar:bar`. Controlled by the
-    /// `buck2.infer_target_names` buckconfig.
+    /// `labels.infer_target_names`.
     pub(crate) infer_target_names: InferTargetNames,
 
     /// Peak allocated bytes limit for starlark.
@@ -223,13 +213,6 @@ impl<'a> BuildContext<'a> {
 
     pub fn cell_resolver(&self) -> &CellResolver {
         self.cell_info.cell_resolver()
-    }
-
-    pub fn require_package(&self) -> buck2_error::Result<PackageLabel> {
-        match &self.additional {
-            PerFileTypeContext::Build(module) => Ok(module.buildfile_path().package()),
-            _ => Err(BuildContextError::PackageOnlyFromBuildFile.into()),
-        }
     }
 
     pub fn starlark_path(&self) -> StarlarkPath<'_> {

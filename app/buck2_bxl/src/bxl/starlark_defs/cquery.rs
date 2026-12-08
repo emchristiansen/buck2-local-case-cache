@@ -22,7 +22,6 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
@@ -32,8 +31,9 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -66,14 +66,8 @@ pub(crate) struct StarlarkCQueryCtx<'v> {
     global_cfg_options_override: GlobalCfgOptions,
 }
 
-starlark::methods_static!(CQUERY_METHODS = cquery_methods);
-
-#[starlark_value(type = "bxl.CqueryContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkCQueryCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(CQUERY_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.CqueryContext", no_freeze, methods = cquery_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkCQueryCtx<'v> {}
 
 pub(crate) async fn get_cquery_env(
     ctx: &BxlContext<'_>,
@@ -133,7 +127,7 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkCQueryCtx<'v>,
         from: ConfiguredTargetListExprArg<'v>,
         to: ConfiguredTargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
         let set = this.ctx.via_dice(eval, move |dice| {
@@ -167,7 +161,7 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkCQueryCtx<'v>,
         from: ConfiguredTargetListExprArg<'v>,
         to: ConfiguredTargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
         let set = this.ctx.via_dice(eval, |dice| {
@@ -314,7 +308,7 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     fn owner<'v>(
         this: &StarlarkCQueryCtx<'v>,
         files: FileSetExpr,
-        #[starlark(default = NoneOr::None)] universe: NoneOr<ConfiguredTargetListExprArg<'v>>,
+        #[starlark(default = NoneType)] universe: NoneOr<ConfiguredTargetListExprArg<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
         let set = this
@@ -354,8 +348,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     fn deps<'v>(
         this: &StarlarkCQueryCtx<'v>,
         universe: ConfiguredTargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
         let set = this
@@ -504,8 +498,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkCQueryCtx<'v>,
         universe: ConfiguredTargetListExprArg<'v>,
         from: ConfiguredTargetListExprArg<'v>,
-        depth: Option<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
         let set = this
@@ -525,7 +519,7 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
                                 dice,
                                 &universe,
                                 &targets,
-                                depth.into(),
+                                depth.into_option().into(),
                                 filter.as_ref().map(|expr| CapturedExpr { expr }).as_ref(),
                             )
                             .await
@@ -553,9 +547,9 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     fn eval<'v>(
         this: &StarlarkCQueryCtx<'v>,
         query: &'v str,
-        #[starlark(default = NoneOr::None)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
-        #[starlark(default = NoneOr::None)] target_universe: NoneOr<
-            ValueOf<'v, ListOrTupleType<StarlarkStr>>,
+        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
+        #[starlark(default = NoneType)] target_universe: NoneOr<
+            ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -37,7 +38,6 @@ use thiserror::Error;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::Methods;
 use crate::environment::MethodsBuilder;
 use crate::pagable::static_value::TypeCompiledStaticRegistered;
 use crate::pagable::static_value::static_type_compiled;
@@ -45,7 +45,6 @@ use crate::private::Private;
 use crate::typing::Ty;
 use crate::values::AllocStaticSimple;
 use crate::values::AllocValue;
-use crate::values::Demand;
 use crate::values::Freeze;
 use crate::values::FrozenHeap;
 use crate::values::Heap;
@@ -55,11 +54,12 @@ use crate::values::StarlarkValue;
 use crate::values::StaticValueRegistered;
 use crate::values::StringValue;
 use crate::values::Trace;
+use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::dict::DictRef;
-use crate::values::list::ListRef;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_BOOL;
@@ -95,15 +95,12 @@ enum TypingError {
     StringLiteralNotAllowed(String),
 }
 
-pub(crate) trait TypeCompiledDyn: Debug + Allocative + Send + Sync + 'static {
+// Public so that `StarlarkValue::as_type_compiled_dyn` can name it, and in a private module so
+// that nothing outside this crate can.
+pub trait TypeCompiledDyn: Debug + Allocative + Send + Sync + 'static {
     fn as_ty_dyn(&self) -> &Ty;
     fn is_runtime_wildcard_dyn(&self) -> bool;
     fn to_frozen_dyn<'f>(&self, heap: FrozenHeap<'f>) -> TypeCompiled<'f>;
-}
-
-// TODO(nga): derive.
-unsafe impl<'v> ProvidesStaticType<'v> for &'v dyn TypeCompiledDyn {
-    type StaticType = &'static dyn TypeCompiledDyn;
 }
 
 impl<T> TypeCompiledDyn for TypeCompiledImplAsStarlarkValue<T>
@@ -210,10 +207,25 @@ impl TypeMatcher for DummyTypeMatcher {
 // `Canonical` points here.
 crate::register_ty_starlark_value!(TypeCompiledImplAsStarlarkValue<DummyTypeMatcher>);
 
-starlark::methods_static!(TYPE_COMPILED_METHODS = type_compiled_methods);
+impl<'v> From<TypeCompiled<'v>> for Value<'v> {
+    #[inline]
+    fn from(x: TypeCompiled<'v>) -> Value<'v> {
+        x.to_inner()
+    }
+}
+
+impl<'v> UnpackValue<'v> for TypeCompiled<'v> {
+    type Type = Self;
+    type Error = Infallible;
+
+    #[inline]
+    fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
+        Ok(get)
+    }
+}
 
 /// The behaviour of a compiled type, whose representations are one per matcher.
-#[starlark_value(type = "type")]
+#[starlark_value(type = "type", methods = type_compiled_methods)]
 impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
     type Get = Self;
 
@@ -223,35 +235,28 @@ impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
 
     fn get(value: Value<'v>) -> Option<Self> {
         value
-            .request_value::<&dyn TypeCompiledDyn>()
+            .get_ref()
+            .as_type_compiled_dyn()
             .is_some()
             .then_some(TypeCompiled(value))
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
-        Hash::hash(self.as_ty(), hasher);
-        Ok(())
+    fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
+        Hash::hash(this.as_ty(), hasher);
     }
 
-    fn equals(&self, other: Value<'v>) -> crate::Result<bool> {
-        let Some(other) = other.request_value::<&dyn TypeCompiledDyn>() else {
+    fn equals(this: Self, other: Value<'v>) -> crate::Result<bool> {
+        let Some(other) = other.get_ref().as_type_compiled_dyn() else {
             return Ok(false);
         };
-        Ok(self.as_ty() == other.as_ty_dyn())
+        Ok(this.as_ty() == other.as_ty_dyn())
     }
 
-    fn eval_type(&self) -> Option<Ty> {
+    fn eval_type(this: Self) -> Option<Ty> {
         // `TypeCompiled::new` handles this type explicitly,
         // but implement this function to make proc-macro generate `bit_or`.
         // Also safer to be explicit here.
-        Some(self.as_ty().clone())
-    }
-
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(TYPE_COMPILED_METHODS.methods())
+        Some(this.as_ty().clone())
     }
 }
 
@@ -262,16 +267,17 @@ where
 {
     type Type = TypeCompiled<'v>;
 
-    fn with_type<R>(this: ValueTyped<'v, Self>, f: impl FnOnce(&Self::Type) -> R) -> R {
-        f(&TypeCompiled(this.to_value()))
+    #[inline]
+    fn get_typed(this: ValueTyped<'v, Self>) -> TypeCompiled<'v> {
+        TypeCompiled(this.to_value())
     }
 
     fn type_matches_value(&self, value: Value<'v>, _private: Private) -> bool {
         self.type_compiled_impl.matches(value)
     }
 
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_ref_static::<dyn TypeCompiledDyn>(self);
+    fn as_type_compiled_dyn(&'v self, _private: Private) -> Option<&'v dyn TypeCompiledDyn> {
+        Some(self)
     }
 }
 
@@ -346,7 +352,8 @@ impl<'v> TypeCompiled<'v> {
 
     fn downcast(self) -> anyhow::Result<&'v dyn TypeCompiledDyn> {
         self.0
-            .request_value::<&dyn TypeCompiledDyn>()
+            .get_ref()
+            .as_type_compiled_dyn()
             .ok_or_else(|| anyhow::anyhow!("Not TypeCompiledImpl (internal error)"))
     }
 
@@ -543,7 +550,7 @@ impl<'v> TypeCompiled<'v> {
 
     /// Evaluate type annotation at runtime.
     pub fn new(ty: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Self> {
-        if ty.request_value::<&dyn TypeCompiledDyn>().is_some() {
+        if ty.get_ref().as_type_compiled_dyn().is_some() {
             // This branch is optimization: `TypeCompiledAsStarlarkValue` implements `eval_type`,
             // but this branch avoids copying the type.
             Ok(TypeCompiled(ty))
@@ -565,7 +572,7 @@ impl<'v> TypeCompiled<'v> {
         } else if let Some(t) = Tuple::from_value(ty) {
             let elems = t.content().try_map(|t| Self::ty_from_value(*t, invalid))?;
             Ok(Ty::tuple(elems))
-        } else if let Some(t) = ListRef::from_value(ty) {
+        } else if let Some(t) = StarlarkList::from_value(ty) {
             match t.content() {
                 [] | [_] => Err(TypingError::List.into()),
                 // A union type, can match any
@@ -573,7 +580,7 @@ impl<'v> TypeCompiled<'v> {
                     ts.try_map(|t| Self::ty_from_value(*t, invalid))?,
                 )),
             }
-        } else if let Some(t) = ty.request_value::<&dyn TypeCompiledDyn>() {
+        } else if let Some(t) = ty.get_ref().as_type_compiled_dyn() {
             Ok(t.as_ty_dyn().clone())
         } else {
             match ty.get_ref().eval_type() {
@@ -602,7 +609,7 @@ impl<'v> TypeCompiled<'v> {
 fn invalid_type_annotation<'v>(ty: Value<'v>, heap: Heap<'v>) -> TypingError {
     if DictRef::from_value(ty).is_some() {
         TypingError::Dict
-    } else if ListRef::from_value(ty).is_some() {
+    } else if StarlarkList::from_value(ty).is_some() {
         TypingError::List
     } else if let Some(name) = ty
         .get_attr("type", heap)

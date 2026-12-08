@@ -12,7 +12,7 @@ load("@prelude//android:build_only_native_code.bzl", "is_build_only_native_code"
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//java/utils:java_utils.bzl", "get_classpath_subtargets")
-load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version")
+load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
 load(
     ":java_providers.bzl",
     "ClasspathSnapshotGranularity",
@@ -64,6 +64,20 @@ def prebuilt_jar_impl(ctx: AnalysisContext) -> list[Provider]:
         "",
     )
 
+    consumer_proguard_rules = None
+    if prebuilt_jar_toolchain.consumer_proguard_rules_extractor:
+        consumer_proguard_rules = ctx.actions.declare_output("consumer_proguard_rules.pro", has_content_based_path = True)
+        ctx.actions.run(
+            cmd_args(
+                prebuilt_jar_toolchain.consumer_proguard_rules_extractor[RunInfo],
+                "--jar",
+                output,
+                "--output",
+                consumer_proguard_rules.as_output(),
+            ),
+            category = "extract_consumer_proguard_rules",
+        )
+
     library_output_classpath_entry = JavaClasspathEntry(
         full_library = output,
         abi = abi or output,
@@ -83,6 +97,7 @@ def prebuilt_jar_impl(ctx: AnalysisContext) -> list[Provider]:
             is_prebuilt_jar = True,
             gwt_module = gwt_output,
             sources_jar = ctx.attrs.source_jar,
+            proguard_config = consumer_proguard_rules,
         )
     )
 
@@ -182,6 +197,7 @@ prebuilt_jar = prelude_rule(
             "is_executable": attrs.bool(default = False),
             "maven_coords": attrs.option(attrs.string(), default = None),
             "min_sdk_version": attrs.default_only(attrs.option(attrs.int(), default = min_sdk_version())),
+            "pre_dex_desugar_classpath_view": attrs.default_only(attrs.bool(default = pre_dex_desugar_classpath_view())),
             # Prebuilt jars are quick to build, and often contain third-party code, which in turn is
             # often a source of annotations and constants. To ease migration to ABI generation from
             # source without deps, we have them present during ABI gen by default.

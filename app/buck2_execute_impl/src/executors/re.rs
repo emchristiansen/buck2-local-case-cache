@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +55,7 @@ use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_execute::re::remote_action_result::ExecuteResponseWithQueueStats;
 use buck2_execute::re::remote_action_result::RemoteActionResult;
 use buck2_hash::BuckMutInsertionMap;
+use buck2_util::time_span::AnchoredTimeSpanBuilder;
 use buck2_util::time_span::TimeSpan;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
@@ -121,15 +123,7 @@ impl ReExecutor {
                 )
                 .await;
             match res {
-                Ok(stats) => (
-                    Ok(()),
-                    buck2_data::ReUploadEnd {
-                        digests_uploaded: Some(stats.total.digests_uploaded),
-                        bytes_uploaded: Some(stats.total.bytes_uploaded),
-                        stats_by_extension: stats.by_extension,
-                        stats: None,
-                    },
-                ),
+                Ok(stats) => (Ok(()), stats.to_proto()),
                 Err(e) => (Err(e), buck2_data::ReUploadEnd::default()),
             }
         })
@@ -179,8 +173,6 @@ impl ReExecutor {
             request.all_args_str(),
             action_digest,
         );
-
-        let now = TimeSpan::start_now();
 
         let execute_response_fut = self.re_client.execute(
             action_digest.dupe(),
@@ -250,6 +242,7 @@ impl ReExecutor {
                             materialized_inputs_for_failed: None,
                             materialized_outputs_for_failed_actions: None,
                             origin: RemoteExecutionOrigin::Executed,
+                            re_worker: None,
                         },
                         reason,
                         CommandExecutionMetadata {
@@ -267,6 +260,7 @@ impl ReExecutor {
                                 materialized_inputs_for_failed: None,
                                 materialized_outputs_for_failed_actions: None,
                                 origin: RemoteExecutionOrigin::Executed,
+                                re_worker: None,
                             },
                             CommandCancellationReason::ReQueueTimeout,
                             CommandExecutionMetadata::empty(TimeSpan::empty_now()),
@@ -303,17 +297,20 @@ impl ReExecutor {
                     additional_message,
                     false,
                 )
-            } else if is_timeout_error(&response.execute_response.status)
-                && request.timeout().is_some()
+            } else if let Some(timeout) =
+                enforced_timeout(&response.execute_response.status, request.timeout())
             {
                 manager.timeout(
                     execution_kind,
                     BuckMutInsertionMap::default(),
-                    // Checked above: we fallthrough to the error path if we didn't set a timeout
-                    // and yet received one.
-                    request.timeout().unwrap(),
+                    timeout,
                     CommandStdStreams::Remote(response.std_streams(&self.re_client, digest_config)),
-                    CommandExecutionMetadata::from_re_timing(response.timing(), now.end_now()),
+                    // `measure_returned_attempt` fills in the attempt's interval.
+                    CommandExecutionMetadata::from_re_timing(
+                        response.timing(),
+                        None,
+                        TimeSpan::empty_now(),
+                    ),
                     additional_message,
                 )
             } else {
@@ -365,6 +362,22 @@ impl PreparedCommandExecutor for ReExecutor {
         manager: CommandExecutionManager,
         cancellations: &CancellationContext,
     ) -> CommandExecutionResult {
+        self.exec_cmd_impl(command, manager, cancellations).await
+    }
+
+    fn is_local_execution_possible(&self, _executor_preference: ExecutorPreference) -> bool {
+        false
+    }
+}
+
+impl ReExecutor {
+    /// The body of `exec_cmd`, as an inherent method so that its future's size can be asserted.
+    async fn exec_cmd_impl(
+        &self,
+        command: &PreparedCommand<'_, '_>,
+        manager: CommandExecutionManager,
+        cancellations: &CancellationContext,
+    ) -> CommandExecutionResult {
         let PreparedCommand {
             request,
             target,
@@ -394,6 +407,7 @@ impl PreparedCommandExecutor for ReExecutor {
             materialized_inputs_for_failed: None,
             materialized_outputs_for_failed_actions: None,
             origin: RemoteExecutionOrigin::Executed,
+            re_worker: None,
         });
 
         if command.request.executor_preference().requires_local() {
@@ -425,7 +439,7 @@ impl PreparedCommandExecutor for ReExecutor {
         };
         let worker_tool_action_digest = worker_tool_init_action.clone().map(|w| w.action);
 
-        let execution_time = TimeSpan::start_now();
+        let execution_time = TimeSpan::start_now_with_wall_time();
 
         let re_gang_workers: Vec<_> = self
             .gang_workers
@@ -458,8 +472,9 @@ impl PreparedCommandExecutor for ReExecutor {
             None => Either::Right(remote_execution_dependencies),
         };
 
-        let (manager, response) = self
-            .re_execute(
+        let (manager, response) = measure_returned_attempt(
+            execution_time,
+            self.re_execute(
                 manager,
                 &identity,
                 request,
@@ -470,8 +485,9 @@ impl PreparedCommandExecutor for ReExecutor {
                 &re_gang_workers,
                 command.request.meta_internal_extra_params(),
                 worker_tool_action_digest,
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         let exit_code = response.execute_response.action_result.exit_code;
         let additional_message = if response.execute_response.status.message.is_empty() {
@@ -514,10 +530,26 @@ impl PreparedCommandExecutor for ReExecutor {
 
         res
     }
+}
 
-    fn is_local_execution_possible(&self, _executor_preference: ExecutorPreference) -> bool {
-        false
-    }
+#[cfg(fbcode_build)] // Relies on fbcode future sizes
+buck2_util::size_assert::words_of_async_fn_future!(ReExecutor::exec_cmd_impl, (_, _, _, _), ~1005);
+
+/// Gives any result that ends the attempt early (cancellation, timeout, RPC failure) the client
+/// interval since `execution_time` started, the same start a successful execution reports once
+/// its outputs are downloaded.
+fn measure_returned_attempt<T>(
+    execution_time: AnchoredTimeSpanBuilder,
+    attempt: impl Future<Output = ControlFlow<CommandExecutionResult, T>>,
+) -> impl Future<Output = ControlFlow<CommandExecutionResult, T>> {
+    attempt.map(move |attempt| match attempt {
+        ControlFlow::Break(mut result) => {
+            result.report.timing.client_start_time = Some(execution_time.start_time());
+            result.report.timing.time_span = execution_time.end_now();
+            ControlFlow::Break(result)
+        }
+        ControlFlow::Continue(value) => ControlFlow::Continue(value),
+    })
 }
 
 #[derive(buck2_error::Error, Debug)]
@@ -542,19 +574,44 @@ fn as_missing_outputs_error(err: &remote_execution::TStatus) -> Option<&str> {
     }
 }
 
-fn is_timeout_error(err: &remote_execution::TStatus) -> bool {
+/// The timeout RE enforced when it stopped the action for running too long, or `None` if the
+/// status is not an action timeout or we requested no timeout (then the status is an error).
+///
+/// RE reports a timeout the worker enforced as "Execution timed out: …", and that timeout is the
+/// one we requested. An action that outlived the platform's maximum action timeout, which caps the
+/// timeout we request, is reported as "… did not complete within max action timeout of N seconds",
+/// and the timeout enforced was the lower of the two.
+fn enforced_timeout(
+    status: &remote_execution::TStatus,
+    requested: Option<Duration>,
+) -> Option<Duration> {
     #[cfg(fbcode_build)]
     {
+        const PLATFORM_MAX_PREFIX: &str = "did not complete within max action timeout of ";
+
+        let requested = requested?;
         // Not ideal, but DEADLINE_EXCEEDED will show up if you e.g. timeout connecting to RE, so we
         // need to actually match on the message :(
-        err.code == TCode::DEADLINE_EXCEEDED && err.message.contains("Execution timed out")
+        if status.code != TCode::DEADLINE_EXCEEDED {
+            return None;
+        }
+        if status.message.contains("Execution timed out") {
+            return Some(requested);
+        }
+        let (_, after) = status.message.split_once(PLATFORM_MAX_PREFIX)?;
+        let platform_max = after
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        Some(platform_max.map_or(requested, |max| max.min(requested)))
     }
 
     #[cfg(not(fbcode_build))]
     {
         // Not obvious what this looks like in the GRPC API.
-        let _ignored = err;
-        false
+        let _ignored = (status, requested);
+        None
     }
 }
 
@@ -576,4 +633,147 @@ fn is_re_queue_full(e: &buck2_error::Error) -> bool {
 
     e.find_typed_context::<RemoteExecutionError>()
         .is_some_and(|re_err| re_err.group == TCodeReasonGroup::USER_QUEUE_FULL)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use buck2_build_signals::env::WaitingData;
+    use buck2_common::cas_digest::CasDigest;
+    use buck2_common::liveliness_observer::LivelinessGuard;
+    use buck2_data::local_command::EnvironmentRule;
+    use buck2_events::dispatch::EventDispatcher;
+    use buck2_execute::execute::claim::MutexClaimManager;
+    use buck2_execute::execute::result::CommandExecutionStatus;
+
+    use super::*;
+
+    fn manager() -> CommandExecutionManager {
+        let (observer, guard) = LivelinessGuard::create();
+        guard.forget();
+        CommandExecutionManager::new(
+            Box::new(MutexClaimManager::new()),
+            EventDispatcher::null(),
+            observer,
+            WaitingData::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_early_results_get_the_attempt_interval() {
+        let before = SystemTime::now();
+        let result = measure_returned_attempt(TimeSpan::start_now_with_wall_time(), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            ControlFlow::<_, ()>::Break(manager().cancel(
+                CommandExecutionKind::Local {
+                    digest: CasDigest::new_blake3([0; 32], 0),
+                    command: Vec::new(),
+                    env: Default::default(),
+                    working_directory: Default::default(),
+                    environment_rule: EnvironmentRule::Unspecified,
+                },
+                CommandCancellationReason::ReQueueTimeout,
+                CommandExecutionMetadata::empty(TimeSpan::empty_now()),
+            ))
+        })
+        .await
+        .break_value()
+        .unwrap();
+        assert!(matches!(
+            result.report.status,
+            CommandExecutionStatus::Cancelled { .. }
+        ));
+        let timing = result.report.timing;
+        assert!(timing.client_start_time.unwrap() >= before);
+        assert!(
+            timing.time_span.duration() >= Duration::from_millis(5),
+            "covers the attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_successful_attempts_pass_through() {
+        assert_eq!(
+            measure_returned_attempt(TimeSpan::start_now_with_wall_time(), async {
+                ControlFlow::<CommandExecutionResult, _>::Continue(42)
+            })
+            .await
+            .continue_value(),
+            Some(42),
+        );
+    }
+
+    #[cfg(fbcode_build)]
+    #[test]
+    fn test_enforced_timeout() {
+        let status = |code, message: &str| remote_execution::TStatus {
+            code,
+            message: message.to_owned(),
+            ..Default::default()
+        };
+        let secs = Duration::from_secs;
+        let worker = status(
+            TCode::DEADLINE_EXCEEDED,
+            "Execution timed out: Action timeout of 60s was reached",
+        );
+        let platform_max = status(
+            TCode::DEADLINE_EXCEEDED,
+            "Action execution at worker [::1]:19906 did not complete within max action timeout of 3600 seconds",
+        );
+
+        assert_eq!(
+            enforced_timeout(&worker, Some(secs(60))),
+            Some(secs(60)),
+            "the worker enforced the requested timeout"
+        );
+        assert_eq!(
+            enforced_timeout(&platform_max, Some(secs(4200))),
+            Some(secs(3600)),
+            "the platform's 3600s maximum cut short the 4200s we asked for"
+        );
+        assert_eq!(
+            enforced_timeout(&platform_max, Some(secs(600))),
+            Some(secs(600)),
+            "the platform maximum never reports more than the timeout we asked for"
+        );
+        assert_eq!(
+            enforced_timeout(
+                &status(
+                    TCode::DEADLINE_EXCEEDED,
+                    "did not complete within max action timeout of an hour",
+                ),
+                Some(secs(4200)),
+            ),
+            Some(secs(4200)),
+            "an unreadable maximum falls back to the timeout we asked for"
+        );
+        assert_eq!(
+            enforced_timeout(&platform_max, None),
+            None,
+            "without a requested timeout the status stays an error"
+        );
+        assert_eq!(
+            enforced_timeout(
+                &status(
+                    TCode::DEADLINE_EXCEEDED,
+                    "Deadline exceeded while connecting to RE"
+                ),
+                Some(secs(60)),
+            ),
+            None,
+            "a deadline on the RE call itself is not an action timeout"
+        );
+        assert_eq!(
+            enforced_timeout(
+                &status(
+                    TCode::UNAVAILABLE,
+                    "Execution timed out: Action timeout of 60s was reached"
+                ),
+                Some(secs(60)),
+            ),
+            None,
+            "only DEADLINE_EXCEEDED statuses are timeouts"
+        );
+    }
 }

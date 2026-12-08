@@ -102,7 +102,11 @@ public class InstrumentationTestRunner extends DeviceRunner {
   /** Instrumentation arg read by the on-device per-test coverage listener. */
   static final String PER_TEST_COVERAGE_DIR_ARG = "PER_TEST_COVERAGE_DIR";
 
+  static final String PER_TEST_COVERAGE_APP_PRIVATE_ENV =
+      "ANDROID_PER_TEST_COVERAGE_USE_APP_PRIVATE_STORAGE";
+
   private static final String PER_TEST_COVERAGE_SUBDIR = "per_test_coverage";
+  @Nullable private String appPrivatePerTestCoverageDir;
 
   /** Env var to enable per-test timeout enforcement. */
   static final String PER_TEST_TIMEOUT_ENABLED_ENV = "ANDROID_PER_TEST_TIMEOUT_ENABLED";
@@ -170,6 +174,10 @@ public class InstrumentationTestRunner extends DeviceRunner {
   private static final String SECONDARY_USER_STORAGE_PREFIX = "/data/media/";
 
   private static final String SDCARD_PATH = "/sdcard";
+  private static final String LEGACY_IRPGO_OUTPUT_FILE =
+      "/sdcard/instrumentation-irpgo-function-ids.txt";
+  private static final String IRPGO_RUN_ID_ARG = "irpgo_run_id";
+  private static final String IRPGO_OUTPUT_FILE_ARG = "irpgo_output_file";
   private static final String STORAGE_EMULATED_PATH = "/storage/emulated/0";
   private static final String STORAGE_EMULATED_PREFIX = "/storage/emulated/";
 
@@ -178,6 +186,7 @@ public class InstrumentationTestRunner extends DeviceRunner {
 
   protected final AndroidDevice androidDevice;
   private volatile boolean testRunFailed = false;
+  @Nullable private TestFailureRecorder testFailureRecorder = null;
 
   /**
    * Resolves a device path for the current user. For secondary users, paths like /sdcard and
@@ -301,6 +310,7 @@ public class InstrumentationTestRunner extends DeviceRunner {
     boolean collectTombstones = false;
     boolean recordVideo = false;
     boolean collectPerfetto = false;
+    boolean failOnTestFailure = false;
     Map<String, String> extraInstrumentationArguments = new HashMap<String, String>();
     Map<String, String> extraFilesToPull = new HashMap<String, String>();
     Map<String, String> extraDirsToPull = new HashMap<String, String>();
@@ -425,6 +435,9 @@ public class InstrumentationTestRunner extends DeviceRunner {
           case "--disable-animations":
             disableAnimations = true;
             break;
+          case "--fail-on-test-failure":
+            failOnTestFailure = true;
+            break;
           case TombstonesReportLayer.ARG:
             collectTombstones = true;
             break;
@@ -479,8 +492,8 @@ public class InstrumentationTestRunner extends DeviceRunner {
       }
 
       if (outputDirectory == null) {
-        System.err.println("Must pass --output argument.");
-        System.exit(1);
+        outputDirectory = Files.createTempDirectory("instrumentation_test_output").toFile();
+        System.out.printf("Writing test results to %s\n", outputDirectory);
       }
 
       // Process env-based setup - using package name to uniquify the folders
@@ -528,6 +541,32 @@ public class InstrumentationTestRunner extends DeviceRunner {
     return this.testRunFailed;
   }
 
+  /**
+   * Makes {@link #throwIfTestsFailed} fail when a test or the run fails, for a caller that reads
+   * the result from the exit code, such as the open-source `buck2 test`.
+   */
+  void failOnTestFailure() {
+    this.testFailureRecorder = new TestFailureRecorder();
+  }
+
+  /** Throws if {@link #failOnTestFailure} was called and a test or the run failed. */
+  void throwIfTestsFailed() throws TestsFailedException {
+    if (testFailureRecorder == null) {
+      return;
+    }
+    List<String> failures = testFailureRecorder.getFailures();
+    if (!failures.isEmpty()) {
+      throw new TestsFailedException(failures);
+    }
+  }
+
+  /** A test or the run failed, with one entry per failure. */
+  static final class TestsFailedException extends Exception {
+    TestsFailedException(List<String> failures) {
+      super(failures.size() + " failure(s):\n" + String.join("\n", failures));
+    }
+  }
+
   public void addReportLayer(ReportLayer reportLayer) {
     reportLayers.add(reportLayer);
   }
@@ -571,6 +610,9 @@ public class InstrumentationTestRunner extends DeviceRunner {
     }
     if (!argsParser.logExtractors.isEmpty()) {
       runner.addReportLayer(new LogExtractorReportLayer(runner, argsParser.logExtractors));
+    }
+    if (argsParser.failOnTestFailure) {
+      runner.failOnTestFailure();
     }
     return runner;
   }
@@ -926,6 +968,8 @@ public class InstrumentationTestRunner extends DeviceRunner {
       executeAdbShellCommand("pm clear " + this.targetPackageName);
     }
 
+    setUpIrpgoCoveragePull();
+
     AnimationScales originalWindowAnimationScales = null;
 
     if (this.disableAnimations) {
@@ -952,6 +996,11 @@ public class InstrumentationTestRunner extends DeviceRunner {
     boolean failOnArtifactStagingError = "true".equals(getenv(FAIL_ON_ARTIFACT_STAGING_ERROR_ENV));
     for (final String devicePath : this.extraDirsToPull.keySet()) {
       String resolvedPath = resolvePathForUser(devicePath);
+      if (resolvedPath.equals(appPrivatePerTestCoverageDir)) {
+        // Let the app create its own directory with the correct owner and SELinux label.
+        executeAdbShellCommand("su root rm -fr " + BashEscaper.BASH_ESCAPER.apply(resolvedPath));
+        continue;
+      }
       String output = executeAdbShellCommand("rm -fr " + resolvedPath);
 
       if (directoryExists(resolvedPath)) {
@@ -1068,6 +1117,9 @@ public class InstrumentationTestRunner extends DeviceRunner {
         listeners.add(extraListener);
       }
       listeners.add(trimLineListener);
+      if (testFailureRecorder != null) {
+        listeners.add(testFailureRecorder);
+      }
       ITestRunListener resultListener = addResultListeners(listeners, testResultsOutputSender);
 
       if ("true".equals(System.getenv(PER_TEST_TIMEOUT_ENABLED_ENV))) {
@@ -1129,7 +1181,11 @@ public class InstrumentationTestRunner extends DeviceRunner {
       }
       for (Map.Entry<String, String> entry : this.extraDirsToPull.entrySet()) {
         String resolvedPath = resolvePathForUser(entry.getKey());
-        pullDir(resolvedPath, entry.getValue());
+        if (resolvedPath.equals(appPrivatePerTestCoverageDir)) {
+          pullAppPrivatePerTestCoverage(resolvedPath, entry.getValue());
+        } else {
+          pullDir(resolvedPath, entry.getValue());
+        }
       }
 
       maybeEmitPerTestCoverageInfraFailure(hostPerTestCoverageDir, testResultsOutputSender);
@@ -1170,9 +1226,19 @@ public class InstrumentationTestRunner extends DeviceRunner {
       return null;
     }
 
-    String devicePerTestCoveragePath =
-        getAppScopedStoragePath(
-            packageName, targetPackageName, isSelfInstrumenting, PER_TEST_COVERAGE_SUBDIR);
+    String devicePerTestCoveragePath;
+    if ("true".equals(getenv(PER_TEST_COVERAGE_APP_PRIVATE_ENV))) {
+      String appPackage = isSelfInstrumenting ? packageName : targetPackageName;
+      appPrivatePerTestCoverageDir =
+          String.format(
+              "/data/user/%d/%s/files/%s",
+              userId == null ? 0 : userId, appPackage, PER_TEST_COVERAGE_SUBDIR);
+      devicePerTestCoveragePath = appPrivatePerTestCoverageDir;
+    } else {
+      devicePerTestCoveragePath =
+          getAppScopedStoragePath(
+              packageName, targetPackageName, isSelfInstrumenting, PER_TEST_COVERAGE_SUBDIR);
+    }
     if (devicePerTestCoveragePath == null) {
       devicePerTestCoveragePath =
           String.format(
@@ -1186,6 +1252,51 @@ public class InstrumentationTestRunner extends DeviceRunner {
       extraInstrumentationArguments.put(PER_TEST_COVERAGE_DIR_ARG, devicePerTestCoveragePath);
     }
     return hostPerTestCoverageDir;
+  }
+
+  private void pullAppPrivatePerTestCoverage(String sourceDir, String destinationDir)
+      throws Exception {
+    String stagingDir = "/data/local/tmp/buck-per-test-coverage/" + packageName;
+    String source = BashEscaper.BASH_ESCAPER.apply(sourceDir + "/.");
+    String staging = BashEscaper.BASH_ESCAPER.apply(stagingDir);
+    executeAdbShellCommand("su root rm -fr " + staging);
+    executeAdbShellCommand("mkdir -p " + staging);
+    try {
+      executeAdbShellCommand("su root cp -R " + source + " " + staging);
+      executeAdbShellCommand("su root chmod -R a+rX " + staging);
+      pullDir(stagingDir, destinationDir);
+    } finally {
+      executeAdbShellCommand("su root rm -fr " + staging);
+    }
+  }
+
+  private void setUpIrpgoCoveragePull() {
+    String hostOutputFile = extraFilesToPull.get(LEGACY_IRPGO_OUTPUT_FILE);
+    String runId = extraInstrumentationArguments.get(IRPGO_RUN_ID_ARG);
+    if (hostOutputFile == null || runId == null) {
+      return;
+    }
+
+    String deviceOutputFile = extraInstrumentationArguments.get(IRPGO_OUTPUT_FILE_ARG);
+    if (deviceOutputFile == null) {
+      String deviceOutputDir =
+          getAppScopedStoragePath(
+              packageName, targetPackageName, isSelfInstrumenting, "irpgo_coverage");
+      if (deviceOutputDir == null) {
+        return;
+      }
+      // Applications need the mounted user path; adb resolves it to /data/media when pulling.
+      if (userId != null && userId > 0 && deviceOutputDir.startsWith(STORAGE_EMULATED_PATH)) {
+        deviceOutputDir =
+            STORAGE_EMULATED_PREFIX
+                + userId
+                + deviceOutputDir.substring(STORAGE_EMULATED_PATH.length());
+      }
+      deviceOutputFile = Paths.get(deviceOutputDir, runId + ".txt").toString();
+    }
+    extraInstrumentationArguments.put(IRPGO_OUTPUT_FILE_ARG, deviceOutputFile);
+    extraFilesToPull.remove(LEGACY_IRPGO_OUTPUT_FILE);
+    extraFilesToPull.put(deviceOutputFile, hostOutputFile);
   }
 
   @Nullable

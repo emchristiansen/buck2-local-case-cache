@@ -141,9 +141,17 @@ message TenantIdentity {
   string isolation = 2;
 }
 
+// What a client gives a daemon that is to write the event log of its command.
+message DaemonEventLogRequest {
+  // The command line for the log's header, without what the command keeps out
+  // of logs: as it was given, and with its argfiles expanded.
+  repeated string command_line_args = 1;
+  repeated string expanded_command_line_args = 2;
+}
+
 message ClientContext {
   optional uint64 tenant_generation = 1001;
-  reserved 5, 21;
+  reserved 5, 21, 32;
   // `AbsNormPath`.
   string working_dir = 1;
   repeated ConfigOverride config_overrides = 3;
@@ -225,6 +233,11 @@ message ClientContext {
   // JSON containing only InvocationBuckSettings. Missing overrides use the
   // setting's defaults for this command.
   optional string invocation_settings = 29;
+
+  // Set to have the daemon write the event log of this command, where the
+  // client otherwise does. The client then writes none.
+  // `buck.data.DaemonEventLog` says where the log is.
+  DaemonEventLogRequest daemon_event_log = 33;
 
   // JSON containing only DiceBuckSettings, the per-invocation sections the
   // daemon injects into DICE. Missing overrides use the setting's defaults.
@@ -490,6 +503,9 @@ message CommonBuildOptions {
   /// Materializes outputs for failed actions which ran on RE.
   bool materialize_failed_outputs = 20;
 
+  /// Record the action graph in the event log (`--log-action-graph`).
+  bool log_action_graph = 21;
+
   // These should possibly be deleted and never become real options. Let's not
   // pollute the low ids (and then forever need a comment about them). The only
   // one of these that might stick around is print_build_report, it's unclear if
@@ -617,12 +633,12 @@ message TestRequest {
 
   // Whether `DefaultInfo` providers for targets matching `target_patterns`
   // should be built instead of only test providers. When unset, this defaults
-  // to the `buck2.test_builds_targets` buckconfig.
+  // to the `test.build_targets` setting.
   optional bool build_default_info = 15;
 
   // Whether `RunInfo` providers for targets matching `target_patterns`
   // should be built instead of only test providers. When unset, this defaults
-  // to the `buck2.test_builds_targets` buckconfig.
+  // to the `test.build_targets` setting.
   optional bool build_run_info = 16;
 }
 
@@ -800,6 +816,13 @@ message CommandResult {
     GenericResponse generic_response = 100;
     NewGenericResponseMessage new_generic_response_message = 101;
   }
+
+  // How many bytes of the command's event log, compressed, the daemon had
+  // written to the log's file when it sent this result, if the daemon writes
+  // the log. The daemon first flushes the log, for up to a second. The log is
+  // not complete then: this result is not counted, and neither are the events
+  // the daemon had yet to write if it was further behind than that.
+  optional uint64 event_log_size_bytes = 102;
 }
 
 message StdoutBytes {
@@ -903,6 +926,8 @@ message UnstableTenantInfo {
   string isolation = 2;
   uint64 generation = 3;
   bool initialized = 4;
+  // Registrations of the generation that have not completed.
+  uint64 pending_registrations = 5;
 }
 
 message UnstableListTenantsResponse {
@@ -1088,8 +1113,10 @@ enum HydrationSubcommand {
   PAGE_OUT = 0;
   PAGE_IN = 1;
   STATUS = 2;
-  // Drop the resident values a row already holds, as memory pressure would.
+  // Drop all resident values whose rows already hold them.
   EVICT = 3;
+  // Drop cold backed values; requires LRU access tracking.
+  EVICT_LRU = 4;
 }
 
 message HydrationRequest {
@@ -1115,6 +1142,8 @@ message SetLogFilterRequest {
 }
 
 message SetLogFilterResponse {}
+
+message ClientEventResponse {}
 
 // A wrapper for SubscriptionRequest. We *could* use SubscriptionRequest
 // directly, but this lets us have the daemon potentially send data to the CLI
@@ -1235,6 +1264,11 @@ service DaemonApi {
 
   // Update the daemon's log filter.
   rpc SetLogFilter(SetLogFilterRequest) returns (SetLogFilterResponse);
+
+  // Adds an event that the client of a running command made to the events of
+  // that command, which the event names by its trace id. Does nothing if the
+  // command is over.
+  rpc ClientEvent(buck.data.BuckEvent) returns (ClientEventResponse);
 
   // Interact with daemon I/O tracing.
   rpc TraceIo(TraceIoRequest) returns (stream MultiCommandProgress);

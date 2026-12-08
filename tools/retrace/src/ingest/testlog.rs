@@ -132,6 +132,7 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
         frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
             Box::new(buck2_cli_proto::CommandResult {
                 result: Some(response),
+                ..Default::default()
             }),
         )));
     }
@@ -482,7 +483,9 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
         // they overlapped.
         metadata: Some(buck2_data::CommandExecutionMetadata {
             wall_time: Some(dur(100_000)),
-            client_start_time: Some(ts(110_000)),
+            client_attempt: Some(buck2_data::ClientAttempt {
+                start_time: Some(ts(110_000)),
+            }),
             execution_time: Some(dur(80_000)),
             execution_stats: Some(buck2_data::CommandExecutionStats {
                 memory_peak: Some(1 << 20),
@@ -497,7 +500,9 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
             metadata: Some(buck2_data::CommandExecutionMetadata {
                 wall_time: Some(dur(30_000)),
                 start_time: Some(ts(120_000)),
-                client_start_time: Some(ts(120_000)),
+                client_attempt: Some(buck2_data::ClientAttempt {
+                    start_time: Some(ts(120_000)),
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -616,6 +621,7 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
                         ..Default::default()
                     },
                 )),
+                ..Default::default()
             }),
         )));
     }
@@ -1060,6 +1066,7 @@ pub fn local_cache_stage_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 Default::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("local_cache_stages.pb");
@@ -1415,6 +1422,7 @@ pub fn wait_state_log(dir: &Path, case: WaitStateCase) -> PathBuf {
                 result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                     buck2_cli_proto::BuildResponse::default(),
                 )),
+                ..Default::default()
             }),
         )));
     }
@@ -1529,6 +1537,7 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 buck2_cli_proto::BuildResponse::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("reorder_events.pb");
@@ -1637,6 +1646,7 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 buck2_cli_proto::BuildResponse::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("many_tsets_events.pb");
@@ -1753,6 +1763,7 @@ pub fn equal_label_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 buck2_cli_proto::BuildResponse::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("equal_label_events.pb");
@@ -2052,6 +2063,7 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::InstallResponse(
                 Default::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("command_profile_events.pb");

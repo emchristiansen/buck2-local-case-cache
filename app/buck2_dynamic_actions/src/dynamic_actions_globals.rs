@@ -23,7 +23,7 @@ use starlark::util::ArcStr;
 use starlark::values::Heap;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallableChecked;
 
@@ -44,7 +44,7 @@ pub fn new_dynamic_actions_callable<'v>(
         DynamicActionsCallbackParamSpec,
         DynamicActionsCallbackReturnType,
     >,
-    attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkDynamicAttrType<'v>>>,
+    attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkDynamicAttrType<'v>>>,
     callback_param: &DynamicActionsCallbackParam,
 ) -> buck2_error::Result<DynamicActionsCallable<'v>> {
     if attrs.dict().get_str(callback_param.name.as_str()).is_some() {
@@ -67,7 +67,7 @@ pub fn new_dynamic_actions_callable<'v>(
         .collect::<Vec<_>>();
 
     r#impl
-        .0
+        .to_value()
         .check_callable_with(
             [],
             iter::once((callback_param.name.as_str(), &*callback_param.ty))
@@ -99,10 +99,6 @@ pub fn new_dynamic_actions_callable<'v>(
 }
 
 #[starlark_module]
-#[starlark_types(
-    StarlarkDynamicActions<'_> as DynamicActions,
-    FrozenStarlarkDynamicActionsCallable<'_> as DynamicActionsCallable
-)]
 pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     /// Create new dynamic action callable. Returned object will be callable,
     /// and the result of calling it can be passed to `ctx.actions.dynamic_output_new`.
@@ -119,10 +115,13 @@ pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,
-            DictType<StarlarkStr, StarlarkDynamicAttrType<'v>>,
+            StarlarkDict<'v, StarlarkStr, StarlarkDynamicAttrType<'v>>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, DynamicActionsCallableView<'v>>> {
         Ok(heap.alloc(new_dynamic_actions_callable(r#impl, attrs, &P_ACTIONS)?))
     }
+
+    globals.type_symbol_as::<StarlarkDynamicActions>("DynamicActions");
+    globals.type_symbol_as::<FrozenStarlarkDynamicActionsCallable>("DynamicActionsCallable");
 }

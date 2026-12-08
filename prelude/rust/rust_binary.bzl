@@ -29,7 +29,6 @@ load(
 load("@prelude//cxx:cxx_link_utility.bzl", "executable_shared_lib_arguments")
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
-    "PicBehavior",
     "RuntimeDependencyHandling",
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
@@ -53,18 +52,23 @@ load(
     "DistInfo",
 )
 load("@prelude//linking:add_elf_sections.bzl", "get_elf_sections")
-load("@prelude//linking:generated_build_info.bzl", "compile_generated_build_info", "generate_build_info")
+load(
+    "@prelude//linking:generated_build_info.bzl",
+    "compile_generated_build_info",
+    "generate_build_info",
+    "generate_build_info_shared_library",
+    "generated_build_info_is_shared_library",
+)
 load(
     "@prelude//linking:link_info.bzl",
-    "LibOutputStyle",
     "LinkStrategy",
-    "get_lib_output_style",
     "process_link_strategy_for_pic_behavior",
     "unpack_link_args",
 )
 load(
     "@prelude//linking:linkable_graph.bzl",
     "create_linkable_graph",
+    "get_runtime_shared_libraries",
 )
 load(
     "@prelude//linking:shared_libraries.bzl",
@@ -100,6 +104,7 @@ load(
     ":build.bzl",
     "generate_rustdoc",
     "get_inherited_link_args",
+    "inherited_external_debug_info",
     "miri_command",
     "rust_compile",
     "rust_compile_invalidation_inputs",
@@ -122,8 +127,6 @@ load(
     ":link_info.bzl",
     "DEFAULT_STATIC_LINK_STRATEGY",
     "attr_simple_crate_for_filenames",
-    "inherited_external_debug_info",
-    "inherited_linkable_graphs",
     "inherited_rust_cxx_link_group_info",
     "inherited_shared_libs",
 )
@@ -317,7 +320,7 @@ def _miri_test_sub_targets(
     # `-Zunstable-options` to unlock `--force-run-in-process`; the test
     # info omits it because TPX supplies it.
     launcher_cmd = miri_direct_cmd
-    if toolchain_info.panic_runtime == PanicRuntime("abort"):
+    if toolchain_info.panic_runtime in [PanicRuntime("abort"), PanicRuntime("immediate-abort")]:
         launcher_cmd = cmd_args(miri_direct_cmd, "-Zunstable-options")
     return _miri_launcher(ctx, compile_ctx, launcher_cmd) + [
         _miri_test_info(ctx, miri_direct_cmd, re_executors, checked_test_execution_caching(ctx)),
@@ -392,12 +395,7 @@ def _rust_binary_common(
             "`elf_sections` is set, but the sections are added as part of the cxx link. "
             + "This target links via rustc; `elf_sections` requires `advanced_unstable_linking` on the Rust toolchain."
         )
-    enable_late_build_info_stamping = cxx_stamp_build_info(ctx)
     content_based_output = getattr(ctx.attrs, "has_content_based_path", False)
-    unstamped_name = None
-    if enable_late_build_info_stamping:
-        allow_cache_upload = True
-        unstamped_name = output_filename(compile_ctx, simple_crate, Emit("link"), params, "-unstamped")
 
     # The exe output is declared below, once we know whether it ships in a
     # content-based `copied_dir` bundle (see the `will_bundle` decision after
@@ -408,7 +406,7 @@ def _rust_binary_common(
 
     rust_cxx_link_group_info = inherited_rust_cxx_link_group_info(
         ctx,
-        compile_ctx.dep_ctx,
+        compile_ctx.crate_deps.linkable_graphs,
         link_strategy = link_strategy,
         transformation_spec_context = transformation_spec_context,
     )
@@ -435,6 +433,15 @@ def _rust_binary_common(
         targets_consumed_by_link_groups = {}
         filtered_targets = set()
 
+    link_groups_enabled = (
+        rust_cxx_link_group_info != None and rust_cxx_link_group_info.link_group_info != None and bool(rust_cxx_link_group_info.link_group_info.groups)
+    )
+    enable_late_build_info_stamping = cxx_stamp_build_info(ctx, link_groups_enabled = link_groups_enabled)
+    unstamped_name = None
+    if enable_late_build_info_stamping:
+        allow_cache_upload = True
+        unstamped_name = output_filename(compile_ctx, simple_crate, Emit("link"), params, "-unstamped")
+
     native_link_args = get_inherited_link_args(
         ctx,
         compile_ctx,
@@ -452,18 +459,8 @@ def _rust_binary_common(
         # Include all transitive runtime shared library deps in a symlink tree.
         # Only collect libs that would actually be built as shared libraries
         # given the current link strategy, matching cxx_binary behavior.
-        linkable_graphs_tset = inherited_linkable_graphs(ctx, compile_ctx.dep_ctx)
-        all_graphs = []
-        for graphs in linkable_graphs_tset.traverse():
-            all_graphs.extend(graphs)
-        linkable_graph = create_linkable_graph(ctx, deps = all_graphs)
-        for linkable_node in linkable_graph.nodes.traverse():
-            if linkable_node.linkable == None:
-                continue
-            preferred_linkage = linkable_node.linkable.preferred_linkage
-            output_style = get_lib_output_style(link_strategy, preferred_linkage, PicBehavior("supported"))
-            if output_style == LibOutputStyle("shared_lib") and not linkable_node.linkable.stub:
-                shlib_deps.append(merge_shared_libraries(ctx.actions, node = linkable_node.linkable.shared_libs))
+        linkable_graph = create_linkable_graph(ctx, deps = compile_ctx.crate_deps.linkable_graphs)
+        shlib_deps = get_runtime_shared_libraries(ctx.actions, linkable_graph, link_strategy)
 
     shlib_info = merge_shared_libraries(ctx.actions, deps = shlib_deps)
 
@@ -483,6 +480,29 @@ def _rust_binary_common(
         shared_libraries = traverse_shared_library_info(shlib_info, transformation_provider = transformation_spec_context),
         extra_shared_libraries = [],
     )
+
+    generated_build_info_shared_library = None
+    if generated_build_info_is_shared_library(ctx, link_groups_enabled = link_groups_enabled):
+        generated_build_info_shared_library = generate_build_info_shared_library(
+            ctx,
+            native_link_args,
+            generator_args = generated_build_info_args,
+            invalidation_inputs = [
+                rust_compile_invalidation_inputs(
+                    ctx = ctx,
+                    compile_ctx = compile_ctx,
+                    emit = bin_emit,
+                    params = params,
+                    default_roots = default_roots,
+                    incremental_enabled = ctx.attrs.incremental_enabled,
+                ),
+                unpack_link_args(native_link_args),
+                [shared_lib.lib.output for shared_lib in shared_libs],
+            ],
+        )
+        if generated_build_info_shared_library:
+            shared_libs.append(generated_build_info_shared_library.library)
+            generated_build_info_shared_library_link_args.append(unpack_link_args(generated_build_info_shared_library.link_args))
 
     # Decide whether the content-based output ships as a bare exe or a
     # `assembled_dir` bundle (see `_create_content_based_dist`). A binary with
@@ -523,7 +543,7 @@ def _rust_binary_common(
         # own post-link processing, so the output has to be named the way those
         # stages expect; we must not stamp again here.
         predeclared_output = ctx.actions.declare_output(
-            output_filename(compile_ctx, simple_crate, Emit("link"), params, get_cxx_post_link_suffix(ctx)),
+            output_filename(compile_ctx, simple_crate, Emit("link"), params, get_cxx_post_link_suffix(ctx, link_groups_enabled = link_groups_enabled)),
             has_content_based_path = exe_content_based,
         )
 
@@ -549,7 +569,7 @@ def _rust_binary_common(
         shlib_args_output,
         shared_libs,
     )
-    if generated_build_info_enabled and not links_via_cxx:
+    if generated_build_info_enabled and not generated_build_info_shared_library and not links_via_cxx:
         generated_build_info = generate_build_info(
             ctx,
             generator_args = generated_build_info_args,
@@ -599,7 +619,7 @@ def _rust_binary_common(
         ]
         if extraction.out_archive != None:
             rust_link_inputs.append(extraction.out_archive)
-        if generated_build_info_enabled:
+        if generated_build_info_enabled and not generated_build_info_shared_library:
             generated_build_info = generate_build_info(
                 ctx,
                 generator_args = generated_build_info_args,
@@ -626,23 +646,32 @@ def _rust_binary_common(
             output_has_content_based_path = exe_content_based,
             identifier = name,
             allow_cache_upload = allow_cache_upload,
+            build_info_json = generated_build_info_shared_library.json if generated_build_info_shared_library else None,
+            link_groups_enabled = link_groups_enabled,
         )
         final_output = link_result.linked_object.output
         dwp_output = link_result.linked_object.dwp
         pdb_output = link_result.linked_object.pdb
         prebolt_output = link_result.linked_object.prebolt_output
     else:
+        link_result = None
         dwp_output = link.product.dwp_output
         pdb_output = link.product.pdb
         if enable_late_build_info_stamping:
-            stamp_build_info(ctx, link.product.output, final_output)
+            stamp_build_info(
+                ctx,
+                link.product.output,
+                final_output,
+                build_info_json = generated_build_info_shared_library.json if generated_build_info_shared_library else None,
+                link_groups_enabled = link_groups_enabled,
+            )
 
     args = cmd_args(final_output, hidden = executable_shlib_args.runtime_files)
     external_debug_info = project_artifacts(
         actions = ctx.actions,
         tsets = inherited_external_debug_info(
             ctx,
-            compile_ctx.dep_ctx,
+            compile_ctx,
             link_strategy,
         ),
     )
@@ -705,6 +734,26 @@ def _rust_binary_common(
         "sources": compile_ctx.symlinked_srcs,
     }
     sub_targets = {}
+    if generated_build_info_shared_library:
+        sub_targets["generated_build_info"] = [DefaultInfo(default_output = generated_build_info_shared_library.library.lib.output)]
+
+    if link_result != None:
+        if link_result.linker_map_data != None:
+            sub_targets["linker-map"] = [
+                DefaultInfo(
+                    default_output = link_result.linker_map_data.map,
+                    other_outputs = [link_result.linker_map_data.binary],
+                )
+            ]
+        if link_result.linked_object.linker_argsfile != None:
+            sub_targets["linker.argsfile"] = [DefaultInfo(default_output = link_result.linked_object.linker_argsfile)]
+        if link_result.gc_sections_data != None:
+            sub_targets["gc-sections"] = [
+                DefaultInfo(
+                    default_output = link_result.gc_sections_data.gc_sections,
+                    other_outputs = [link_result.gc_sections_data.binary],
+                )
+            ]
 
     # TODO(agallagher) There appears to be pre-existing soname conflicts
     # when building this (when using link groups), which prevents using
@@ -1214,7 +1263,16 @@ rust_binary = prelude_rule(
         | rust_common.features_arg()
         | rust_common.rustc_flags_arg()
         | rust_common.miri_flags_arg()
-        | rust_common.crate(crate_type = attrs.option(attrs.string(), default = None))
+        | rust_common.crate(
+            crate_type = attrs.option(
+                attrs.string(),
+                default = None,
+                doc = """
+                The name of the crate, which is also the file name of the executable. Defaults to the name of
+                the target. Hyphens are replaced with underscores.
+            """,
+            ),
+        )
         | rust_common.crate_root()
         | rust_common.env_arg()
         | miri_interpreted_attr()
@@ -1228,7 +1286,7 @@ rust_binary = prelude_rule(
         | native_common.transformation_spec_arg()
         | buck.allow_cache_upload_arg()
         | {
-            "build_info_as_shared_library": attrs.bool(default = True),
+            "build_info_as_shared_library": attrs.bool(default = False),
             "_gen_build_info": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
             "_generated_build_info_args": attrs.list(attrs.arg(), default = []),
             "_generated_build_info_data": attrs.option(attrs.source(), default = None),
@@ -1294,7 +1352,16 @@ rust_test = prelude_rule(
         | rust_common.features_arg()
         | rust_common.rustc_flags_arg()
         | rust_common.miri_flags_arg()
-        | rust_common.crate(crate_type = attrs.option(attrs.string(), default = None))
+        | rust_common.crate(
+            crate_type = attrs.option(
+                attrs.string(),
+                default = None,
+                doc = """
+                The name of the crate that the test is compiled as, which is also the file name of the test
+                executable. Defaults to the name of the target. Hyphens are replaced with underscores.
+            """,
+            ),
+        )
         | rust_common.crate_root()
         | rust_common.default_roots_arg()
         | rust_common.run_env_arg()
@@ -1328,7 +1395,7 @@ rust_test = prelude_rule(
         | native_common.transformation_spec_arg()
         | test_common.attributes()
         | {
-            "build_info_as_shared_library": attrs.bool(default = True),
+            "build_info_as_shared_library": attrs.bool(default = False),
             "_gen_build_info": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
             "_generated_build_info_args": attrs.list(attrs.arg(), default = []),
             "_generated_build_info_data": attrs.option(attrs.source(), default = None),

@@ -11,6 +11,7 @@
 use std::fmt;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use allocative::Allocative;
 use dice_core::BranchId;
@@ -42,6 +43,7 @@ use crate::dice::PagableNodeCounts;
 use crate::epoch::evaluator::VersionState;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
+use crate::key_index::AccessCutoff;
 use crate::metrics::Metrics;
 use crate::storage::EvictionPolicy;
 use crate::storage::PagingSetup;
@@ -383,16 +385,36 @@ impl CoreStateHandle {
 
     /// The keys with a backed value now, and the residency cutoff of that moment.
     pub(crate) fn backed_snapshot(&self) -> impl Future<Output = BackedSnapshot> + use<> {
-        self.call(|resp| StateRequest::BackedSnapshot { resp })
+        // Include queue time: a cheap graph walk can still delay eviction when the
+        // core is busy. Enqueue before returning, as for the other state requests.
+        let start = Instant::now();
+        let response = self.call(|resp| StateRequest::BackedSnapshot { resp });
+        async move {
+            let snapshot = response.await;
+            tracing::info!(
+                backed_keys = snapshot.keys.len(),
+                snapshot_us = start.elapsed().as_micros() as u64,
+                "Snapshotted backed DICE keys",
+            );
+            snapshot
+        }
     }
 
-    /// Evict the values of `keys` backed no later than `cutoff`, returning how many were evicted.
-    pub(crate) fn evict_backed(
+    /// Evict values backed no later than `residency_cutoff`, protecting keys demanded since
+    /// `access_cutoff` when present. Returns the number of resident graph values evicted,
+    /// including multiple retained revisions of a key.
+    pub(crate) fn evict_backed_batch(
         &self,
         keys: Vec<DiceKey>,
-        cutoff: u64,
+        residency_cutoff: u64,
+        access_cutoff: Option<AccessCutoff>,
     ) -> impl Future<Output = u64> + use<> {
-        self.call(move |resp| StateRequest::EvictBacked { keys, cutoff, resp })
+        self.call(move |resp| StateRequest::EvictBacked {
+            keys,
+            residency_cutoff,
+            access_cutoff,
+            resp,
+        })
     }
 
     /// Mark nodes that page-out could not serialize so they are not offered as
@@ -626,10 +648,11 @@ pub(super) enum StateRequest {
     },
     /// The keys with a backed value now, and the residency cutoff of that moment.
     BackedSnapshot { resp: Responder<BackedSnapshot> },
-    /// Drop the values of `keys` backed no later than `cutoff`, leaving their rows.
+    /// Drop the values of `keys` backed no later than `residency_cutoff`, leaving their rows.
     EvictBacked {
         keys: Vec<DiceKey>,
-        cutoff: u64,
+        residency_cutoff: u64,
+        access_cutoff: Option<AccessCutoff>,
         resp: Responder<u64>,
     },
     /// Mark nodes that page-out could not serialize.

@@ -26,20 +26,18 @@ use serde::Serialize;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::StringValue;
 use starlark::values::UnpackValue;
-use starlark::values::Value;
-use starlark::values::ValueError;
 use starlark::values::ValueOf;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 use starlark::values::string::AllocStrIntern;
 use starlark::values::string::StarlarkStr;
@@ -84,33 +82,18 @@ impl StarlarkTargetLabel {
     }
 }
 
-starlark::methods_static!(TARGET_LABEL_METHODS = label_methods);
-
-#[starlark_value(type = "TargetLabel")]
+#[starlark_value(type = "TargetLabel", methods = label_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkTargetLabel {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TARGET_LABEL_METHODS.methods())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.hash(hasher);
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        self.hash(hasher);
-        Ok(())
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.label == other.label
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        if let Some(other) = other.downcast_ref::<Self>() {
-            Ok(self.label == other.label)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn compare(&self, other: Value<'v>) -> starlark::Result<std::cmp::Ordering> {
-        if let Some(other) = other.downcast_ref::<Self>() {
-            Ok(self.label.cmp(&other.label))
-        } else {
-            ValueError::unsupported_with(self, "compare", other)
-        }
+    fn compare(this: &Self, other: &Self) -> std::cmp::Ordering {
+        this.label.cmp(&other.label)
     }
 }
 
@@ -175,8 +158,7 @@ fn label_methods(builder: &mut MethodsBuilder) {
     fn with_sub_target<'v>(
         this: &StarlarkTargetLabel,
         // TODO(nga): must be either positional or named.
-        #[starlark(default = SubtargetNameArg::List(ValueOf::empty_list()))]
-        subtarget_name: SubtargetNameArg<'v>,
+        #[starlark(default = EmptyList)] subtarget_name: SubtargetNameArg<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkProvidersLabel>> {
         let providers_name = value_to_providers_name(subtarget_name)?;
@@ -220,33 +202,18 @@ impl StarlarkConfiguredTargetLabel {
     }
 }
 
-starlark::methods_static!(CONFIGURED_TARGET_LABEL_METHODS = configured_label_methods);
-
-#[starlark_value(type = "ConfiguredTargetLabel")]
+#[starlark_value(type = "ConfiguredTargetLabel", methods = configured_label_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkConfiguredTargetLabel {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(CONFIGURED_TARGET_LABEL_METHODS.methods())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.hash(hasher);
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        self.hash(hasher);
-        Ok(())
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.label == other.label
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        if let Some(other) = other.downcast_ref::<Self>() {
-            Ok(self.label == other.label)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn compare(&self, other: Value<'v>) -> starlark::Result<std::cmp::Ordering> {
-        if let Some(other) = other.downcast_ref::<Self>() {
-            Ok(self.label.cmp(&other.label))
-        } else {
-            ValueError::unsupported_with(self, "compare", other)
-        }
+    fn compare(this: &Self, other: &Self) -> std::cmp::Ordering {
+        this.label.cmp(&other.label)
     }
 }
 
@@ -332,8 +299,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     fn with_sub_target<'v>(
         this: &'v StarlarkConfiguredTargetLabel,
         // TODO(nga): must be either positional or named.
-        #[starlark(default = SubtargetNameArg::List(ValueOf::empty_list()))]
-        subtarget_name: SubtargetNameArg<'v>,
+        #[starlark(default = EmptyList)] subtarget_name: SubtargetNameArg<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredProvidersLabel>> {
         let providers_name = value_to_providers_name(subtarget_name)?;
@@ -350,7 +316,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
 
 #[derive(UnpackValue)]
 enum SubtargetNameArg<'v> {
-    List(ValueOf<'v, ListType<StarlarkStr>>),
+    List(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
     Str(ValueOf<'v, StarlarkStr>),
 }
 
@@ -398,9 +364,7 @@ impl<'v> LabelArg<'v> {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    StarlarkTargetLabel as TargetLabel,
-    StarlarkConfiguredTargetLabel as ConfiguredTargetLabel
-)]
-pub fn register_target_label(globals: &mut GlobalsBuilder) {}
+pub fn register_target_label(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkTargetLabel>();
+    globals.type_symbol::<StarlarkConfiguredTargetLabel>();
+}

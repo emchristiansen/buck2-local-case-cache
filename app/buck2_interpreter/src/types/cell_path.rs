@@ -20,14 +20,12 @@ use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
-use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::starlark_value;
 
@@ -53,24 +51,14 @@ impl Serialize for StarlarkCellPath {
     }
 }
 
-starlark::methods_static!(CELL_PATH_METHODS = cell_path_methods);
-
-#[starlark_value(type = "CellPath")]
+#[starlark_value(type = "CellPath", methods = cell_path_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkCellPath {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(CELL_PATH_METHODS.methods())
+    fn equals(this: &Self, other: &Self) -> bool {
+        other.0 == this.0
     }
 
-    fn equals(&self, other: Value<'v>) -> starlark::Result<bool> {
-        match other.downcast_ref::<StarlarkCellPath>() {
-            None => Ok(false),
-            Some(v) => Ok(v.0 == self.0),
-        }
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        self.0.hash(hasher);
-        Ok(())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.0.hash(hasher);
     }
 }
 
@@ -101,6 +89,6 @@ fn cell_path_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkCellPath as CellPath)]
-pub fn register_cell_path(globals: &mut GlobalsBuilder) {}
+pub fn register_cell_path(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkCellPath>();
+}

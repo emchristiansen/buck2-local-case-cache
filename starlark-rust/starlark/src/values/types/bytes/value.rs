@@ -30,14 +30,13 @@ use starlark_derive::starlark_value;
 use starlark_map::StarlarkHasher;
 
 use crate as starlark;
-use crate::environment::Methods;
 use crate::starlark_simple_value;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
-use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
+use crate::values::none::NoneOr;
 
 /// The result of calling `type()` on bytes.
 pub const BYTES_TYPE: &str = "bytes";
@@ -87,6 +86,12 @@ impl StarlarkBytes {
     /// Whether the bytes are empty.
     pub fn is_empty(&self) -> bool {
         self.content.is_empty()
+    }
+
+    /// The bytes `times` times over: `bytes * times` and `times * bytes`.
+    fn repeated(&self, times: i32) -> StarlarkBytes {
+        let count = cmp::max(0, times) as usize;
+        StarlarkBytes::from_vec(self.content.repeat(count))
     }
 }
 
@@ -162,73 +167,118 @@ impl Serialize for StarlarkBytes {
     }
 }
 
-starlark::methods_static!(BYTES_METHODS = crate::values::types::bytes::methods::bytes_methods);
-
-#[starlark_value(type = BYTES_TYPE)]
+#[starlark_value(type = BYTES_TYPE, methods = crate::values::types::bytes::methods::bytes_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkBytes {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BYTES_METHODS.methods())
+    /// [bytes](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#bytes
+    /// ): construct a bytes value.
+    ///
+    /// `bytes(x)` converts its argument to a `bytes` value.
+    ///
+    /// If `x` is already a `bytes` value, the result is `x`.
+    ///
+    /// If `x` is a string, its UTF-8 encoding is returned.
+    ///
+    /// If `x` is an iterable of integers (each in 0–255), the bytes are
+    /// constructed from those integer values.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// bytes(b"hello") == b"hello"
+    /// bytes("hello") == b"hello"
+    /// bytes([104, 101, 108, 108, 111]) == b"hello"
+    /// # "#);
+    /// ```
+    #[starlark(constructor)]
+    fn bytes(#[starlark(require = pos)] x: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+        if StarlarkBytes::from_value(x).is_some() {
+            return Ok(x);
+        }
+        if let Some(s) = x.unpack_str() {
+            return Ok(heap.alloc(StarlarkBytes::new(s.as_bytes())).to_value());
+        }
+        // Try iterating as a sequence of ints
+        let mut result = Vec::new();
+        let iter = x.iterate(heap).map_err(|_| {
+            anyhow::anyhow!(
+                "bytes() argument must be bytes, str, or iterable of int, not '{}'",
+                x.get_type()
+            )
+        })?;
+        for v in iter {
+            match v.unpack_i32() {
+                Some(n) if n >= 0 && n <= 255 => result.push(n as u8),
+                Some(n) => {
+                    return Err(anyhow::anyhow!(
+                        "bytes() integer {} is out of range 0..=255",
+                        n
+                    ));
+                }
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "bytes() iterable must contain integers, not '{}'",
+                        v.get_type()
+                    ));
+                }
+            }
+        }
+        Ok(heap.alloc(StarlarkBytes::from_vec(result)).to_value())
     }
 
     /// repr(b"...") — byte literal syntax.
-    fn collect_repr(&self, collector: &mut String) {
-        write!(collector, "{self}").unwrap()
+    fn collect_repr(this: &Self, collector: &mut String) {
+        write!(collector, "{}", this).unwrap()
     }
 
     /// str(b"...") — UTF-8 decode, replacing invalid sequences with U+FFFD.
-    fn collect_str(&self, collector: &mut String) {
-        collector.push_str(&String::from_utf8_lossy(&self.content))
+    fn collect_str(this: &Self, collector: &mut String) {
+        collector.push_str(&String::from_utf8_lossy(&this.content))
     }
 
-    fn to_bool(&self) -> bool {
-        !self.content.is_empty()
+    fn to_bool(this: &Self) -> bool {
+        !this.content.is_empty()
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
-        self.content.hash(hasher);
-        Ok(())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.content.hash(hasher);
     }
 
-    fn equals(&self, other: Value<'v>) -> crate::Result<bool> {
-        if let Some(other) = StarlarkBytes::from_value(other) {
-            Ok(self.content == other.content)
-        } else {
-            Ok(false)
-        }
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.content == other.content
     }
 
-    fn compare(&self, other: Value<'v>) -> crate::Result<Ordering> {
-        if let Some(other) = StarlarkBytes::from_value(other) {
-            Ok(self.content.cmp(&other.content))
-        } else {
-            crate::values::ValueError::unsupported_with(self, "cmp()", other)
-        }
+    fn compare(this: &Self, other: &Self) -> Ordering {
+        this.content.cmp(&other.content)
     }
 
-    fn length(&self) -> crate::Result<i32> {
-        Ok(self.content.len() as i32)
+    fn length(this: &Self) -> i32 {
+        this.content.len() as i32
     }
 
     /// `bytes[i]` returns the integer value of byte at index `i`.
-    fn at(&self, index: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        let i = convert_index(index, self.content.len() as i32)? as usize;
-        Ok(heap.alloc(self.content[i] as i32).to_value())
+    fn at(this: &Self, index: i32) -> crate::Result<i32> {
+        let i = convert_index(index, this.content.len() as i32)? as usize;
+        Ok(this.content[i] as i32)
     }
 
     /// `bytes[i:j:k]` returns a new bytes object.
     fn slice(
-        &self,
-        start: Option<Value<'v>>,
-        stop: Option<Value<'v>>,
-        stride: Option<Value<'v>>,
-        heap: Heap<'v>,
-    ) -> crate::Result<Value<'v>> {
-        let sliced = apply_slice(&self.content, start, stop, stride)?;
-        Ok(heap.alloc(StarlarkBytes::from_vec(sliced)).to_value())
+        this: &Self,
+        start: NoneOr<i32>,
+        stop: NoneOr<i32>,
+        stride: NoneOr<i32>,
+    ) -> crate::Result<StarlarkBytes> {
+        let sliced = apply_slice(
+            &this.content,
+            start.into_option(),
+            stop.into_option(),
+            stride.into_option(),
+        )?;
+        Ok(StarlarkBytes::from_vec(sliced))
     }
 
     /// `x in bytes`: supports both int (byte value) and bytes (subsequence).
-    fn is_in(&self, other: Value<'v>) -> crate::Result<bool> {
+    fn is_in(this: &Self, other: Value<'v>) -> crate::Result<bool> {
         if let Some(n) = other.unpack_i32() {
             if n < 0 || n > 255 {
                 return Err(crate::Error::new_other(anyhow::anyhow!(
@@ -236,16 +286,13 @@ impl<'v> StarlarkValue<'v> for StarlarkBytes {
                     n
                 )));
             }
-            Ok(self.content.contains(&(n as u8)))
+            Ok(this.content.contains(&(n as u8)))
         } else if let Some(other_bytes) = StarlarkBytes::from_value(other) {
             let needle = &other_bytes.content;
             if needle.is_empty() {
                 return Ok(true);
             }
-            Ok(self
-                .content
-                .windows(needle.len())
-                .any(|window| window == needle.as_ref()))
+            Ok(memchr::memmem::find(&this.content, needle).is_some())
         } else {
             Err(crate::Error::new_other(anyhow::anyhow!(
                 "argument to 'in bytes' must be an int or bytes, not '{}'",
@@ -255,30 +302,19 @@ impl<'v> StarlarkValue<'v> for StarlarkBytes {
     }
 
     /// `bytes + bytes` — concatenation.
-    fn add(&self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        if let Some(other) = StarlarkBytes::from_value(other) {
-            let mut result = Vec::with_capacity(self.content.len() + other.content.len());
-            result.extend_from_slice(&self.content);
-            result.extend_from_slice(&other.content);
-            Some(Ok(heap.alloc(StarlarkBytes::from_vec(result)).to_value()))
-        } else {
-            None
-        }
+    fn add(this: &Self, other: &Self) -> StarlarkBytes {
+        let mut result = Vec::with_capacity(this.content.len() + other.content.len());
+        result.extend_from_slice(&this.content);
+        result.extend_from_slice(&other.content);
+        StarlarkBytes::from_vec(result)
     }
 
     /// `bytes * n` — repetition.
-    fn mul(&self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        let l = match i32::unpack_value(other) {
-            Ok(Some(l)) => l,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        let count = std::cmp::max(0, l) as usize;
-        let result = self.content.repeat(count);
-        Some(Ok(heap.alloc(StarlarkBytes::from_vec(result)).to_value()))
+    fn mul(this: &Self, times: i32) -> StarlarkBytes {
+        this.repeated(times)
     }
 
-    fn rmul(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
-        self.mul(lhs, heap)
+    fn rmul(this: &Self, times: i32) -> StarlarkBytes {
+        this.repeated(times)
     }
 }

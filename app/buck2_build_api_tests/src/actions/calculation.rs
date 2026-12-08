@@ -8,11 +8,11 @@
  * above-listed licenses.
  */
 
+use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use assert_matches::assert_matches;
 use buck2_analysis::analysis::calculation::AnalysisKey;
 use buck2_artifact::actions::key::ActionIndex;
 use buck2_artifact::actions::key::ActionKey;
@@ -75,6 +75,7 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::package::source_path::SourcePath;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_core::target::label::label::TargetLabel;
+use buck2_data::local_command::EnvironmentRule;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::with_dispatcher_async;
@@ -238,7 +239,7 @@ async fn make_default_dice_state(
                 cache_uploader: Arc::new(NoOpCacheUploader {}),
                 output_trees_download_config:
                     buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig::new(
-                        None, true,
+                        None,
                     ),
                 write_action_cache: None,
             })
@@ -484,6 +485,7 @@ async fn dice_with_test_file_ops(file_ops: &TestFileOps) -> buck2_error::Result<
         .await
         .unwrap();
     dice.set_cell_resolver(cells)?;
+    dice.set_buck_out_path(None)?;
     dice.set_file_system_baseline(FileSystemBaseline::unique())?;
     Ok(dice.commit().await)
 }
@@ -581,6 +583,8 @@ async fn test_command_details_omission() {
                 digest: ActionDigest::empty(digest_config.cas_digest_config()),
                 command: vec![],
                 env: BuckFixedSortedMap::new(),
+                working_directory: Default::default(),
+                environment_rule: EnvironmentRule::Unspecified,
             },
         },
         timing: CommandExecutionMetadata::empty(TimeSpan::empty_now()),
@@ -612,6 +616,8 @@ async fn test_command_details_omission() {
             digest: ActionDigest::empty(digest_config.cas_digest_config()),
             command: vec![],
             env: BuckFixedSortedMap::new(),
+            working_directory: Default::default(),
+            environment_rule: EnvironmentRule::Unspecified,
         },
         missing_materialized_inputs: false,
     };

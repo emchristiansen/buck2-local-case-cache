@@ -20,8 +20,6 @@ use buck2_client_ctx::daemon::client::connect::BuckdProcessInfo;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::thread_dump::thread_dump_command;
 use buck2_client_ctx::upload_re_logs::upload_re_logs;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 use buck2_common::manifold::Bucket;
 use buck2_common::manifold::ManifoldClient;
 use buck2_data::InstantEvent;
@@ -107,7 +105,6 @@ impl RageCommand {
         // Resolved before anything else borrows `ctx`; cheap, and it needs no daemon.
         let settings = ctx.settings_report().map(|report| report.render(true));
         let stderr_path = daemon_dir.buckd_stderr();
-        let re_logs_dir = ctx.paths()?.re_logs_dir();
         let logdir = paths.log_dir();
         let dice_dump_dir = paths.dice_dump_dir();
 
@@ -204,8 +201,8 @@ impl RageCommand {
         let re_logs_command = self.skippable_section(
             "RE logs upload",
             build_info
-                .get_field(|o| o.re_session_id.clone())
-                .map(|id| || upload_re_logs_impl(&manifold, &re_logs_dir, id)),
+                .get_field(|o| Some((o.re_session_id.clone()?, o.re_logs_dir.clone()?)))
+                .map(|(id, logs_dir)| || upload_re_logs_impl(&manifold, logs_dir, id)),
         );
 
         let (
@@ -323,8 +320,8 @@ impl RageCommand {
         let daemon_uptime_s = build_info.get_field(|o| o.daemon_uptime_s);
         insert_if_some(&mut int_data, "daemon_uptime_s", daemon_uptime_s);
 
-        let timestamp =
-            build_info.get_field(|o| Some(SystemTime::from(o.timestamp.timestamp()).into()));
+        let timestamp = build_info
+            .get_field(|o| Some(SystemTime::try_from(o.timestamp.timestamp()).ok()?.into()));
         let command_duration = build_info.get_field(|o| {
             Some(prost_types::Duration {
                 seconds: o.command_duration?.as_secs() as i64,
@@ -390,10 +387,6 @@ impl RageCommand {
     {
         let timeout = Duration::from_secs(self.timeout);
         RageSection::get_skippable(title, timeout, command)
-    }
-
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
     }
 }
 
@@ -527,12 +520,12 @@ async fn upload_event_logs(
 
 async fn upload_re_logs_impl(
     manifold: &ManifoldClient,
-    re_logs_dir: &AbsNormPath,
+    logs_dir: String,
     re_session_id: String,
 ) -> buck2_error::Result<String> {
     let bucket = Bucket::RAGE_DUMPS;
     let filename = format!("flat/{}-re_logs.zst", re_session_id);
-    upload_re_logs(manifold, bucket, re_logs_dir, &re_session_id, &filename).await?;
+    upload_re_logs(manifold, bucket, AbsNormPath::new(&logs_dir)?, &filename).await?;
 
     Ok(manifold_leads(&bucket, filename))
 }
@@ -668,7 +661,7 @@ fn print_log_summary(
 
         let timestamp = jiff::Timestamp::try_from(log_summary.timestamp)
             .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
-            .to_zoned(jiff::tz::TimeZone::system());
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         Ok(buck2_client_ctx::eprintln!(
             "{:<7} {}    {}",
             format!("[{}].", index),

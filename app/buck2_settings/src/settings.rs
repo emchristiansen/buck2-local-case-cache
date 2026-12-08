@@ -15,19 +15,30 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::action_cache::ActionCache;
 use crate::agent_build::AgentBuild;
 use crate::agent_config_change::AgentConfigChange;
 use crate::agent_interactive::AgentInteractive;
 use crate::agent_materialization::AgentMaterialization;
+use crate::agent_recursive_patterns::AgentRecursivePatterns;
 use crate::analysis::Analysis;
+use crate::buck_out::BuckOut;
 use crate::buckconfig::BuckconfigSource;
+use crate::build_metrics::BuildMetrics;
+use crate::build_report::BuildReport;
+use crate::client_metadata::ClientMetadata;
+use crate::console::Console;
 use crate::daemon::Daemon;
+use crate::dep_files::DepFiles;
 use crate::digest::Digest;
+use crate::event_forwarding::EventForwarding;
 use crate::event_log::EventLog;
+use crate::execution::Execution;
 use crate::execution_platforms::ExecutionPlatforms;
 use crate::health_check::HealthCheck;
 use crate::http::Http;
 use crate::hydration::Hydration;
+use crate::labels::Labels;
 use crate::log_download::LogDownload;
 use crate::materializer::Materializer;
 use crate::metadata::SectionMetadata;
@@ -35,9 +46,16 @@ use crate::metadata::SectionReport;
 use crate::metadata::SectionScope;
 use crate::metadata::SettingsSection;
 use crate::package_visibility::PackageVisibility;
+use crate::paths::Paths;
+use crate::remote_execution::RemoteExecution;
 use crate::resource_control::ResourceControl;
 use crate::section::Section;
+use crate::source::Source;
 use crate::starlark::Starlark;
+use crate::target_compatibility::TargetCompatibility;
+use crate::target_platforms::TargetPlatforms;
+use crate::test::Test;
+use crate::write_actions::WriteActions;
 
 /// Assembles `BuckSettings` from the sections, each listed under its scope.
 ///
@@ -198,6 +216,7 @@ buck_settings! {
         analysis: Analysis,
         daemon: Daemon,
         digest: Digest,
+        event_forwarding: EventForwarding,
         http: Http,
         hydration: Hydration,
         log_download: LogDownload,
@@ -206,16 +225,33 @@ buck_settings! {
         resource_control: ResourceControl,
     }
     invocation {
+        action_cache: ActionCache,
         agent_build: AgentBuild,
         agent_config_change: AgentConfigChange,
         agent_interactive: AgentInteractive,
         agent_materialization: AgentMaterialization,
+        agent_recursive_patterns: AgentRecursivePatterns,
+        buck_out: BuckOut,
+        build_metrics: BuildMetrics,
+        build_report: BuildReport,
+        client_metadata: ClientMetadata,
+        console: Console,
+        dep_files: DepFiles,
         event_log: EventLog,
+        execution: Execution,
         health_check: HealthCheck,
+        remote_execution: RemoteExecution,
+        test: Test,
+        write_actions: WriteActions,
     }
     dice {
         execution_platforms: ExecutionPlatforms,
+        labels: Labels,
+        paths: Paths,
+        source: Source,
         starlark: Starlark,
+        target_compatibility: TargetCompatibility,
+        target_platforms: TargetPlatforms,
     }
 }
 
@@ -414,6 +450,7 @@ mod tests {
             ("agent_interactive", "clean_enabled"),
             ("agent_interactive", "new_isolation_dir_enabled"),
             ("agent_config_change", "enabled"),
+            ("agent_recursive_patterns", "enabled"),
         ] {
             let current: BuckSettings = serde_json::from_value(serde_json::json!({
                 section: {name: true},

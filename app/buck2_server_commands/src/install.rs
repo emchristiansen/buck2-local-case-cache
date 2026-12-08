@@ -29,6 +29,7 @@ use buck2_artifact::actions::key::ActionKey;
 use buck2_artifact::artifact::artifact_dyn::ArtifactDyn;
 use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_build_api::actions::artifact::get_artifact_fs::GetArtifactFs;
+use buck2_build_api::actions::graph_recorder::with_graph_recording;
 use buck2_build_api::analysis::calculation::RuleAnalysisCalculation;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::build_signals::HasBuildSignals;
@@ -53,6 +54,7 @@ use buck2_common::client_utils::get_channel_tcp;
 use buck2_common::client_utils::retrying;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::manifold::Bucket;
+use buck2_common::manifold::HasManifoldClient;
 use buck2_common::manifold::ManifoldClient;
 use buck2_common::manifold::Ttl;
 use buck2_common::pattern::parse_from_cli::parse_patterns_with_modifiers_from_cli_args;
@@ -231,6 +233,17 @@ fn install_id(installed_target: &ConfiguredTargetLabel) -> String {
 }
 
 async fn install(
+    server_ctx: &dyn ServerCommandContextTrait,
+    ctx: DiceTransaction,
+    request: &InstallRequest,
+) -> buck2_error::Result<InstallResponse> {
+    with_graph_recording(ctx.dupe(), install_inner(server_ctx, ctx, request), |_| {
+        None
+    })
+    .await
+}
+
+async fn install_inner(
     server_ctx: &dyn ServerCommandContextTrait,
     mut ctx: DiceTransaction,
     request: &InstallRequest,
@@ -901,7 +914,16 @@ async fn handle_install_request(
     let log_location = if !should_upload_log()? {
         log_path.to_string()
     } else {
-        match upload_installer_logs(&log_path).await {
+        let shared = ctx.per_transaction_data().manifold_client().cloned();
+        let upload = async {
+            let manifold = match shared {
+                Some(shared) => shared.manifold_client().await?,
+                None => ManifoldClient::new().await?,
+            };
+            upload_installer_logs(&log_path, manifold).await
+        }
+        .await;
+        match upload {
             Ok(url) => {
                 log_url = Some(url.clone());
                 url
@@ -928,8 +950,10 @@ async fn handle_install_request(
     result
 }
 
-async fn upload_installer_logs(log_path: &AbsNormPathBuf) -> buck2_error::Result<String> {
-    let manifold = ManifoldClient::new().await?;
+async fn upload_installer_logs(
+    log_path: &AbsNormPathBuf,
+    manifold: ManifoldClient,
+) -> buck2_error::Result<String> {
     let trace_id: &str = &get_dispatcher().trace_id().to_string();
     let manifold_filename = format!("flat/{trace_id}.log");
     manifold

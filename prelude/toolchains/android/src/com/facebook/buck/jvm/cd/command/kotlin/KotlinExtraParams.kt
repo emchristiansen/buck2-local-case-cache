@@ -45,6 +45,10 @@ data class KotlinExtraParams(
     val kosabiAbiValidationMode: String = "off",
     val kosabiJvmAbiGenOptions: ImmutableList<String> = ImmutableList.of(),
     val disableKosabiKeptBodyStubCheck: Boolean = false,
+    val shouldTrackIncrementalInputs: Boolean = false,
+    val shouldReclaimReadOnlyOutputs: Boolean = false,
+    val sourceOnlyAbiKspOptions: ImmutableList<String> = ImmutableList.of(),
+    val libraryKspOptions: ImmutableList<String> = ImmutableList.of(),
 ) : CompileToJarStepFactory.ExtraParams {
 
   val shouldActionRunIncrementally: Boolean = shouldKotlincRunIncrementally

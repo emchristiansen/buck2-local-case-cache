@@ -10,7 +10,13 @@
 
 use std::collections::VecDeque;
 use std::env;
+use std::fs::File;
+use std::io;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -22,6 +28,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytesize::ByteSize;
 use pagable::ReadTimedOut;
@@ -35,7 +42,6 @@ use pagable::storage::traits::WriteTicket;
 use pagable::traits::StorageContext;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use rusqlite::ToSql;
 
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
@@ -135,10 +141,10 @@ fn parse_positive_env(var: &str, default: usize) -> usize {
 ///
 /// The row cap alone would let byte volume swing with row size, and
 /// transaction size is what page-out cost scales by: content-hash keys land
-/// uniformly across the `UNIQUE(key_hi, key_lo)` index, the batch sort writes
-/// each touched index page once per transaction, so total index churn is
-/// (rows / transaction-rows) passes over an index that grows with row count
-/// (buffer-size sweep in the diff summary).
+/// uniformly across the key file, the batch sort writes each touched page of
+/// it once per transaction, so total churn is (rows / transaction-rows) passes
+/// over a key file that grows with row count (buffer-size sweep in the diff
+/// summary).
 fn write_buffer_bytes() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -181,17 +187,130 @@ fn retain_read_transactions() -> bool {
         env::var_os("BUCK2_PAGABLE_RETAIN_READ_TRANSACTIONS").is_none_or(|value| value != "0")
     })
 }
-const INSERT_BATCH_ROWS: usize = 8;
-const INSERT_COLUMNS: usize = 3;
-const INSERT_SINGLE_SQL: &str =
-    "INSERT OR IGNORE INTO pagable_data (key_lo, key_hi, value) VALUES (?1, ?2, ?3)";
-const FETCH_SQL: &str = "SELECT value FROM pagable_data WHERE key_lo = ?1 AND key_hi = ?2";
-const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
+const INSERT_KEY_SQL: &str =
+    "INSERT OR IGNORE INTO keys.pagable_keys (key_lo, key_hi, id) VALUES (?1, ?2, ?3)";
+const INSERT_VALUE_SQL: &str = "INSERT INTO pagable_data (id, value) VALUES (?1, ?2)";
+const FIND_ID_SQL: &str = "SELECT id FROM keys.pagable_keys WHERE key_lo = ?1 AND key_hi = ?2";
+const FETCH_VALUE_SQL: &str = "SELECT value FROM pagable_data WHERE id = ?1";
+const CREATE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
+        id INTEGER PRIMARY KEY,
+        value BLOB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS keys.pagable_keys (
         key_lo INTEGER NOT NULL,
         key_hi INTEGER NOT NULL,
-        value BLOB NOT NULL,
-        UNIQUE(key_hi, key_lo)
-    );";
+        id INTEGER NOT NULL,
+        PRIMARY KEY (key_hi, key_lo)
+    ) WITHOUT ROWID;";
+
+/// A key lookup the page cache served takes a few microseconds; one that read the disk, the
+/// length of a read.
+const SLOW_KEY_LOOKUP: Duration = Duration::from_micros(80);
+const SLOW_KEY_LOOKUPS_BEFORE_READ_AHEAD: usize = 4;
+const KEY_READ_AHEAD_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Reads a shard's key file into the page cache whole once key lookups in it have started
+/// going to disk.
+///
+/// A page-in of many rows looks its keys up in hash order, which on disk is no order at all,
+/// so each lookup that misses the page cache is a read of its own. Reading the file front to
+/// back costs less than a few hundred of those.
+struct KeyReadAhead {
+    /// Opened with the shard and kept for as long as it is open. Closing any descriptor of a
+    /// file drops every lock the process holds on it, and SQLite holds locks on this one.
+    key_file: Arc<File>,
+    /// How many of the latest lookups in a row were slow, counted from zero again after each
+    /// run long enough to ask for a read-ahead.
+    slow_streak: AtomicUsize,
+    /// No read-ahead starts before this. Lookups that are slow again straight after one mean
+    /// the pages are being reclaimed as fast as they are read, and reading the file again
+    /// only adds to that.
+    not_before: Mutex<Instant>,
+    /// Whether a read-ahead is under way.
+    reading: Arc<AtomicBool>,
+    /// Tells a read-ahead under way to stop, because the shard is closing.
+    closing: Arc<AtomicBool>,
+    /// The latest read-ahead's thread. Joined when the shard closes, so that the key file is
+    /// not still open on that thread afterwards.
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl KeyReadAhead {
+    fn new(key_file: File) -> Self {
+        Self {
+            key_file: Arc::new(key_file),
+            slow_streak: AtomicUsize::new(0),
+            not_before: Mutex::new(Instant::now()),
+            reading: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+        }
+    }
+
+    /// Call after each key lookup, with how long it took.
+    fn after_lookup(&self, took: Duration) {
+        if self.is_due(took, Instant::now()) && !self.reading.swap(true, Ordering::Relaxed) {
+            self.start();
+        }
+    }
+
+    /// Whether the lookup that took `took` completes a run of slow ones long enough to read
+    /// ahead for, with the last read-ahead far enough behind.
+    fn is_due(&self, took: Duration, now: Instant) -> bool {
+        if took < SLOW_KEY_LOOKUP {
+            self.slow_streak.store(0, Ordering::Relaxed);
+            return false;
+        }
+        if self.slow_streak.fetch_add(1, Ordering::Relaxed) + 1 < SLOW_KEY_LOOKUPS_BEFORE_READ_AHEAD
+        {
+            return false;
+        }
+        self.slow_streak.store(0, Ordering::Relaxed);
+        let mut not_before = self.not_before.lock().expect("lock poisoned");
+        if now < *not_before {
+            return false;
+        }
+        *not_before = now + KEY_READ_AHEAD_INTERVAL;
+        true
+    }
+
+    fn start(&self) {
+        let key_file = self.key_file.clone();
+        let reading = self.reading.clone();
+        let closing = self.closing.clone();
+        let spawned = std::thread::Builder::new()
+            .name("page-key-ra".to_owned())
+            .spawn(move || {
+                // One read-ahead runs at a time, so nothing else moves the file's position.
+                // An error is not reported: the lookups that follow read what this did not.
+                let mut file = &*key_file;
+                if file.seek(SeekFrom::Start(0)).is_ok() {
+                    let mut chunk = vec![0u8; 1 << 20];
+                    while !closing.load(Ordering::Relaxed)
+                        && matches!(file.read(&mut chunk), Ok(n) if n > 0)
+                    {}
+                }
+                // Before `reading` clears: a thread that is no longer reading no longer holds
+                // the file.
+                drop(key_file);
+                reading.store(false, Ordering::Relaxed);
+            });
+        match spawned {
+            Ok(thread) => *self.thread.lock().expect("lock poisoned") = Some(thread),
+            Err(_) => self.reading.store(false, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Drop for KeyReadAhead {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.get_mut().expect("lock poisoned").take() {
+            // A read-ahead that panicked read less; there is nothing to report.
+            drop(thread.join());
+        }
+    }
+}
 
 /// SQLite-backed storage backend for pagable data.
 ///
@@ -202,6 +321,14 @@ const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
 ///
 /// SQLite serializes writes per database file, so data is sharded by `DataKey`
 /// to allow page-out workers to write independent files in parallel.
+///
+/// A shard is two files. `pagable.N.db` holds the values, each under a row id.
+/// `pagable.N.keys.db` holds the keys, each with the row id of its value, and is
+/// what finds a value from its `DataKey` and tells a value already stored from a
+/// new one. Keys are content hashes, so looking one up lands anywhere in the key
+/// file; keeping them out of the value file keeps those pages together, and leaves
+/// the value file free to hold values in the order they were handed to the shard,
+/// which keeps values that were written together next to each other.
 pub struct SqliteBackedPagableStorage {
     shards: Vec<Shard>,
     /// Shared with every shard; see [`ShardInner::next_seq`].
@@ -227,21 +354,12 @@ struct ShardInner {
     stop_write: AtomicBool,
     /// The connection pool for this shard.
     conns: ConnectionPool,
-    /// Immutable insertion settings derived from the writer connection.
-    insert: SqliteInsertConfig,
+    /// The row id the next value written takes. Only the writer thread advances it.
+    next_id: AtomicU64,
     /// The state of the writer thread.
     write_state: Mutex<ShardWriteState>,
     /// The condition variable to signal the writer thread.
     write_state_changed: Condvar,
-}
-
-struct SqliteInsertConfig {
-    /// The number of rows inserted by one SQL statement execution.
-    batch_rows: usize,
-    /// The SQL statement used for a full batch.
-    batch_sql: String,
-    /// The writer connection's maximum permitted string, BLOB, or row size.
-    sqlite_length_limit: usize,
 }
 
 struct ShardWriteState {
@@ -331,14 +449,97 @@ struct ConnectionPool {
     /// How long a read waits for the shard, in milliseconds: for a reader connection, and
     /// then for SQLite's lock on the file. `BUSY_TIMEOUT`, except in tests.
     read_timeout_ms: AtomicU64,
+    /// Present when the store was opened with key read-ahead. Declared last: it holds the key
+    /// file open, and lets go of it only after the connections above have closed.
+    key_read_ahead: Option<KeyReadAhead>,
+}
+
+/// Where the key file of the shard whose value file is `path` lives.
+fn key_file_path(path: &Path) -> PathBuf {
+    path.with_extension("keys.db")
+}
+
+/// Creates a shard's key file, asking the file system not to compress it.
+///
+/// A key file is hashes, which hardly compress, and a key lookup wants one page of it.
+/// BTRFS reads a whole compressed extent to return any page of it, so a compressed key
+/// file makes each lookup read many times the page it wants.
+///
+/// BTRFS leaves a file uncompressed only if the file is made no-copy-on-write while
+/// it is still empty, which leaves it without checksums too. A file system with no such
+/// flag refuses it, and the file is created all the same.
+fn create_key_file(key_file: &Path) -> anyhow::Result<()> {
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(key_file)?;
+    if file.metadata()?.len() == 0 {
+        let _ignored = set_no_copy_on_write(&file);
+    }
+    Ok(())
+}
+
+/// `FS_NOCOW_FL` in `linux/fs.h`: the file's data is written in place.
+#[cfg(target_os = "linux")]
+const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
+
+/// The file's `FS_*_FL` flags, as `lsattr` shows them.
+#[cfg(target_os = "linux")]
+fn file_flags(file: &File) -> io::Result<libc::c_int> {
+    use std::os::fd::AsRawFd;
+
+    let mut flags: libc::c_int = 0;
+    // SAFETY: `FS_IOC_GETFLAGS` writes an `int` through its argument, which points at one;
+    // the descriptor is open.
+    match unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } {
+        0 => Ok(flags),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `FS_COMPR_FL` and `FS_NOCOMP_FL` in `linux/fs.h`: compress the file's data, or do not.
+/// A new file takes either from its directory.
+#[cfg(target_os = "linux")]
+const FS_COMPRESSION_FLAGS: libc::c_int = 0x0000_0004 | 0x0000_0400;
+
+#[cfg(target_os = "linux")]
+fn set_file_flags(file: &File, flags: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `FS_IOC_SETFLAGS` reads an `int` through its argument, which points at one;
+    // the descriptor is open.
+    match unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_no_copy_on_write(file: &File) -> io::Result<()> {
+    // BTRFS refuses the flag to a file that has a compression flag, going by the flags
+    // the file has before the call, so those are cleared in a call of their own.
+    let flags = file_flags(file)?;
+    let uncompressed = flags & !FS_COMPRESSION_FLAGS;
+    if uncompressed != flags {
+        set_file_flags(file, uncompressed)?;
+    }
+    set_file_flags(file, uncompressed | FS_NOCOW_FL)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_no_copy_on_write(_file: &File) -> io::Result<()> {
+    Ok(())
 }
 
 impl ConnectionPool {
-    fn open(path: &Path, num_readers: usize) -> anyhow::Result<Self> {
+    fn open(path: &Path, num_readers: usize, key_read_ahead: bool) -> anyhow::Result<Self> {
         let writer = Connection::open(path)?;
         Self::init_pragmas(&writer)?;
         Self::init_writer_pragmas(&writer)?;
-        writer.execute_batch(CREATE_TABLE_SQL)?;
+        create_key_file(&key_file_path(path))?;
+        Self::attach_key_file(&writer, path)?;
+        writer.execute_batch(CREATE_TABLES_SQL)?;
 
         // Readers load the schema with their first statement and keep it. One
         // that loaded it before the table existed, or that first loads it while
@@ -354,7 +555,9 @@ impl ConnectionPool {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             Self::init_pragmas(&reader)?;
-            reader.prepare_cached(FETCH_SQL)?;
+            Self::attach_key_file(&reader, path)?;
+            reader.prepare_cached(FIND_ID_SQL)?;
+            reader.prepare_cached(FETCH_VALUE_SQL)?;
             readers.push(parking_lot::Mutex::new(reader));
         }
 
@@ -363,7 +566,26 @@ impl ConnectionPool {
             readers,
             next_reader: AtomicUsize::new(0),
             read_timeout_ms: AtomicU64::new(BUSY_TIMEOUT.as_millis() as u64),
+            key_read_ahead: key_read_ahead
+                .then(|| File::open(key_file_path(path)).map(KeyReadAhead::new))
+                .transpose()?,
         })
+    }
+
+    /// Makes the shard's key file, which sits beside its value file as `<shard>.keys.db`,
+    /// part of `conn` under the name `keys`.
+    fn attach_key_file(conn: &Connection, path: &Path) -> anyhow::Result<()> {
+        let key_file = key_file_path(path);
+        let key_file = key_file
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("key file path {key_file:?} is not UTF-8"))?;
+        conn.execute("ATTACH DATABASE ?1 AS keys", [key_file])?;
+        conn.execute_batch(
+            "PRAGMA keys.synchronous=OFF;
+            PRAGMA keys.journal_mode=OFF;
+            PRAGMA keys.page_size=8192;",
+        )?;
+        Ok(())
     }
 
     fn init_pragmas(conn: &Connection) -> anyhow::Result<()> {
@@ -452,15 +674,17 @@ impl Shard {
         shard_id: usize,
         queue_depth: usize,
         next_seq: Arc<AtomicU64>,
+        key_read_ahead: bool,
     ) -> anyhow::Result<Self> {
-        let conns = ConnectionPool::open(path, num_readers)?;
-        let insert = {
-            let conn = conns.get_readwrite();
-            SqliteInsertConfig::new(&conn, INSERT_BATCH_ROWS)?
-        };
+        let conns = ConnectionPool::open(path, num_readers, key_read_ahead)?;
+        let next_id: i64 = conns.get_readwrite().query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM pagable_data",
+            [],
+            |row| row.get(0),
+        )?;
         let inner = Arc::new(ShardInner {
             conns,
-            insert,
+            next_id: AtomicU64::new(next_id as u64),
             next_seq,
             stop_write: AtomicBool::new(false),
             write_state: Mutex::new(ShardWriteState {
@@ -658,7 +882,7 @@ impl ShardInner {
 
                 // Write the items to the database, catching any panics so that we can clean up.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.write_items_impl(&mut items)
+                    self.write_items_impl(&items)
                 }))
                 .map_err(|payload| {
                     format!(
@@ -688,17 +912,19 @@ impl ShardInner {
         }
     }
 
-    fn write_items_impl(&self, items: &mut [(DataKey, Vec<u8>)]) -> anyhow::Result<()> {
+    fn write_items_impl(&self, items: &[(DataKey, Vec<u8>)]) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
-        items.sort_unstable_by_key(|(key, _bytes)| key.get());
 
         let mut conn = self.conns.get_readwrite();
         // Declared before the transaction, so released after it has committed.
         let _readers = self.conns.pause_readers()?;
         let tx = conn.transaction()?;
-        self.insert.insert_items(&tx, items, &self.stop_write)?;
+        let first_id = self
+            .next_id
+            .fetch_add(items.len() as u64, Ordering::Relaxed);
+        insert_items(&tx, items, first_id, &self.stop_write)?;
         tx.commit()?;
         Ok(())
     }
@@ -725,6 +951,12 @@ fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
 impl SqliteBackedPagableStorage {
     /// Creates a new SQLite-backed storage in the given directory.
     pub fn try_new(path: &Path) -> anyhow::Result<Self> {
+        Self::try_new_with_key_read_ahead(path, false)
+    }
+
+    /// As [`Self::try_new`]. With `key_read_ahead`, a shard's key file is read into the page
+    /// cache whole once key lookups in it have started going to disk.
+    pub fn try_new_with_key_read_ahead(path: &Path, key_read_ahead: bool) -> anyhow::Result<Self> {
         std::fs::create_dir_all(path)?;
 
         // Readers only serve page-in. Keep the total connection count bounded
@@ -745,6 +977,7 @@ impl SqliteBackedPagableStorage {
                     i,
                     queue_depth,
                     next_seq.clone(),
+                    key_read_ahead,
                 )
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -791,8 +1024,26 @@ impl SqliteBackedPagableStorage {
                 conn.execute_batch("BEGIN")
                     .map_err(|e| ("begin read transaction", e))?;
             }
-            let mut stmt = conn.prepare_cached(FETCH_SQL).map_err(|e| ("prepare", e))?;
-            stmt.query_row(rusqlite::params![key_lo, key_hi], |row| row.get(0))
+            let mut find_id = conn
+                .prepare_cached(FIND_ID_SQL)
+                .map_err(|e| ("prepare", e))?;
+            let key_read_ahead = shard.inner.conns.key_read_ahead.as_ref();
+            let started = key_read_ahead.map(|_| Instant::now());
+            let id: Option<i64> = find_id
+                .query_row(rusqlite::params![key_lo, key_hi], |row| row.get(0))
+                .optional()
+                .map_err(|e| ("find", e))?;
+            if let (Some(key_read_ahead), Some(started)) = (key_read_ahead, started) {
+                key_read_ahead.after_lookup(Instant::now().duration_since(started));
+            }
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            let mut fetch_value = conn
+                .prepare_cached(FETCH_VALUE_SQL)
+                .map_err(|e| ("prepare", e))?;
+            fetch_value
+                .query_row([id], |row| row.get(0))
                 .optional()
                 .map_err(|e| ("fetch", e))
         };
@@ -972,132 +1223,69 @@ fn data_key_parts(key: DataKey) -> (i64, i64) {
     ((key.get() as u64) as i64, ((key.get() >> 64) as u64) as i64)
 }
 
-fn sqlite_insert_batch_row_limit(conn: &Connection) -> anyhow::Result<usize> {
-    let max_values: usize = conn
-        .limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)?
-        .try_into()
-        .unwrap_or(999);
-    Ok((max_values / INSERT_COLUMNS).max(1))
+/// Gives `items` the row ids from `first_id` on, in the order given, records each key with
+/// its row id, and writes the value of every key the shard did not already hold.
+///
+/// Once `stop` is set no further key is recorded. The transaction stays committable either
+/// way.
+fn insert_items(
+    tx: &rusqlite::Transaction<'_>,
+    items: &[(DataKey, Vec<u8>)],
+    first_id: u64,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let id = |i: usize| (first_id + i as u64) as i64;
+
+    // Keys are content hashes. Recording them in key order writes each page of the key file
+    // once, whatever order their values are in.
+    let mut by_key: Vec<usize> = (0..items.len()).collect();
+    by_key.sort_unstable_by_key(|&i| items[i].0.get());
+    let mut is_new = vec![false; items.len()];
+    let mut insert_key = tx.prepare_cached(INSERT_KEY_SQL)?;
+    for i in by_key {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let (key_lo, key_hi) = data_key_parts(items[i].0);
+        is_new[i] = insert_key.execute(rusqlite::params![key_lo, key_hi, id(i)])? == 1;
+    }
+
+    // Every key recorded above gets its value, `stop` or not: a later page-out skips a value
+    // whose key it finds, so a key without one would stay that way. Taking the keys back out
+    // instead is another pass over the key file, which costs more than writing the values.
+    let mut insert_value = tx.prepare_cached(INSERT_VALUE_SQL)?;
+    for (i, (key, bytes)) in items.iter().enumerate() {
+        if is_new[i] {
+            insert_value
+                .execute(rusqlite::params![id(i), bytes])
+                .map_err(|error| insert_error(tx, error, key, bytes.len()))?;
+        }
+    }
+    Ok(())
 }
 
-fn insert_sql(row_count: usize) -> String {
-    let mut sql =
-        String::from("INSERT OR IGNORE INTO pagable_data (key_lo, key_hi, value) VALUES ");
-    for i in 0..row_count {
-        if i > 0 {
-            sql.push_str(", ");
-        }
-        sql.push_str("(?, ?, ?)");
+#[cold]
+fn insert_error(
+    conn: &Connection,
+    error: rusqlite::Error,
+    key: &DataKey,
+    value_bytes: usize,
+) -> anyhow::Error {
+    if matches!(
+        &error,
+        rusqlite::Error::SqliteFailure(sqlite_error, _)
+            if sqlite_error.code == rusqlite::ErrorCode::TooBig
+    ) && let Ok(limit) = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
+    {
+        return anyhow::Error::new(error).context(format!(
+            "SQLite rejected the page-out insert of {key:?}: its serialized value is {} ({} bytes); SQLITE_LIMIT_LENGTH is {} ({} bytes)",
+            ByteSize::b(value_bytes as u64).display().iec(),
+            value_bytes,
+            ByteSize::b(limit as u64).display().iec(),
+            limit,
+        ));
     }
-    sql
-}
-
-impl SqliteInsertConfig {
-    fn new(conn: &Connection, requested_batch_rows: usize) -> anyhow::Result<Self> {
-        let batch_rows = requested_batch_rows.min(sqlite_insert_batch_row_limit(conn)?);
-        Ok(Self {
-            batch_rows,
-            batch_sql: insert_sql(batch_rows),
-            sqlite_length_limit: conn
-                .limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?
-                .try_into()?,
-        })
-    }
-
-    /// Inserts `items`, stopping after the current statement once `stop` is
-    /// set. The transaction stays committable either way.
-    fn insert_items(
-        &self,
-        tx: &rusqlite::Transaction<'_>,
-        items: &[(DataKey, Vec<u8>)],
-        stop: &AtomicBool,
-    ) -> anyhow::Result<()> {
-        if self.batch_rows <= 1 {
-            let mut single_stmt = tx.prepare_cached(INSERT_SINGLE_SQL)?;
-            for item in items {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                self.execute_insert(&mut single_stmt, std::slice::from_ref(item))?;
-            }
-            return Ok(());
-        }
-
-        let mut batch_stmt = tx.prepare_cached(&self.batch_sql)?;
-        let mut chunks = items.chunks_exact(self.batch_rows);
-        for chunk in &mut chunks {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            self.execute_insert(&mut batch_stmt, chunk)?;
-        }
-        let remainder = chunks.remainder();
-        if !remainder.is_empty() {
-            let mut single_stmt = tx.prepare_cached(INSERT_SINGLE_SQL)?;
-            for item in remainder {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                self.execute_insert(&mut single_stmt, std::slice::from_ref(item))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn execute_insert(
-        &self,
-        stmt: &mut rusqlite::Statement<'_>,
-        items: &[(DataKey, Vec<u8>)],
-    ) -> anyhow::Result<()> {
-        let key_parts = items
-            .iter()
-            .map(|(key, _bytes)| data_key_parts(*key))
-            .collect::<Vec<_>>();
-        let params: Vec<&dyn ToSql> = key_parts
-            .iter()
-            .zip(items)
-            .flat_map(|((key_lo, key_hi), (_key, bytes))| {
-                [
-                    key_lo as &dyn ToSql,
-                    key_hi as &dyn ToSql,
-                    bytes as &dyn ToSql,
-                ]
-            })
-            .collect();
-        stmt.execute(rusqlite::params_from_iter(params))
-            .map(drop)
-            .map_err(|error| self.insert_error(error, items))
-    }
-
-    #[cold]
-    fn insert_error(&self, error: rusqlite::Error, items: &[(DataKey, Vec<u8>)]) -> anyhow::Error {
-        if matches!(
-            &error,
-            rusqlite::Error::SqliteFailure(sqlite_error, _)
-                if sqlite_error.code == rusqlite::ErrorCode::TooBig
-        ) {
-            let Some((largest_key, largest_value_bytes)) = items
-                .iter()
-                .max_by_key(|(_key, bytes)| bytes.len())
-                .map(|(key, bytes)| (key, bytes.len()))
-            else {
-                return anyhow::Error::new(error).context(format!(
-                    "SQLite rejected an empty page-out insert; SQLITE_LIMIT_LENGTH is {} ({} bytes)",
-                    ByteSize::b(self.sqlite_length_limit as u64).display().iec(),
-                    self.sqlite_length_limit,
-                ));
-            };
-            return anyhow::Error::new(error).context(format!(
-                "SQLite rejected page-out insert containing {} item(s): largest serialized value in the failed batch is {} ({} bytes) for {largest_key:?}; SQLITE_LIMIT_LENGTH is {} ({} bytes)",
-                items.len(),
-                ByteSize::b(largest_value_bytes as u64).display().iec(),
-                largest_value_bytes,
-                ByteSize::b(self.sqlite_length_limit as u64).display().iec(),
-                self.sqlite_length_limit,
-            ));
-        }
-        error.into()
-    }
+    error.into()
 }
 
 #[cfg(test)]
@@ -1229,7 +1417,7 @@ mod tests {
             let (key_lo, key_hi) = data_key_parts(first);
             assert_eq!(
                 shard.inner.conns.get_readwrite().query_row(
-                    "SELECT COUNT(*) FROM pagable_data WHERE key_lo=? AND key_hi=?",
+                    "SELECT COUNT(*) FROM keys.pagable_keys WHERE key_lo=? AND key_hi=?",
                     rusqlite::params![key_lo, key_hi],
                     |row| row.get::<_, usize>(0),
                 )?,
@@ -1522,7 +1710,7 @@ mod tests {
         arc.pagable_serialize(&mut serializer)?;
         let (data, arcs) = serializer.finish();
         let finished = ArcSerCache::new();
-        let (item_key, ticket) = storage
+        let (item_key, ticket, _rows) = storage
             .page_out_item_ticketed(data, arcs, &finished, context)
             .map_err(|error| match error {
                 PageOutError::Failed(error) => error,
@@ -1546,8 +1734,10 @@ mod tests {
         let arc_key = storage.fetch_data_blocking(&item_key)?.arcs[0];
         assert_eq!(ArcEraseDyn::data_key(&arc), Some(arc_key));
         // The binding keeps the arc alive, and the arc keeps the storage alive,
-        // until the sweep that follows a command.
+        // until the sweep that follows a command. The serialization cache keeps
+        // the arc's allocation alive too, so it goes before the sweep.
         drop(arc);
+        drop(finished);
         storage.arc_cache().evict_expired();
         Ok(())
     }
@@ -1674,55 +1864,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_batch_insert_handles_boundary_cases() -> anyhow::Result<()> {
-        for (case, item_count, batch_rows) in [
-            ("empty input", 0, 8),
-            ("single-row fallback", 3, 1),
-            ("exact batch", 32, 16),
-            ("tail rows", 35, 32),
-        ] {
-            let mut conn = Connection::open_in_memory()?;
-            conn.execute_batch(
-                "CREATE TABLE pagable_data (
-                    key_lo INTEGER NOT NULL,
-                    key_hi INTEGER NOT NULL,
-                    value BLOB NOT NULL,
-                    UNIQUE(key_hi, key_lo)
-                );",
-            )?;
-            let insert = SqliteInsertConfig::new(&conn, batch_rows)?;
-            let tx = conn.transaction()?;
-            let items = (0..item_count)
-                .map(|i| (DataKey::testing_new((i + 1) as u128 + 1), vec![i as u8]))
-                .collect::<Vec<_>>();
-            insert.insert_items(&tx, &items, &AtomicBool::new(false))?;
-            tx.commit()?;
-
-            let row_count: usize =
-                conn.query_row("SELECT COUNT(*) FROM pagable_data", [], |row| {
-                    row.get::<_, i64>(0)
-                })? as usize;
-            assert_eq!(
-                item_count, row_count,
-                "{case}: every queued item should be inserted exactly once",
-            );
-            for (key, expected_value) in &items {
-                let (key_lo, key_hi) = data_key_parts(*key);
-                let value: Vec<u8> = conn.query_row(
-                    "SELECT value FROM pagable_data WHERE key_lo = ?1 AND key_hi = ?2",
-                    rusqlite::params![key_lo, key_hi],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(
-                    expected_value, &value,
-                    "{case}: stored value should match the value bound for {key:?}",
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn sqlite_sharded_storage_round_trips_data_and_arcs() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("sharded_round_trip")?;
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
@@ -1767,29 +1908,21 @@ mod tests {
         const VALUE_BYTES: usize = 512;
 
         let mut conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE pagable_data (
-                key_lo INTEGER NOT NULL,
-                key_hi INTEGER NOT NULL,
-                value BLOB NOT NULL,
-                UNIQUE(key_hi, key_lo)
-            );",
-        )?;
+        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
+        conn.execute_batch(CREATE_TABLES_SQL)?;
         conn.set_limit(
             rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
             SQLITE_LENGTH_LIMIT,
         )?;
-        let insert = SqliteInsertConfig::new(&conn, 1)?;
         let tx = conn.transaction()?;
         let data_key = DataKey::testing_new(1);
         let items = vec![(data_key, vec![0; VALUE_BYTES])];
-        let error = insert
-            .insert_items(&tx, &items, &AtomicBool::new(false))
+        let error = insert_items(&tx, &items, 1, &AtomicBool::new(false))
             .expect_err("SQLite should reject a BLOB larger than SQLITE_LIMIT_LENGTH");
         let message = format!("{error:#}");
 
         assert!(
-            message.contains("largest serialized value in the failed batch is 512 B (512 bytes)"),
+            message.contains("its serialized value is 512 B (512 bytes)"),
             "missing value size in error: {message}",
         );
         assert!(
@@ -1837,6 +1970,267 @@ mod tests {
         Ok(())
     }
 
+    /// A store reads its key files ahead only when opened to, and reads back what it stored
+    /// either way.
+    #[test]
+    fn sqlite_reads_key_files_ahead_only_when_asked() -> anyhow::Result<()> {
+        for key_read_ahead in [false, true] {
+            let dir = TempStorageDir::new("key_read_ahead_setting")?;
+            let storage = if key_read_ahead {
+                SqliteBackedPagableStorage::try_new_with_key_read_ahead(&dir.path, true)?
+            } else {
+                SqliteBackedPagableStorage::try_new(&dir.path)?
+            };
+            for shard in &storage.shards {
+                assert_eq!(shard.inner.conns.key_read_ahead.is_some(), key_read_ahead);
+            }
+            let key = storage.store_data(pagable_data(b"value", Vec::new()))?;
+            assert_eq!(storage.fetch_data_blocking(&key)?.data, b"value");
+        }
+        Ok(())
+    }
+
+    /// A read-ahead leaves SQLite's locks on the key file in place. Closing any descriptor of
+    /// a file drops every lock the process holds on it, SQLite's included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn key_read_ahead_keeps_sqlite_locks_on_the_key_file() -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        /// Whether this process holds a lock on `file`. The kernel is asked which lock stands
+        /// in the way of locking the file through `file` alone, which the process's own
+        /// locks do. `/proc/locks` would not do: a read of it can miss a lock while other
+        /// locks are taken and released, as the tests running beside this one do.
+        fn process_holds_lock_on(file: &File) -> io::Result<bool> {
+            let mut lock = libc::flock {
+                l_type: libc::F_WRLCK as libc::c_short,
+                l_whence: libc::SEEK_SET as libc::c_short,
+                l_start: 0,
+                l_len: 0,
+                l_pid: 0,
+            };
+            // SAFETY: `F_OFD_GETLK` reads and writes a `flock` through its argument, which
+            // points at one; the descriptor is open.
+            match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } {
+                0 => Ok(lock.l_type != libc::F_UNLCK as libc::c_short
+                    && lock.l_pid == std::process::id() as libc::pid_t),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+
+        let dir = TempStorageDir::new("key_read_ahead_locks")?;
+        let storage = SqliteBackedPagableStorage::try_new_with_key_read_ahead(&dir.path, true)?;
+        let conns = &storage.shards[0].inner.conns;
+        let read_ahead = conns
+            .key_read_ahead
+            .as_ref()
+            .expect("the store was opened with key read-ahead");
+
+        let mut conn = conns.get_readwrite();
+        let tx = conn.transaction()?;
+        tx.execute(INSERT_KEY_SQL, rusqlite::params![1, 1, 1])?;
+        assert!(
+            process_holds_lock_on(&read_ahead.key_file)?,
+            "a write in progress should hold a lock on the key file"
+        );
+
+        read_ahead.reading.store(true, Ordering::Relaxed);
+        read_ahead.start();
+        while read_ahead.reading.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            process_holds_lock_on(&read_ahead.key_file)?,
+            "the read-ahead should leave the lock in place"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Closing a shard ends a read-ahead under way and waits for it, so the key file is not
+    /// left open on the read-ahead's thread.
+    #[test]
+    fn key_read_ahead_is_over_once_dropped() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("key_read_ahead_drop")?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.path.join("keys"))?;
+        // Long enough to read that the read-ahead is still going when it is dropped.
+        file.set_len(1 << 30)?;
+        let read_ahead = KeyReadAhead::new(file);
+        let key_file = Arc::downgrade(&read_ahead.key_file);
+        read_ahead.reading.store(true, Ordering::Relaxed);
+        read_ahead.start();
+        drop(read_ahead);
+        assert!(
+            key_file.upgrade().is_none(),
+            "nothing should hold the key file once the read-ahead is dropped"
+        );
+        Ok(())
+    }
+
+    /// The key file is due a read-ahead after four slow lookups in a row, and not again
+    /// until the interval has passed.
+    #[test]
+    fn key_read_ahead_waits_for_a_run_of_slow_lookups() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("key_read_ahead_runs")?;
+        let read_ahead = KeyReadAhead::new(File::create(dir.path.join("keys"))?);
+        let slow = SLOW_KEY_LOOKUP * 2;
+        let fast = SLOW_KEY_LOOKUP / 2;
+        let start = Instant::now() + KEY_READ_AHEAD_INTERVAL;
+
+        for took in [slow, slow, slow, fast, slow, slow, slow] {
+            assert!(
+                !read_ahead.is_due(took, start),
+                "three slow lookups either side of a fast one are not a run of four"
+            );
+        }
+        assert!(read_ahead.is_due(slow, start));
+
+        let run_of_slow_lookups = |now: Instant| {
+            (0..SLOW_KEY_LOOKUPS_BEFORE_READ_AHEAD)
+                .map(|_| read_ahead.is_due(slow, now))
+                .last()
+                .expect("a run is at least one lookup")
+        };
+        assert!(
+            !run_of_slow_lookups(start + KEY_READ_AHEAD_INTERVAL / 2),
+            "lookups slow again within the interval do not make another due"
+        );
+        assert!(run_of_slow_lookups(start + KEY_READ_AHEAD_INTERVAL));
+        Ok(())
+    }
+
+    /// A shard's values take row ids in the order they were handed to it.
+    #[test]
+    fn sqlite_values_keep_the_order_they_arrive_in() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("arrival_order")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let in_shard_0: Vec<PagableData> = (0..2000)
+            .map(|i| pagable_data(format!("value-{i}").as_bytes(), Vec::new()))
+            .filter(|data| data.compute_key().get() % NUM_SHARDS as u128 == 0)
+            .collect();
+        assert!(
+            in_shard_0.len() > 50,
+            "fixture should put many rows in shard 0"
+        );
+        let handed_over: Vec<Vec<u8>> = in_shard_0
+            .iter()
+            .map(SqliteBackedPagableStorage::encode_pagable_data)
+            .collect();
+        for data in in_shard_0 {
+            storage.store_data(data)?;
+        }
+        storage.flush()?;
+
+        let conn = storage.shards[0].inner.conns.get_readwrite();
+        let stored: Vec<Vec<u8>> = conn
+            .prepare("SELECT value FROM pagable_data ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(stored, handed_over);
+        Ok(())
+    }
+
+    /// Asked to stop before it starts, a write records no key and so writes no value.
+    #[test]
+    fn sqlite_insert_asked_to_stop_records_nothing() -> anyhow::Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
+        conn.execute_batch(CREATE_TABLES_SQL)?;
+        let items = vec![
+            (DataKey::testing_new(1), vec![1]),
+            (DataKey::testing_new(2), vec![2]),
+        ];
+        let tx = conn.transaction()?;
+        insert_items(&tx, &items, 1, &AtomicBool::new(true))?;
+        tx.commit()?;
+
+        for table in ["keys.pagable_keys", "pagable_data"] {
+            let rows: usize =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(rows, 0, "{table}");
+        }
+        Ok(())
+    }
+
+    /// A shard's keys are in its key file and nowhere else: the value file holds the values
+    /// by row id, with no index over them.
+    #[test]
+    fn sqlite_keeps_a_shards_keys_out_of_its_value_file() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("key_file")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let keys = (0..200)
+            .map(|i| storage.store_data(pagable_data(format!("value-{i}").as_bytes(), Vec::new())))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        storage.flush()?;
+
+        for shard_id in 0..NUM_SHARDS {
+            let in_shard = keys
+                .iter()
+                .filter(|key| key.get() % NUM_SHARDS as u128 == shard_id as u128)
+                .count();
+            let value_file = Connection::open(dir.path.join(format!("pagable.{shard_id}.db")))?;
+            let indexes: usize = value_file.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(indexes, 0, "shard {shard_id}");
+            let key_file = Connection::open(dir.path.join(format!("pagable.{shard_id}.keys.db")))?;
+            let recorded: usize =
+                key_file.query_row("SELECT COUNT(*) FROM pagable_keys", [], |row| row.get(0))?;
+            assert_eq!(recorded, in_shard, "shard {shard_id}");
+        }
+        Ok(())
+    }
+
+    /// Where the file system has a no-copy-on-write flag, a shard's key file carries it and
+    /// its value file does not, whether or not the store's directory hands its files a
+    /// compression flag. Elsewhere there is nothing to check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sqlite_key_files_are_not_copy_on_write() -> anyhow::Result<()> {
+        let probe_dir = TempStorageDir::new("key_file_no_cow_probe")?;
+        let probe = File::create(probe_dir.path.join("probe"))?;
+        if set_no_copy_on_write(&probe).is_err() {
+            return Ok(());
+        }
+        // No flag, `FS_COMPR_FL`, `FS_NOCOMP_FL`.
+        for directory_flag in [0, 0x0000_0004, 0x0000_0400] {
+            let dir = TempStorageDir::new("key_file_no_cow")?;
+            let directory = File::open(&dir.path)?;
+            if set_file_flags(&directory, file_flags(&directory)? | directory_flag).is_err() {
+                continue;
+            }
+            let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+            storage.store_data(pagable_data(b"value", Vec::new()))?;
+            storage.flush()?;
+
+            for shard_id in 0..NUM_SHARDS {
+                let value_file = dir.path.join(format!("pagable.{shard_id}.db"));
+                let flags = file_flags(&File::open(key_file_path(&value_file))?)?;
+                assert_ne!(
+                    flags & FS_NOCOW_FL,
+                    0,
+                    "key file of shard {shard_id}, directory flag {directory_flag:#x}"
+                );
+                let flags = file_flags(&File::open(&value_file)?)?;
+                assert_eq!(
+                    flags & FS_NOCOW_FL,
+                    0,
+                    "value file of shard {shard_id}, directory flag {directory_flag:#x}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn sqlite_storage_drop_drains_unflushed_active_buffer() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("drop_drains")?;
@@ -1849,13 +2243,14 @@ mod tests {
         };
 
         let shard_id = (key.get() % NUM_SHARDS as u128) as usize;
-        let conn = Connection::open(dir.path.join(format!("pagable.{shard_id}.db")))?;
+        let path = dir.path.join(format!("pagable.{shard_id}.db"));
+        let conn = Connection::open(&path)?;
+        ConnectionPool::attach_key_file(&conn, &path)?;
         let (key_lo, key_hi) = data_key_parts(key);
-        let value: Vec<u8> = conn.query_row(
-            "SELECT value FROM pagable_data WHERE key_lo = ?1 AND key_hi = ?2",
-            rusqlite::params![key_lo, key_hi],
-            |row| row.get(0),
-        )?;
+        let id: i64 = conn.query_row(FIND_ID_SQL, rusqlite::params![key_lo, key_hi], |row| {
+            row.get(0)
+        })?;
+        let value: Vec<u8> = conn.query_row(FETCH_VALUE_SQL, [id], |row| row.get(0))?;
         let fetched = SqliteBackedPagableStorage::decode_pagable_data(&value, &key)?;
         assert_eq!(b"drop drains payload", fetched.data.as_slice());
         assert_eq!(vec![DataKey::testing_new(7)], fetched.arcs);

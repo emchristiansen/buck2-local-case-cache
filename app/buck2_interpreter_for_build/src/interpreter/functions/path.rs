@@ -11,10 +11,11 @@
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::ValueOf;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListType;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list::StarlarkList;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::string::StarlarkStr;
 
 use crate::interpreter::build_context::BuildContext;
@@ -52,13 +53,13 @@ pub(crate) fn register_path(builder: &mut GlobalsBuilder) {
     /// Currently `glob` is evaluated case-insensitively on all file systems, but we expect
     /// that to change to case sensitive in the near future.
     fn glob<'v>(
-        include: ValueOf<'v, ListOrTupleType<StarlarkStr>>,
-        #[starlark(require = named, default = ValueOf::empty_list())] exclude: ValueOf<
+        include: ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
+        #[starlark(require = named, default = EmptyList)] exclude: ValueOf<
             'v,
-            ListOrTupleType<StarlarkStr>,
+            StarlarkListOrTuple<'v, StarlarkStr>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<ValueOf<'v, ListType<StarlarkStr>>> {
+    ) -> starlark::Result<ValueOf<'v, StarlarkList<'v, StarlarkStr>>> {
         let extra = ModuleInternals::from_context(eval, "glob")?;
         let spec = GlobSpec::new(
             &include.try_to_vec::<&str>()?,
@@ -108,16 +109,26 @@ pub(crate) fn register_path(builder: &mut GlobalsBuilder) {
     }
 
     /// `get_cell_name()` can be called from either a `BUCK` file or a `.bzl` file,
-    /// and returns the name of the cell where the `BUCK` file that started the call
-    /// lives.
+    /// and returns the name of the cell of the file that is being evaluated.
     ///
-    /// For example, inside `foo//bar/baz/BUCK` the output will be `foo`.
-    /// If that `BUCK` file does a `load("hello//world.bzl", "something")` then
-    /// the result in that `.bzl` file will also be `foo`.
+    /// For example, inside `foo//bar/baz/BUCK` the output will be `foo`, also in a function
+    /// that the `BUCK` file gets with `load("hello//world.bzl", "something")` and calls.
+    ///
+    /// At the top level of `hello//world.bzl` the output is `hello` if the root cell sets
+    /// `buck2.eval_bzl_in_own_cell = true`, and `foo` otherwise.
     fn get_cell_name(eval: &mut Evaluator) -> starlark::Result<String> {
         Ok(BuildContext::from_context(eval)?
             .cell_info()
             .name()
+            .to_string())
+    }
+
+    /// `get_root_cell_name()` returns the name of the root cell.
+    /// It can be called from `BUCK` files, `PACKAGE` files, or `.bzl` files.
+    fn get_root_cell_name(eval: &mut Evaluator) -> starlark::Result<String> {
+        Ok(BuildContext::from_context(eval)?
+            .cell_resolver()
+            .root_cell()
             .to_string())
     }
 }

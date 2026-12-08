@@ -23,8 +23,8 @@ use buck2_build_api::anon_target::AnonTargetDyn;
 use buck2_build_api::bxl::anon_target::EVAL_BXL_FOR_ANON_TARGET;
 use buck2_build_api::bxl::types::BxlFunctionLabel;
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
+use buck2_build_api::interpreter::rule_defs::provider::StarlarkProvider;
 use buck2_build_api::interpreter::rule_defs::provider::collection::ProviderCollection;
-use buck2_build_api::interpreter::rule_defs::provider::ty::abstract_provider::AbstractProvider;
 use buck2_common::events::HasEvents;
 use buck2_common::scope::scope_and_collect_with_dice;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
@@ -57,12 +57,13 @@ use starlark::starlark_module;
 use starlark::typing::ParamIsRequired;
 use starlark::typing::ParamSpec;
 use starlark::util::ArcStr;
+use starlark::values::EmptyDict;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
 use starlark::values::string::StarlarkStr;
 use starlark::values::structs::Struct;
 use starlark::values::typing::StarlarkCallable;
@@ -112,22 +113,25 @@ pub(crate) fn register_anon_rule(globals: &mut GlobalsBuilder) {
         #[starlark(require = named)] r#impl: StarlarkCallableChecked<
             'v,
             BxlAnonCallbackParamSpec,
-            ListType<AbstractProvider>,
+            StarlarkList<'static, StarlarkProvider>,
         >,
-        #[starlark(require = named)] attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
-        #[starlark(require = named, default = "")] doc: &str,
-        #[starlark(require = named, default = ValueOf::empty_dict())]
-        artifact_promise_mappings: ValueOf<
+        #[starlark(require = named)] attrs: ValueOf<
             'v,
-            DictType<
+            StarlarkDict<'v, StarlarkStr, StarlarkAttribute>,
+        >,
+        #[starlark(require = named, default = "")] doc: &str,
+        #[starlark(require = named, default = EmptyDict)] artifact_promise_mappings: ValueOf<
+            'v,
+            StarlarkDict<
+                'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>,
+                StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkRuleCallableView<'v>>> {
         let rule = StarlarkRuleCallable::new_bxl_anon(
-            StarlarkCallable::unchecked_new(r#impl.0),
+            r#impl.to_unchecked().with_signature(),
             attrs,
             doc,
             artifact_promise_mappings,

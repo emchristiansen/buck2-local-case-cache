@@ -164,6 +164,23 @@ impl ArcSerCache {
     pub fn len(&self) -> usize {
         self.by_type.iter().map(|entry| entry.value().len()).sum()
     }
+
+    /// Consumes the cache and returns its slots in chunks of at most `chunk_size`, so that the
+    /// caller can drop them on several threads.
+    pub fn into_slot_chunks(self, chunk_size: usize) -> Vec<Vec<Arc<ArcSerSlot>>> {
+        let mut slots = self
+            .by_type
+            .into_iter()
+            // Every view of the cache borrows it, so no other holder of a map is left.
+            .filter_map(|(_, by_identity)| Arc::into_inner(by_identity))
+            .flatten()
+            .map(|(_, slot)| slot);
+        std::iter::from_fn(|| {
+            let chunk: Vec<_> = slots.by_ref().take(chunk_size).collect();
+            (!chunk.is_empty()).then_some(chunk)
+        })
+        .collect()
+    }
 }
 
 /// One worker's view of a shared [`ArcSerCache`].
@@ -192,7 +209,7 @@ impl<'a> ArcSerCacheLocal<'a> {
             .entry(type_id)
             .or_insert_with(|| shared.by_identity(type_id))
             .entry(arc.identity())
-            .or_insert_with(|| Arc::new(ArcSerSlot::new()))
+            .or_insert_with(|| Arc::new(ArcSerSlot::new(arc)))
             .dupe()
     }
 }
@@ -548,10 +565,11 @@ pub trait PagableStorage: Send + Sync + 'static {
     /// Backends that write through return [`CommitFrontier::everything`].
     fn commit_frontier(&self) -> CommitFrontier;
 
-    /// Drops every row stored but not yet committed, cutting a write in
-    /// progress short at its next statement. Only sound while nothing refers
-    /// to those rows: no value evicted against them and no arc bound to them.
-    /// Backends that write through have nothing to drop.
+    /// Drops every row stored but not yet committed. A write in progress
+    /// takes no further row and commits the ones it has taken, at most one
+    /// write buffer. Only sound while nothing refers to those rows: no value
+    /// evicted against them and no arc bound to them. Backends that write
+    /// through have nothing to drop.
     fn discard_unwritten(&self);
 
     /// Commit any buffered writes to persistent storage.
@@ -588,7 +606,7 @@ pub trait PagableStorage: Send + Sync + 'static {
         finished: &ArcSerCache,
         storage_context: &StorageContext,
     ) -> Result<DataKey, PageOutError> {
-        let (key, _ticket) =
+        let (key, _ticket, _rows) =
             self.page_out_item_ticketed(item_data, item_arcs, finished, storage_context)?;
         finished.bind_covered(self, &self.commit_frontier());
         Ok(key)
@@ -596,16 +614,18 @@ pub trait PagableStorage: Send + Sync + 'static {
 
     /// [`page_out_item`](Self::page_out_item), also returning a ticket that
     /// covers the item's row and every arc row it references, including those
-    /// another worker wrote during this page-out. The arcs it writes are left
-    /// in `finished` until the caller binds them with
-    /// [`ArcSerCache::bind_covered`] once their rows have committed.
+    /// another worker wrote during this page-out, and how many rows the call
+    /// stored: the item's, and one for each arc that no other item had
+    /// claimed. The arcs it writes are left in `finished` until the caller
+    /// binds them with [`ArcSerCache::bind_covered`] once their rows have
+    /// committed.
     fn page_out_item_ticketed(
         &self,
         item_data: Vec<u8>,
         item_arcs: Vec<Box<dyn ArcEraseDyn>>,
         finished: &ArcSerCache,
         storage_context: &StorageContext,
-    ) -> Result<(DataKey, WriteTicket), PageOutError> {
+    ) -> Result<(DataKey, WriteTicket, usize), PageOutError> {
         enum Task {
             Start {
                 arc: Box<dyn ArcEraseDyn>,
@@ -634,6 +654,7 @@ pub trait PagableStorage: Send + Sync + 'static {
         // another item still in progress, so that once this item is handed
         // back and its value evicted, nothing its row references is unbound.
         let mut written = Vec::new();
+        let mut arc_rows = 0;
         let mut tasks: Vec<Task> = item_arcs
             .iter()
             .zip(&item_slots)
@@ -701,6 +722,7 @@ pub trait PagableStorage: Send + Sync + 'static {
                     child_slots,
                 } => match resolve_and_store(self, data, &child_slots) {
                     Ok((key, ticket)) => {
+                        arc_rows += 1;
                         slot.set_success(key, ticket);
                         written.push((arc, key, ticket));
                     }
@@ -715,7 +737,8 @@ pub trait PagableStorage: Send + Sync + 'static {
         if !written.is_empty() {
             finished.unbound.lock().append(&mut written);
         }
-        resolve_and_store(self, item_data, &item_slots)
+        let (key, ticket) = resolve_and_store(self, item_data, &item_slots)?;
+        Ok((key, ticket, arc_rows + 1))
     }
 }
 
@@ -756,13 +779,17 @@ pub struct ArcSerSlot {
     /// The key and the ticket covering the arc's row and its children on
     /// success, `None` on failure.
     result: OnceCell<Option<(DataKey, WriteTicket)>>,
+    /// Keeps the allocation, and so the identity this slot is keyed by, from being reused by
+    /// another arc while the cache lives.
+    _keep: Box<dyn WeakEraseDyn>,
 }
 
 impl ArcSerSlot {
-    fn new() -> Self {
+    fn new(arc: &dyn ArcEraseDyn) -> Self {
         Self {
             claimed: AtomicBool::new(false),
             result: OnceCell::new(),
+            _keep: arc.downgrade(),
         }
     }
 

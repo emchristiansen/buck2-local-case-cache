@@ -14,11 +14,22 @@ use buck2_settings_derive::buck_settings_section;
 #[buck_settings_section(name = "execution_platforms", version = 0, scope = dice)]
 pub struct ExecutionPlatforms {
     /// The target whose `ExecutionPlatformRegistrationInfo` lists the
-    /// execution platforms, as a label relative to the root cell. Unset means
-    /// no execution platforms are configured.
+    /// execution platforms, as a label relative to the root cell. Unset,
+    /// every target runs its actions on one implicit execution platform in
+    /// the target's own configuration.
     #[setting(
         buckconfig_fallback = "build.execution_platforms",
         overridable_in(CommandLine, LocalSettings)
     )]
     target: Option<String>,
+    /// Whether the marker constraint the registration declares stays a
+    /// marker on each execution platform's configuration, rather than being
+    /// folded into the platform's constraints.
+    #[setting(
+        buckconfig_fallback = "buck2.preserve_exec_platform_marker",
+        internal_default = false,
+        oss_default = false,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    preserve_marker: Option<bool>,
 }

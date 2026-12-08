@@ -23,6 +23,14 @@ prelude.python_test(
 )
 
 prelude.python_test(
+    name = "test_consolidate_class_names",
+    srcs = ["test_consolidate_class_names.py"],
+    deps = [
+        "prelude//android/tools:consolidate_class_names_lib",
+    ],
+)
+
+prelude.python_test(
     name = "test_filter_dex",
     srcs = ["test_filter_dex.py"],
     deps = [
@@ -35,6 +43,14 @@ prelude.python_test(
     srcs = ["test_combine_apk_with_relinked_libs.py"],
     deps = [
         "prelude//android/tools:combine_apk_with_relinked_libs_lib",
+    ],
+)
+
+prelude.python_test(
+    name = "test_combine_native_library_dirs",
+    srcs = ["test_combine_native_library_dirs.py"],
+    deps = [
+        "prelude//android/tools:combine_native_library_dirs_lib",
     ],
 )
 

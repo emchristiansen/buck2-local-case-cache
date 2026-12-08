@@ -11,23 +11,23 @@
 use std::sync::Arc;
 
 use buck2_core::provider::id::ProviderId;
-use starlark::any::ProvidesStaticType;
-use starlark::values::Value;
+use starlark::starlark_predicate_type;
 
 pub trait ProviderCallableLike {
     fn id(&self) -> buck2_error::Result<&Arc<ProviderId>>;
 }
 
-unsafe impl<'v> ProvidesStaticType<'v> for &'v dyn ProviderCallableLike {
-    type StaticType = &'static dyn ProviderCallableLike;
-}
-
-pub trait ValueAsProviderCallableLike<'v> {
-    fn as_provider_callable(&self) -> Option<&'v dyn ProviderCallableLike>;
-}
-
-impl<'v> ValueAsProviderCallableLike<'v> for Value<'v> {
-    fn as_provider_callable(&self) -> Option<&'v dyn ProviderCallableLike> {
-        self.request_value::<&dyn ProviderCallableLike>()
-    }
+// There is no global of this name, and so no `.bzl` file can write the type: an honest type for
+// `FooInfo` would say which provider it makes, and what Starlark code gets to write for that
+// is not decided. Signatures and error messages print the name all the same.
+starlark_predicate_type! {
+    /// A provider type: what makes providers of one kind, and what a provider is asked for by.
+    ///
+    /// `DefaultInfo` is one, and so is `FooInfo` for a `FooInfo = provider(..)` of a `.bzl`
+    /// file. It is what `dep[FooInfo]` is indexed with and what
+    /// `attrs.dep(providers = [FooInfo])` lists. What calling one gives, `FooInfo(..)`, is
+    /// a `Provider`.
+    pub StarlarkProviderCallable<'v>;
+    name "ProviderCallable";
+    get &'v dyn ProviderCallableLike;
 }

@@ -86,7 +86,6 @@ async fn query_action_cache_and_download_result(
     manager: CommandExecutionManager,
     cancellations: &CancellationContext,
     upload_all_actions: bool,
-    log_action_keys: bool,
     details: RemoteCommandExecutionDetails,
     output_trees_download_config: &OutputTreesDownloadConfig,
 ) -> ControlFlow<CommandExecutionResult, CommandExecutionManager> {
@@ -110,8 +109,13 @@ async fn query_action_cache_and_download_result(
             ),
         },
         async {
+            let mut timings = buck2_data::CacheQueryTimings::default();
             let result = re_client
-                .action_cache(digest.dupe(), &command.prepared_action.platform)
+                .action_cache(
+                    digest.dupe(),
+                    &command.prepared_action.platform,
+                    &mut timings,
+                )
                 .await;
             let end = buck2_data::ExecutorStageEnd {
                 cache_query_error: result.as_ref().err().map(|e| buck2_data::CacheQueryError {
@@ -120,6 +124,7 @@ async fn query_action_cache_and_download_result(
                         .find_typed_context::<RemoteExecutionError>()
                         .map(|re_err| re_err.code.to_string()),
                 }),
+                cache_query: Some(timings),
                 ..Default::default()
             };
             (result, end)
@@ -191,7 +196,7 @@ async fn query_action_cache_and_download_result(
     let response = ActionCacheResult(response, cache_type.to_proto());
     let res = download_action_results(
         request,
-        TimeSpan::start_now(),
+        TimeSpan::start_now_with_wall_time(),
         materializer,
         re_client,
         invocation_re_use_case,
@@ -200,11 +205,7 @@ async fn query_action_cache_and_download_result(
         &identity,
         buck2_data::CacheHit {
             action_digest: digest.to_string(),
-            action_key: if log_action_keys {
-                Some(identity.action_key.clone())
-            } else {
-                None
-            },
+            action_key: Some(identity.action_key.clone()),
             cache_type: cache_type.to_proto().into(),
         }
         .into(),
@@ -283,7 +284,6 @@ impl PreparedCommandOptionalExecutor for ActionCacheChecker {
             manager,
             cancellations,
             self.upload_all_actions,
-            self.knobs.log_action_keys,
             details,
             &self.output_trees_download_config,
         )
@@ -352,7 +352,6 @@ impl PreparedCommandOptionalExecutor for RemoteDepFileCacheChecker {
             manager,
             cancellations,
             self.upload_all_actions,
-            self.knobs.log_action_keys,
             details,
             &self.output_trees_download_config,
         )

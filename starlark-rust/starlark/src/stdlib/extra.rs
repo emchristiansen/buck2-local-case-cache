@@ -29,7 +29,7 @@ use crate::values::ValueOf;
 use crate::values::list::AllocList;
 use crate::values::none::NoneOr;
 use crate::values::none::NoneType;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::typing::StarlarkCallable;
 use crate::values::typing::iter::StarlarkIter;
 
@@ -60,7 +60,7 @@ pub fn filter(builder: &mut GlobalsBuilder) {
                     }
                 }
                 NoneOr::Other(func) => {
-                    if func.0.invoke_pos(&[v], eval)?.to_bool() {
+                    if func.to_value().invoke_pos(&[v], eval)?.to_bool() {
                         res.push(v);
                     }
                 }
@@ -88,7 +88,7 @@ pub fn map(builder: &mut GlobalsBuilder) {
         let it = seq.to_value().iterate(eval.heap())?;
         let mut res = Vec::with_capacity(it.size_hint().0);
         for v in it {
-            res.push(func.0.invoke_pos(&[v], eval)?);
+            res.push(func.to_value().invoke_pos(&[v], eval)?);
         }
         Ok(AllocList(res))
     }
@@ -135,13 +135,14 @@ impl PrintHandler for StderrPrintHandler {
 pub fn print(builder: &mut GlobalsBuilder) {
     /// Print some values to the output.
     fn print<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
+        #[starlark(require = named, default = " ")] sep: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
         // In practice most users should want to put the print somewhere else, but this does for now
         // Unfortunately, we can't use PrintWrapper because strings to_str() and Display are different.
         eval.print_handler
-            .println(&args.items().map(|x| x.to_str()).join(" "))?;
+            .println(&args.items().map(|x| x.to_str()).join(sep))?;
         Ok(NoneType)
     }
 }
@@ -149,7 +150,7 @@ pub fn print(builder: &mut GlobalsBuilder) {
 #[starlark_module]
 pub fn pprint(builder: &mut GlobalsBuilder) {
     fn pprint<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
         // In practice most users may want to put the print somewhere else, but this does for now
@@ -275,6 +276,20 @@ assert_eq(["11",8], map(double, ["1",4]))
         a.set_print_handler(&print_handler);
         a.pass("print('hw')");
         assert_eq!("hw", s_copy.borrow().as_str());
+        a.pass("print()");
+        assert_eq!("", s_copy.borrow().as_str());
+        a.pass("print('hello', 'world')");
+        assert_eq!("hello world", s_copy.borrow().as_str());
+        a.pass("print('hello', 'world', sep=', ')");
+        assert_eq!("hello, world", s_copy.borrow().as_str());
+        a.pass("print('hello', 'world', sep='')");
+        assert_eq!("helloworld", s_copy.borrow().as_str());
+        a.pass("print(1, ['two'], None, sep='|')");
+        assert_eq!("1|[\"two\"]|None", s_copy.borrow().as_str());
+        a.pass("print(sep=', ')");
+        assert_eq!("", s_copy.borrow().as_str());
+        a.fail("print('hello', sep=None)", "str");
+        a.fail("print('hello', end='')", "extra named");
     }
 
     #[test]

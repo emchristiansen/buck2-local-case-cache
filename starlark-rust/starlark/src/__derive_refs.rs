@@ -33,6 +33,7 @@ pub use inventory;
 pub use pagable::StaticValue;
 pub use pagable::static_str;
 pub use pagable::static_value;
+pub mod behaviour;
 pub mod components;
 pub mod invoke_macro_error;
 pub mod param_spec;
@@ -40,11 +41,10 @@ pub mod parse_args;
 pub mod representations;
 pub mod sig;
 
-// Re-exports for the methods_static!/globals_static! macros.
+// Re-exports for the globals_static! macro.
 pub use representations::ViewOfRepresentations;
 
 pub use crate::environment::GlobalsStatic;
-pub use crate::environment::MethodsStatic;
 // Re-export for const_frozen_string!, static_starlark_value!, and
 // declare_starlark_value_as_type! macro registry.
 pub use crate::pagable::StaticHeapEntry;
@@ -66,7 +66,18 @@ pub use crate::values::layout::avalues::array::AValueAnyArray;
 pub use crate::values::layout::avalues::simple::AValueFrozen;
 pub use crate::values::layout::vtable::AValueVTable;
 pub use crate::values::types::none::NoneType;
-// Re-export for declare_starlark_value_as_type! and #[starlark_types] proc macro output.
+// Re-export for declare_starlark_value_as_type!.
 pub use crate::values::types::starlark_value_as_type::StarlarkValueAsType;
 // Re-export for TypeMatcher pagable typetag registration macro.
 pub use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
+
+/// What `as_type = T` on a native function says: the type that `T` names, and its
+/// documentation.
+pub fn as_type<T: crate::values::starlark_value_as_type::NamesStarlarkType>()
+-> (crate::typing::Ty, crate::docs::DocType) {
+    use crate::values::StarlarkType;
+    (
+        T::Type::get_type_starlark_repr(),
+        crate::docs::DocType::from_starlark_type::<T::Type>(),
+    )
+}

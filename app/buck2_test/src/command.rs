@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use buck2_build_api::actions::artifact::get_artifact_fs::GetArtifactFs;
+use buck2_build_api::actions::graph_recorder::with_graph_recording;
 use buck2_build_api::analysis::calculation::RuleAnalysisCalculation;
 use buck2_build_api::build::AsyncBuildTargetResultBuilder;
 use buck2_build_api::build::BuildConfiguredLabelOptions;
@@ -49,7 +50,6 @@ use buck2_cli_proto::representative_config_flag;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::events::HasEvents;
 use buck2_common::legacy_configs::dice::HasLegacyConfigs;
-use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_common::liveliness_observer::LivelinessGuard;
 use buck2_common::liveliness_observer::LivelinessObserver;
 use buck2_common::liveliness_observer::LivelinessObserverExt;
@@ -94,6 +94,7 @@ use buck2_node::load_patterns::MissingTargetBehavior;
 use buck2_node::nodes::configured_frontend::ConfiguredTargetNodeCalculation;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::target_calculation::ConfiguredTargetCalculation;
+use buck2_server_ctx::agent_recursive_patterns::check_recursive_patterns;
 use buck2_server_ctx::commands::send_build_phase_end;
 use buck2_server_ctx::commands::send_target_cfg_event;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
@@ -104,6 +105,7 @@ use buck2_server_ctx::template::ServerCommandTemplate;
 use buck2_server_ctx::template::run_server_command;
 use buck2_server_ctx::test_command::TEST_COMMAND;
 use buck2_server_ctx::tpx_experiment_util::get_tpx_experiments;
+use buck2_settings::dice::HasInvocationBuckSettings;
 use buck2_test_api::data::TestResult;
 use buck2_test_api::data::TestStatus;
 use buck2_test_api::protocol::TestExecutor;
@@ -374,27 +376,43 @@ async fn test(
     ctx: DiceTransaction,
     request: &TestRequest,
 ) -> buck2_error::Result<TestResponse> {
+    with_graph_recording(
+        ctx.dupe(),
+        test_inner(server_ctx, ctx, request),
+        |response| {
+            // Test failures don't make the graph incomplete; build errors do.
+            (!response.build_errors.is_empty())
+                .then_some(buck2_data::action_graph_footer::Incomplete::BuildFailed)
+        },
+    )
+    .await
+}
+
+async fn test_inner(
+    server_ctx: &dyn ServerCommandContextTrait,
+    ctx: DiceTransaction,
+    request: &TestRequest,
+) -> buck2_error::Result<TestResponse> {
     // TODO (torozco): Should the --fail-fast flag work here?
 
     let cwd = server_ctx.working_dir();
     let cell_resolver = ctx.ctx().get_cell_resolver().await?;
     let working_dir_cell = cell_resolver.find(cwd);
 
-    let test_builds_targets =
-        if request.build_default_info.is_none() || request.build_run_info.is_none() {
-            ctx.ctx()
-                .parse_legacy_config_property::<bool>(
-                    cell_resolver.root_cell(),
-                    BuckconfigKeyRef {
-                        section: "buck2",
-                        property: "test_builds_targets",
-                    },
-                )
-                .await?
-                .unwrap_or(false)
-        } else {
-            false
-        };
+    // Where a setting is unset, its buckconfig fallback is read from the root cell's config
+    // through DICE.
+    let (test_builds_targets, test_executor_config) = {
+        let settings = &server_ctx.buck_settings().invocation.test;
+        let mut dice = ctx.ctx();
+        let root_config = dice.get_legacy_root_config_on_dice().await?;
+        let mut buckconfig = root_config.view(&mut dice);
+        (
+            settings.build_targets(&mut buckconfig)?,
+            settings
+                .executor(&mut buckconfig)?
+                .filter(|s| !s.is_empty()),
+        )
+    };
     let build_default_info = request.build_default_info.unwrap_or(test_builds_targets);
     let build_run_info = request.build_run_info.unwrap_or(test_builds_targets);
 
@@ -409,24 +427,10 @@ async fn test(
     )
     .await?;
 
-    // Get the test runner from the config. Note that we use a different key from v1 since the API
-    // is completely different, so there is not expectation that the same binary works for both.
-    let test_executor_config = ctx
-        .ctx()
-        .get_legacy_config_property(
-            cell_resolver.root_cell(),
-            BuckconfigKeyRef {
-                section: "test",
-                property: "v2_test_executor",
-            },
-        )
-        .await?
-        .filter(|s| !s.is_empty());
-
     let (test_executor, test_executor_args) = match test_executor_config {
         Some(config) => {
-            let test_executor = post_process_test_executor(config.as_ref())
-                .with_buck_error_context(|| format!("Invalid `test.v2_test_executor`: {config}"))?;
+            let test_executor = post_process_test_executor(&config)
+                .with_buck_error_context(|| format!("Invalid test executor `{config}`"))?;
             let mut test_executor_args =
                 vec!["--buck-trace-id".to_owned(), client_ctx.trace_id.clone()];
             let platform = match ctx
@@ -452,7 +456,6 @@ async fn test(
             (test_executor, test_executor_args)
         }
         None => {
-            // If no v2_test_executor config was set, fall back to the internal test runner.
             let test_executor = std::env::current_exe()?;
             let test_executor_args = vec!["internal-test-runner".to_owned()];
             (test_executor, test_executor_args)
@@ -463,6 +466,11 @@ async fn test(
         parse_patterns_with_modifiers_from_cli_args(&mut ctx.ctx(), &request.target_patterns, cwd)
             .await?;
     server_ctx.log_target_pattern_with_modifiers(&parsed_patterns_with_modifiers);
+    check_recursive_patterns(
+        &server_ctx.buck_settings().invocation,
+        request.context.as_ref(),
+        &parsed_patterns_with_modifiers,
+    )?;
 
     let has_pattern_modifiers = parsed_patterns_with_modifiers
         .iter()
@@ -498,9 +506,7 @@ async fn test(
         .build_opts
         .as_ref()
         .internal_error("should have build options")?;
-    let build_report_metrics_config =
-        BuildReportMetricsConfig::from_buckconfig(&mut ctx.ctx(), cell_resolver.root_cell())
-            .await?;
+    let build_report_metrics_config = BuildReportMetricsConfig::new(&mut ctx.ctx()).await?;
     let graph_properties = build_report_metrics_config.graph_properties;
 
     let timeout = request
@@ -650,7 +656,7 @@ async fn test(
     let serialized_build_report = if build_opts.unstable_print_build_report {
         let artifact_fs = ctx.ctx().get_artifact_fs().await?;
         let build_report_opts =
-            build_report_opts(&mut ctx.ctx(), &cell_resolver, build_opts, graph_properties).await?;
+            build_report_opts(&mut ctx.ctx(), build_opts, graph_properties).await?;
 
         write_build_report(
             build_report_opts,
@@ -667,6 +673,7 @@ async fn test(
             supplemental_data.detailed_metrics,
             supplemental_data.action_graph_sketch_result,
             supplemental_data.artifact_path_sketch_result,
+            Some(executor_exit_code),
         )?
     } else {
         None
@@ -762,32 +769,19 @@ async fn test_targets(
 
     let (test_status_sender, test_status_receiver) = mpsc::unbounded();
 
-    let internal_test_timeout = ctx
-        .ctx()
-        .get_legacy_config_property(
-            cell_resolver.root_cell(),
-            BuckconfigKeyRef {
-                section: "test",
-                property: "timeout_default_s",
-            },
+    let (internal_test_timeout, internal_runner_config) = {
+        let settings = ctx
+            .per_transaction_data()
+            .get_invocation_buck_settings()
+            .test;
+        let mut dice = ctx.ctx();
+        let root_config = dice.get_legacy_root_config_on_dice().await?;
+        let mut buckconfig = root_config.view(&mut dice);
+        (
+            Duration::from_secs(settings.default_timeout_s(&mut buckconfig)?),
+            InternalRunnerConfig::parse(settings.internal_runner(&mut buckconfig)?.as_deref()),
         )
-        .await?
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(600));
-
-    let internal_runner_config = InternalRunnerConfig::parse(
-        ctx.ctx()
-            .get_legacy_config_property(
-                cell_resolver.root_cell(),
-                BuckconfigKeyRef {
-                    section: "test",
-                    property: "use_internal_runner",
-                },
-            )
-            .await?
-            .as_deref(),
-    );
+    };
 
     let internal_test_status_sender = test_status_sender.clone();
 
@@ -1007,6 +1001,8 @@ enum TestDriverTask {
         oncall: Option<String>,
         tenting_acl_names: TentingStatus,
     },
+    /// Errors for the report, from work that goes on with its other tasks.
+    RecordErrors { events: Vec<BuildEvent> },
 }
 
 #[derive(Copy, Clone, Dupe)]
@@ -1049,7 +1045,7 @@ struct TestDriver<'a, 'e> {
     pending_build_work: usize,
     labels_configured: BuckMutSet<(ProvidersLabelWithModifiers, bool)>,
     labels_tested: BuckMutSet<ConfiguredProvidersLabel>,
-    /// Fed the events of every `ControlFlow::Break`.
+    /// Fed the events of every `ControlFlow::Break` and `TestDriverTask::RecordErrors`.
     errors: BuildTargetResultBuilder,
     /// The first error `errors` returned, which fails the run once it has been cleaned up.
     first_internal_error: Option<buck2_error::Error>,
@@ -1175,16 +1171,19 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                                     tenting_acl_names,
                                 );
                             }
+                            TestDriverTask::RecordErrors { events } => self.record_errors(events),
                         }
                     }
                 }
-                ControlFlow::Break(events) => {
-                    for event in events {
-                        if let Err(e) = self.errors.event(event) {
-                            self.first_internal_error.get_or_insert(e);
-                        }
-                    }
-                }
+                ControlFlow::Break(events) => self.record_errors(events),
+            }
+        }
+    }
+
+    fn record_errors(&mut self, events: Vec<BuildEvent>) {
+        for event in events {
+            if let Err(e) = self.errors.event(event) {
+                self.first_internal_error.get_or_insert(e);
             }
         }
     }
@@ -1245,19 +1244,25 @@ impl<'a, 'e> TestDriver<'a, 'e> {
 
                 let (targets, missing) = res.apply_spec(spec);
 
+                let mut missing_target_errors = None;
                 if let Some(missing) = missing {
                     match state.missing_target_behavior {
                         MissingTargetBehavior::Fail => {
-                            let err = missing.into_first_error();
-                            let events = vec![BuildEvent::OtherError {
-                                label: Some(ProvidersLabel::new(
-                                    TargetLabel::new(err.package.dupe(), err.target.as_ref()),
-                                    buck2_core::provider::label::ProvidersName::Default,
-                                )),
-                                err: err.into(),
-                            }];
-
-                            return ControlFlow::Break(finish_error_only_targets(events));
+                            // As in `buck2 build`, each missing target fails on its own and the
+                            // package's other targets are still tested.
+                            let events = missing
+                                .into_all_errors()
+                                .map(|err| BuildEvent::OtherError {
+                                    label: Some(ProvidersLabel::new(
+                                        TargetLabel::new(err.package.dupe(), err.target.as_ref()),
+                                        buck2_core::provider::label::ProvidersName::Default,
+                                    )),
+                                    err: err.into(),
+                                })
+                                .collect();
+                            missing_target_errors = Some(TestDriverTask::RecordErrors {
+                                events: finish_error_only_targets(events),
+                            });
                         }
                         MissingTargetBehavior::Warn => {
                             console_message(missing.missing_targets_warning());
@@ -1306,16 +1311,18 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                                 target_node.test_config_unification_rollout(),
                             )
                         });
-                let work = labels
+                let work = missing_target_errors
                     .into_iter()
-                    .map(|(label_with_modifiers, test_config_unification_rollout)| {
-                        TestDriverTask::ConfigureTarget {
-                            label_with_modifiers,
-                            skippable,
-                            test_config_unification_rollout,
-                            tenting_acl_names: tenting_acl_names.dupe(),
-                        }
-                    })
+                    .chain(labels.into_iter().map(
+                        |(label_with_modifiers, test_config_unification_rollout)| {
+                            TestDriverTask::ConfigureTarget {
+                                label_with_modifiers,
+                                skippable,
+                                test_config_unification_rollout,
+                                tenting_acl_names: tenting_acl_names.dupe(),
+                            }
+                        },
+                    ))
                     .collect();
 
                 ControlFlow::Continue(work)

@@ -25,7 +25,6 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::codemap::FileSpan;
-use starlark::values::Demand;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::FreezeResult;
@@ -37,7 +36,7 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 
 use crate::artifact_groups::ArtifactGroup;
@@ -56,7 +55,6 @@ use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
 use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
 use crate::interpreter::rule_defs::cmd_args::InputProperties;
 use crate::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
-use crate::interpreter::rule_defs::cmd_args::command_line_arg_like_type::command_line_arg_like_impl;
 
 /// A wrapper for an artifact that has been declared in the user's implementation function.
 ///
@@ -117,10 +115,6 @@ impl<'v> StarlarkDeclaredArtifact<'v> {
             artifact: self.artifact.dupe(),
             associated_artifacts: merged,
         }
-    }
-
-    pub fn has_content_based_path(&self) -> bool {
-        self.artifact.has_content_based_path()
     }
 }
 
@@ -222,7 +216,7 @@ impl<'v> StarlarkInputArtifactLike<'v> for StarlarkDeclaredArtifact<'v> {
 
     fn with_associated_artifacts(
         &'v self,
-        artifacts: ValueOf<'v, ListType<StarlarkArtifactView<'v>>>,
+        artifacts: ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>,
     ) -> buck2_error::Result<EitherStarlarkInputArtifact<'v>> {
         let artifacts = artifacts
             .try_items::<StarlarkArtifactView>()
@@ -242,10 +236,6 @@ impl<'v> StarlarkInputArtifactLike<'v> for StarlarkDeclaredArtifact<'v> {
 }
 
 impl<'v> CommandLineArgLike<'v> for StarlarkDeclaredArtifact<'v> {
-    fn register_me(&self) {
-        command_line_arg_like_impl!(StarlarkDeclaredArtifact::get_type_starlark_repr());
-    }
-
     fn add_to_command_line(
         &self,
         _fmt: &mut CommandLineBuilder<'v, '_>,
@@ -318,8 +308,4 @@ impl<'v> Freeze<'v> for StarlarkDeclaredArtifact<'v> {
 #[starlark_value]
 impl<'v> StarlarkValue<'v> for StarlarkDeclaredArtifact<'v> {
     type Type = StarlarkArtifactView<'v>;
-
-    fn provide(&'v self, demand: &mut Demand<'_, 'v>) {
-        demand.provide_value::<&dyn CommandLineArgLike>(self);
-    }
 }

@@ -420,14 +420,6 @@ async fn test_uquery_provider_names(buck: &Buck) -> anyhow::Result<()> {
         .uquery(&["'root//bin:the_binary[provider_name]'"])
         .await?;
     assert_eq!(result.stdout, "root//bin:the_binary\n");
-
-    buck.uquery(&["'root//bin:the_binary#some_flavor'"])
-        .await
-        .expect_failure()
-        // Soft error, upgraded to a hard error by the test harness.
-        .assert_stderr_matches(
-            "buck1 flavor `#some_flavor` on `root//bin:the_binary#some_flavor` is not supported",
-        );
     Ok(())
 }
 
@@ -1101,5 +1093,16 @@ async fn test_query_attribute_text(buck: &Buck) -> anyhow::Result<()> {
             }
         })
     );
+    Ok(())
+}
+
+/// `--console=none` hides the console, not the result of the query.
+#[buck_test(data_dir = "bxl_simple")]
+async fn test_uquery_console_none_prints_stdout(buck: &Buck) -> anyhow::Result<()> {
+    let query = "deps(root//lib:lib1)";
+    let simple = buck.uquery(&[query, "--console=simple"]).await?;
+    let none = buck.uquery(&[query, "--console=none"]).await?;
+    assert_eq!(simple.stdout, "root//lib:file1\nroot//lib:lib1\n");
+    assert_eq!(none.stdout, simple.stdout);
     Ok(())
 }

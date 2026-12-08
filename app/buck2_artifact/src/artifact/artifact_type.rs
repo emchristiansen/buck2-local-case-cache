@@ -486,13 +486,6 @@ impl<'v> DeclaredArtifact<'v> {
             DeclaredArtifactKind::Unbound(b) => b.0.is_content_based_path(),
         }
     }
-
-    pub fn has_configuration_based_path(&self) -> bool {
-        match &*self.artifact().borrow() {
-            DeclaredArtifactKind::Bound(b) => b.get_path().is_configuration_based_path(),
-            DeclaredArtifactKind::Unbound(b) => b.0.is_configuration_based_path(),
-        }
-    }
 }
 
 impl Hash for DeclaredArtifact<'_> {
@@ -697,7 +690,8 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use assert_matches::assert_matches;
+    use std::assert_matches;
+
     use buck2_core::cells::CellResolver;
     use buck2_core::cells::cell_root_path::CellRootPathBuf;
     use buck2_core::cells::name::CellName;

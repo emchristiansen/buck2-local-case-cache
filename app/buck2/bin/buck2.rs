@@ -40,14 +40,51 @@ use superconsole::Stdin;
 
 // fbcode likes to set its own allocator in fbcode.default_allocator
 // So when we set our own allocator, buck build buck2 or buck2 build buck2 often breaks.
-// Making jemalloc the default only when we do a cargo build.
+// Making jemalloc the default only when we do a cargo build, except for musl:
+// jemalloc's malloc symbols conflict with musl libc's when statically linked.
 #[global_allocator]
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
+    not(target_env = "musl"),
     not(buck_build),
     not(buck2_memfrag)
 ))]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// A C string pointer jemalloc can read as its `const char *malloc_conf`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    not(target_env = "musl"),
+    not(buck_build),
+    not(buck2_memfrag)
+))]
+#[repr(transparent)]
+struct MallocConf(*const std::ffi::c_char);
+
+// SAFETY: the pointer refers to a `'static` C string literal, which is never written.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    not(target_env = "musl"),
+    not(buck_build),
+    not(buck2_memfrag)
+))]
+unsafe impl Sync for MallocConf {}
+
+/// Default jemalloc options, read when the allocator starts. `MALLOC_CONF` (`_RJEM_MALLOC_CONF`
+/// on macOS) still overrides them.
+///
+/// jemalloc defaults to four arenas per CPU, each holding on to its own freed pages. On a
+/// 174-core machine that left the daemon at 2.7 GiB RSS after a build whose live heap was 0.3 GiB;
+/// with 16 arenas it held 0.5 GiB, and the build took as long.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    not(target_env = "musl"),
+    not(buck_build),
+    not(buck2_memfrag)
+))]
+#[cfg_attr(target_os = "linux", unsafe(export_name = "malloc_conf"))]
+#[cfg_attr(target_os = "macos", unsafe(export_name = "_rjem_malloc_conf"))]
+static MALLOC_CONF: MallocConf = MallocConf(c"narenas:16".as_ptr());
 #[global_allocator]
 #[cfg(all(target_os = "windows", not(buck2_memfrag)))]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -154,6 +191,8 @@ fn exec_with_logging(
 // it must be single-threaded. Commands that want to be multi-threaded/async
 // will start up their own tokio runtime.
 fn main() -> ! {
+    buck2_wrapper_common::restore_process_name_after_exec();
+
     // Enable sampling early so the side table exists before the daemon forks
     // (fork copies the heap). The dump watcher is started later, post-fork, in
     // buck2_daemon — threads do not survive the daemonizing fork.
@@ -167,6 +206,7 @@ fn main() -> ! {
         buck2_anon_target::init_late_bindings();
         buck2_action_impl::init_late_bindings();
         buck2_cmd_audit_server::init_late_bindings();
+        buck2_event_forwarding::init_late_bindings();
         buck2_build_api::init_late_bindings();
         buck2_cmd_docs_server::init_late_bindings();
         buck2_cmd_lsp_server::init_late_bindings();

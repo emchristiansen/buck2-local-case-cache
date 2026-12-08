@@ -30,12 +30,13 @@ use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
 use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneType;
 use starlark::values::typing::StarlarkCallable;
 
@@ -71,13 +72,13 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
     /// * `dynamic` - a list of artifacts whose values will be available in the function. These will
     ///   be built before the function is run.
     /// * `inputs` - parameter is ignored.
-    /// * `outputs` - a list of unbound artifacts (created with `declare_artifact`) which will be
-    ///   bound by the function.
+    /// * `outputs` - a list of the outputs which will be bound by the function: artifacts
+    ///   created with `declare_output`, each passed as `artifact.as_output()`.
     /// * The function argument is given 3 arguments:
     ///   * `ctx` (context) - which is the same as that passed to the initial rule analysis.
     ///   * `artifacts` - using one of the artifacts from `dynamic` (example usage:
     ///     `artifacts[artifact_from_dynamic])` gives an artifact value containing the methods
-    ///     `read_string`, `read_lines`, and `read_json` to obtain the values from the disk in
+    ///     `read_string` and `read_json` to obtain the values from the disk in
     ///     various formats.  Anything too complex should be piped through a Python script for
     ///     transformation to JSON.
     ///   * `outputs` - using one of the artifacts from the `dynamic_output`'s `outputs` (example
@@ -102,21 +103,22 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         this: &'v AnalysisActions<'v>,
         #[starlark(require = named)] dynamic: ValueOf<
             'v,
-            ListOrTupleType<StarlarkArtifactView<'v>>,
+            StarlarkListOrTuple<'v, StarlarkArtifactView<'v>>,
         >,
-        #[starlark(require = named)] inputs: Option<
-            ValueOf<'v, ListOrTupleType<StarlarkArtifactView<'v>>>,
+        #[starlark(require = named, default = EmptyList)] inputs: ValueOf<
+            'v,
+            StarlarkListOrTuple<'v, StarlarkArtifactView<'v>>,
         >,
         #[starlark(require = named)] outputs: ValueOf<
             'v,
-            ListOrTupleType<StarlarkOutputArtifactView<'v>>,
+            StarlarkListOrTuple<'v, StarlarkOutputArtifactView<'v>>,
         >,
         #[starlark(require = named)] f: StarlarkCallable<
             'v,
             (
                 Value<'static>,
-                DictType<StarlarkArtifactView<'static>, StarlarkArtifactValue>,
-                DictType<StarlarkArtifactView<'static>, StarlarkArtifactView<'static>>,
+                StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactValue>,
+                StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactView<'static>>,
             ),
             NoneType,
         >,

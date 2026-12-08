@@ -27,9 +27,11 @@ use crate::buck::to_project_json;
 use crate::path::safe_canonicalize;
 use crate::project_json::ProjectJson;
 use crate::project_json::Sysroot;
+use crate::sysroot::RequestedWorkspaceTargets;
 use crate::sysroot::SysrootConfig;
 use crate::sysroot::resolve_buckconfig_sysroot;
 use crate::sysroot::resolve_rustup_sysroot;
+use crate::target::AliasedTargetInfo;
 use crate::target::Target;
 
 #[derive(Debug)]
@@ -296,17 +298,24 @@ impl Develop {
         } = self;
 
         info!(kind = "progress", "finding std source code");
-        let sysroot = match &sysroot {
-            SysrootConfig::Sysroot(path) => Sysroot {
-                sysroot: safe_canonicalize(&expand_tilde(path)?),
-                sysroot_src: None,
-                sysroot_project: None,
-            },
+        let (sysroot, project_targets) = match &sysroot {
+            SysrootConfig::Sysroot(path) => {
+                let sysroot = Sysroot {
+                    sysroot: safe_canonicalize(&expand_tilde(path)?),
+                    sysroot_src: None,
+                    sysroot_project: None,
+                };
+                (sysroot, targets)
+            }
             SysrootConfig::BuckConfig => {
                 let project_root = buck.resolve_project_root()?;
-                resolve_buckconfig_sysroot(buck, &project_root, &targets)?
+                let sysroot_src = buck.resolve_sysroot_src()?;
+                let requested = RequestedWorkspaceTargets::new(targets, sysroot_src.as_deref());
+                let sysroot =
+                    resolve_buckconfig_sysroot(buck, &project_root, sysroot_src, &requested)?;
+                (sysroot, requested.project)
             }
-            SysrootConfig::Rustup => resolve_rustup_sysroot()?,
+            SysrootConfig::Rustup => (resolve_rustup_sysroot()?, targets),
         };
 
         let exclude_workspaces =
@@ -327,7 +336,7 @@ impl Develop {
 
         develop_with_sysroot(
             buck,
-            targets,
+            project_targets,
             sysroot,
             exclude_workspaces,
             *check_cycles,
@@ -379,8 +388,20 @@ pub(crate) fn develop_with_sysroot(
     let expanded_and_resolved = buck.expand_and_resolve(&targets, exclude_workspaces)?;
 
     info!(kind = "progress", "resolving aliased libraries");
-    let aliased_libraries =
-        buck.query_aliased_libraries(&expanded_and_resolved.expanded_targets, &targets)?;
+    let aliased_libraries = match &expanded_and_resolved.aliases {
+        Some(aliases) => aliases
+            .iter()
+            .map(|(alias, actual)| {
+                (
+                    alias.clone(),
+                    AliasedTargetInfo {
+                        actual: Some(actual.clone()),
+                    },
+                )
+            })
+            .collect(),
+        None => buck.query_aliased_libraries(&expanded_and_resolved.expanded_targets, &targets)?,
+    };
 
     info!(kind = "progress", "generating rust-project.json");
     let rust_project = to_project_json(

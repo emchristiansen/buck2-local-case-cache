@@ -13,6 +13,7 @@ use std::ops::Add;
 use std::ops::Sub;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use allocative::Allocative;
 use dupe::Dupe;
@@ -91,6 +92,15 @@ impl TimeSpan {
         }
     }
 
+    /// Like `start_now`, but also reads the wall clock, for callers that need to place the span
+    /// on the client's timeline. Durations still come from the monotonic clock.
+    pub fn start_now_with_wall_time() -> AnchoredTimeSpanBuilder {
+        AnchoredTimeSpanBuilder {
+            span: Self::start_now(),
+            start_time: SystemTime::now(),
+        }
+    }
+
     /// Creates an empty `TimeSpan` starting now.
     pub fn empty_now() -> Self {
         let now = Instant::now();
@@ -110,26 +120,6 @@ impl TimeSpan {
     /// Returns the duration of this time span.
     pub fn duration(&self) -> Duration {
         self.end - self.start
-    }
-
-    /// Returns the duration in seconds as a floating-point number.
-    pub fn duration_secs_f64(&self) -> f64 {
-        self.duration().as_secs_f64()
-    }
-
-    /// Returns the duration in milliseconds.
-    pub fn duration_millis(&self) -> u128 {
-        self.duration().as_millis()
-    }
-
-    /// Returns the duration in microseconds.
-    pub fn duration_micros(&self) -> u128 {
-        self.duration().as_micros()
-    }
-
-    /// Returns the duration in nanoseconds.
-    pub fn duration_nanos(&self) -> u128 {
-        self.duration().as_nanos()
     }
 
     /// Checks if this time span contains the given instant.
@@ -167,13 +157,6 @@ impl TimeSpan {
         } else if instant > self.end {
             self.end = instant;
         }
-    }
-
-    /// Returns a new time span extended to include the given instant.
-    pub fn extended_to_include(&self, instant: Instant) -> TimeSpan {
-        let mut result = *self;
-        result.extend_to_include(instant);
-        result
     }
 
     /// Shifts this time span by the given duration.
@@ -220,7 +203,27 @@ impl Sub<Duration> for TimeSpan {
     }
 }
 
+/// A `TimeSpanBuilder` with the wall-clock time read when it started.
+#[derive(Clone, Copy)]
+pub struct AnchoredTimeSpanBuilder {
+    span: TimeSpanBuilder,
+    start_time: SystemTime,
+}
+
+impl AnchoredTimeSpanBuilder {
+    /// The wall-clock time read alongside the monotonic start.
+    pub fn start_time(&self) -> SystemTime {
+        self.start_time
+    }
+
+    /// Completes the time span using the monotonic clock.
+    pub fn end_now(self) -> TimeSpan {
+        self.span.end_now()
+    }
+}
+
 /// A builder for creating `TimeSpan` instances that start at a specific time.
+#[derive(Clone, Copy)]
 pub struct TimeSpanBuilder {
     start: Instant,
 }
@@ -229,11 +232,6 @@ impl TimeSpanBuilder {
     /// Completes the time span by setting the end time to now.
     pub fn end_now(self) -> TimeSpan {
         TimeSpan::new_unchecked(self.start, Instant::now())
-    }
-
-    /// Completes the time span by setting the end time to the given instant.
-    pub fn end_at(self, end: Instant) -> Result<TimeSpan, TimeSpanError> {
-        TimeSpan::new(self.start, end)
     }
 
     /// Completes the time span by adding the given duration to the start time.
@@ -274,6 +272,16 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    // Reads the wall clock, which Miri's isolation hides.
+    #[cfg(not(miri))]
+    #[test]
+    fn test_anchored_builder_reads_the_wall_clock_at_start() {
+        let before = SystemTime::now();
+        let builder = TimeSpan::start_now_with_wall_time();
+        let after = SystemTime::now();
+        assert!(before <= builder.start_time() && builder.start_time() <= after);
+    }
 
     #[test]
     fn test_new_timespan() {

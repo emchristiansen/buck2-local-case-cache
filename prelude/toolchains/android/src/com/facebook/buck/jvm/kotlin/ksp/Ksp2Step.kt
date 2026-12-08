@@ -66,7 +66,19 @@ class Ksp2Step(
     private val kotlinCDAnalytics: KotlinCDAnalytics,
     private val kspCachesOutput: RelPath,
     private val friendPaths: Collection<AbsPath> = emptyList(),
+    /**
+     * `option=value` pairs for KSP on a source-only ABI step only (toolchain-set; see
+     * KotlinExtraParams).
+     */
+    private val sourceOnlyAbiKspOptions: List<String> = emptyList(),
+    /**
+     * `option=value` pairs for KSP on a library step only (toolchain-set; see KotlinExtraParams).
+     */
+    private val libraryKspOptions: List<String> = emptyList(),
 ) : IsolatedStep {
+
+  /** Whether this step runs on Remote Execution, read as `KotlinCDCommand` reads its platform. */
+  private val executesRemotely: Boolean = System.getenv(INSIDE_RE_WORKER_ENV) != null
 
   private val noOpDetector = Ksp2NoOpDetector()
 
@@ -206,11 +218,14 @@ class Ksp2Step(
     }
     val shortcut = (lookup as? KspInertShortcut.Lookup.Found)?.shortcut
     val answer = (lookup as? KspInertShortcut.Lookup.Found)?.answer
+    // The resource's mode, lowered by the answer's, and `shadow` for `skip` outside Remote
+    // Execution.
+    val shortcutMode = (lookup as? KspInertShortcut.Lookup.Found)?.mode(executesRemotely)
     if (shortcut != null && answer != null) {
       val outcome =
-          answer.declined?.let { "declined: ${it.take(200)}" } ?: shortcut.mode.name.lowercase()
+          answer.declined?.let { "declined: ${it.take(200)}" } ?: shortcutMode!!.name.lowercase()
       inertShortcutResult = "$outcome; ask $askMs ms"
-      if (answer.declined == null && shortcut.mode == KspInertShortcut.Mode.SKIP) {
+      if (answer.declined == null && shortcutMode == KspInertShortcut.Mode.SKIP) {
         val written =
             KspInertShortcut.guarded(
                 { error ->
@@ -237,7 +252,7 @@ class Ksp2Step(
         shortcut != null &&
             answer != null &&
             answer.declined == null &&
-            shortcut.mode != KspInertShortcut.Mode.SKIP
+            shortcutMode != KspInertShortcut.Mode.SKIP
     val reportBefore =
         if (!compare) {
           null
@@ -246,7 +261,7 @@ class Ksp2Step(
               { error ->
                 compare = false
                 inertShortcutResult =
-                    "${shortcut!!.mode.name.lowercase()}-error: report ${error.toString().take(200)}; ask $askMs ms"
+                    "${shortcutMode!!.name.lowercase()}-error: report ${error.toString().take(200)}; ask $askMs ms"
                 null
               },
           ) {
@@ -311,13 +326,13 @@ class Ksp2Step(
     val kotlinSymbolProcessing =
         KotlinSymbolProcessing(kspConfig, noOpDetector.wrap(processorProviders), logger)
     val exitCode = kotlinSymbolProcessing.execute()
-    if (shortcut == null || shortcut.mode == KspInertShortcut.Mode.SKIP) {
+    if (shortcut == null || shortcutMode == KspInertShortcut.Mode.SKIP) {
       return exitCode
     }
     if (!compare || answer == null) {
       return exitCode
     }
-    val mode = shortcut.mode.name.lowercase()
+    val mode = shortcutMode!!.name.lowercase()
     if (exitCode != KotlinSymbolProcessing.ExitCode.OK) {
       inertShortcutResult = "$mode-not-compared: KSP exit $exitCode; ask $askMs ms"
       return exitCode
@@ -345,7 +360,7 @@ class Ksp2Step(
     val mismatchLine =
         "${KspInertShortcut.MISMATCH}|${invokingRule.fullyQualifiedName}|${comparison.mismatch}"
     inertShortcutResult = "$mode-mismatch: ${comparison.mismatch.take(300)}; $timing"
-    if (shortcut.mode == KspInertShortcut.Mode.VERIFY) {
+    if (shortcutMode == KspInertShortcut.Mode.VERIFY) {
       stdErr.println(mismatchLine)
       return KotlinSymbolProcessing.ExitCode.PROCESSING_ERROR
     }
@@ -376,6 +391,12 @@ class Ksp2Step(
       check(paramAndValue.size == 2)
       apOptions[paramAndValue[0]] = paramAndValue[1]
     }
+
+    apOptions.putAll(
+        kspOptions(
+            if (invokingRule.isSourceOnlyAbi) sourceOnlyAbiKspOptions else libraryKspOptions,
+        ),
+    )
 
     apOptions["com.facebook.buck.kotlin.ksp_generated_out_path"] = kotlinPluginGeneratedOutFullPath
     return apOptions
@@ -429,7 +450,17 @@ class Ksp2Step(
 
     private val LOG: Logger = Logger.get(Ksp2Step::class.java)
 
+    /** The toolchain's `option=value` pairs for this kind of step, as KSP options. */
+    @JvmStatic
+    fun kspOptions(options: List<String>): Map<String, String> = options.associate { option ->
+      val key = option.substringBefore('=')
+      check(key.isNotEmpty() && key.length < option.length) { "not `option=value`: $option" }
+      key to option.substring(key.length + 1)
+    }
+
     private const val PROCESSOR_OUTPUT_EXTRAS_KEY = "ksp2_processor_generated_files"
+
+    private const val INSIDE_RE_WORKER_ENV = "INSIDE_RE_WORKER"
 
     private const val CPU_EXTRAS_KEY = "ksp2_cpu"
 
@@ -473,8 +504,8 @@ class Ksp2Step(
      *
      * KSP2 needs jdkHome to resolve JDK types (java.lang.AutoCloseable, etc.) for JVM targets.
      * Android targets use android.jar instead and do not need jdkHome — returns null when
-     * javaBinary is absent so callers can skip setting jdkHome (KSP2 defaults to
-     * System.getProperty("java.home")).
+     * javaBinary is absent so callers can skip setting jdkHome. Without jdkHome, KSP2 resolves no
+     * JDK types: `KSPJvmConfig.Builder` leaves it null.
      *
      * Similar to compile_kotlin.py's _get_jdk_home() which uses jdk_locator, this invokes the java
      * binary with -XshowSettings:properties to discover java.home at action time. The java binary

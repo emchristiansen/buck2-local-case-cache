@@ -58,7 +58,7 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
-use crate::values::list::ListRef;
+use crate::values::list::StarlarkList;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::typing::TypeCompiled;
@@ -78,7 +78,7 @@ pub(crate) struct TypingCallable;
 
 #[starlark_value(type = "typing.Callable", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for TypingCallable {
-    fn documentation(&self) -> DocItem {
+    fn documentation(_this: &Self) -> DocItem {
         DocItem::Type(DocType {
             docs: DocString::from_docstring(
                 crate::docs::DocStringKind::Rust,
@@ -106,21 +106,21 @@ See also [`typing.Callable` in the Python documentation][1].
         })
     }
 
-    fn eval_type(&self) -> Option<Ty> {
+    fn eval_type(_this: &Self) -> Option<Ty> {
         Some(StarlarkCallable::<StarlarkCallableParamAny, Value<'static>>::starlark_type_repr())
     }
 
     fn at2(
-        &self,
+        _this: &Self,
         param_types: Value<'v>,
         ret: Value<'v>,
         heap: Heap<'v>,
         _private: Private,
     ) -> crate::Result<Value<'v>> {
-        let param_types = <&ListRef>::unpack_value_err(param_types)?;
+        let param_types = <StarlarkList>::unpack_value_err(param_types)?;
         let ret = TypeCompiled::new(ret, heap)?.as_ty().dupe();
         let param_types: Vec<Ty> = param_types
-            .iter()
+            .values()
             .map(|p| Ok(TypeCompiled::new(p, heap)?.as_ty().dupe()))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -165,8 +165,8 @@ pub(crate) struct TypingCallableAt2 {
 
 #[starlark_value(type = "typing.Callable")]
 impl<'v> StarlarkValue<'v> for TypingCallableAt2 {
-    fn eval_type(&self) -> Option<Ty> {
-        Some(Ty::basic(TyBasic::Callable(self.callable.dupe())))
+    fn eval_type(this: &Self) -> Option<Ty> {
+        Some(Ty::basic(TyBasic::Callable(this.callable.dupe())))
     }
 }
 
@@ -178,7 +178,13 @@ pub struct StarlarkCallable<
     'v,
     P: StarlarkCallableParamSpec = StarlarkCallableParamAny,
     R: StarlarkTypeExpr<'static> = Value<'static>,
->(pub Value<'v>, PhantomData<PhantomData<AtomicPtr<(P, R)>>>);
+>(
+    /// A callable. Only this module builds a `StarlarkCallable`, and only from a value it has
+    /// checked or from another `StarlarkCallable`, which is what lets one be turned into a
+    /// [`ValueOf`] without checking again.
+    Value<'v>,
+    PhantomData<PhantomData<AtomicPtr<(P, R)>>>,
+);
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Copy
     for StarlarkCallable<'v, P, R>
@@ -230,13 +236,26 @@ unsafe impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Trac
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkCallable<'v, P, R> {
-    /// Wrap the value.
-    pub fn unchecked_new(value: Value<'v>) -> Self {
+    /// Wrap a value that is callable.
+    fn unchecked_new(value: Value<'v>) -> Self {
         StarlarkCallable(value, PhantomData)
+    }
+
+    /// The value.
+    pub fn to_value(self) -> Value<'v> {
+        self.0
     }
 
     /// Erase parameter and return types.
     pub fn erase(self) -> StarlarkCallable<'v> {
+        self.with_signature()
+    }
+
+    /// The same callable under another signature. The signature is not looked at when a
+    /// value is read as a `typing.Callable`, so this checks nothing.
+    pub fn with_signature<P2: StarlarkCallableParamSpec, R2: StarlarkTypeExpr<'static>>(
+        self,
+    ) -> StarlarkCallable<'v, P2, R2> {
         StarlarkCallable::unchecked_new(self.0)
     }
 }
@@ -326,7 +345,8 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Freeze<'v>
 #[derive(Allocative)]
 #[allocative(bound = "")]
 pub struct StarlarkCallableChecked<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>(
-    pub Value<'v>,
+    /// A callable, as for [`StarlarkCallable`]: only the conversion below builds one.
+    Value<'v>,
     PhantomData<AtomicPtr<(P, R)>>,
 );
 
@@ -381,6 +401,11 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> AllocValue<
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
     StarlarkCallableChecked<'v, P, R>
 {
+    /// The value.
+    pub fn to_value(self) -> Value<'v> {
+        self.0
+    }
+
     /// Convert to [`StarlarkCallable`].
     pub fn to_unchecked(self) -> StarlarkCallable<'v, P, R> {
         StarlarkCallable::unchecked_new(self.0)

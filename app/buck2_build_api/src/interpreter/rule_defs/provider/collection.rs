@@ -21,7 +21,7 @@ use buck2_core::provider::label::ProvidersName;
 use buck2_error::internal_error;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::starlark_promise::StarlarkPromise;
-use buck2_interpreter::types::provider::callable::ValueAsProviderCallableLike;
+use buck2_interpreter::types::provider::callable::ProviderCallableLike;
 use display_container::fmt_container;
 use dupe::Dupe;
 use either::Either;
@@ -29,7 +29,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::pagable::SmallMapKeyDeserialize;
 use starlark::pagable::StarlarkDeserialize;
@@ -58,7 +57,7 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListRef;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 use starlark_map::Hashed;
@@ -67,7 +66,8 @@ use crate::actions::impls::json::SerializeOrFail;
 use crate::interpreter::rule_defs::provider::DefaultInfo;
 use crate::interpreter::rule_defs::provider::DefaultInfoCallable;
 use crate::interpreter::rule_defs::provider::FrozenBuiltinProviderLike;
-use crate::interpreter::rule_defs::provider::ValueAsProviderLike;
+use crate::interpreter::rule_defs::provider::ProviderLike;
+use crate::interpreter::rule_defs::provider::StarlarkProvider;
 
 fn format_provider_keys_for_error(keys: &[String]) -> String {
     format!(
@@ -98,12 +98,6 @@ enum ProviderCollectionError {
         "requested sub target named `{0}` of target `{1}` is not available. Available subtargets are: `{2:?}`"
     )]
     RequestedInvalidSubTarget(ProviderName, ConfiguredProvidersLabel, Vec<String>),
-    #[error(
-        "provider collection operation {0} parameter type must be a provider type \
-        but not and instance of provider (for example, `RunInfo` or user defined provider type), \
-        got `{1}`"
-    )]
-    AtTypeNotProvider(GetOp, &'static str),
     #[error(
         "provider collection does not have a key `{0}`, available keys are: {}",
         format_provider_keys_for_error(_1)
@@ -237,17 +231,6 @@ impl<'v> Serialize for ProviderCollection<'v> {
     }
 }
 
-/// Provider collection access operator.
-#[derive(derive_more::Display, Debug)]
-enum GetOp {
-    #[display("[]")]
-    At,
-    #[display("in")]
-    In,
-    #[display(".get")]
-    Get,
-}
-
 impl<'v> ProviderCollection<'v> {
     /// Create most of the collection but don't do final assembly, or validate DefaultInfo here.
     /// This is an internal detail
@@ -257,7 +240,7 @@ impl<'v> ProviderCollection<'v> {
         // Sometimes we might have a resolved promise here, in which case see through that
         value = StarlarkPromise::get_recursive(value);
 
-        let list = match ListRef::from_value(value) {
+        let list = match StarlarkList::from_value(value) {
             Some(v) => v,
             None => {
                 return Err(ProviderCollectionError::CollectionNotAList {
@@ -268,14 +251,14 @@ impl<'v> ProviderCollection<'v> {
         };
 
         let mut providers = BuckMutInsertionMap::with_capacity(list.len());
-        for value in list.iter() {
-            match ValueAsProviderLike::unpack_value(value)? {
+        for value in list.values() {
+            match <&dyn ProviderLike>::unpack_value_opt(value) {
                 Some(provider) => {
-                    if let Some(existing_value) = providers
-                        .insert(CollectionKey(provider.0.id().dupe()), Deferred::new(value))
+                    if let Some(existing_value) =
+                        providers.insert(CollectionKey(provider.id().dupe()), Deferred::new(value))
                     {
                         return Err(ProviderCollectionError::CollectionSpecifiedProviderTwice {
-                            provider_name: provider.0.id().name.clone(),
+                            provider_name: provider.id().name.clone(),
                             original_repr: existing_value.read()?.to_repr(),
                             new_repr: value.to_repr(),
                         }
@@ -347,33 +330,48 @@ impl<'v> ProviderCollection<'v> {
         Ok(ProviderCollection { providers })
     }
 
-    /// Common implementation of `[]`, `in`, and `.get`.
-    fn get_impl(
+    /// The provider that `callable` makes if the collection has one, otherwise the id of what
+    /// it makes: the common part of `[]`, `in`, and `.get`.
+    fn lookup(
         &self,
-        index: Value<'v>,
-        op: GetOp,
+        callable: &'v dyn ProviderCallableLike,
     ) -> buck2_error::Result<Either<Value<'v>, &'v ProviderId>> {
-        match index.as_provider_callable() {
-            Some(callable) => {
-                let provider_id = callable.id()?.as_ref();
-                match self.providers.get(provider_id) {
-                    Some(v) => Ok(Either::Left(v.read()?.to_value())),
-                    None => Ok(Either::Right(provider_id)),
-                }
-            }
-            None => Err(ProviderCollectionError::AtTypeNotProvider(op, index.get_type()).into()),
+        let provider_id = callable.id()?.as_ref();
+        match self.providers.get(provider_id) {
+            Some(v) => Ok(Either::Left(v.read()?.to_value())),
+            None => Ok(Either::Right(provider_id)),
         }
     }
 
-    /// `.get` function implementation.
+    /// `collection.get(callable)`.
     pub(crate) fn get(
         &self,
-        index: Value<'v>,
-    ) -> buck2_error::Result<NoneOr<ValueOf<'v, ValueAsProviderLike<'v>>>> {
-        match self.get_impl(index, GetOp::Get)? {
+        callable: &'v dyn ProviderCallableLike,
+    ) -> buck2_error::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
+        match self.lookup(callable)? {
             Either::Left(v) => Ok(NoneOr::Other(ValueOf::new_err(v)?)),
             Either::Right(_) => Ok(NoneOr::None),
         }
+    }
+
+    /// `collection[callable]`.
+    pub(crate) fn require(
+        &self,
+        callable: &'v dyn ProviderCallableLike,
+    ) -> buck2_error::Result<Value<'v>> {
+        match self.lookup(callable)? {
+            Either::Left(v) => Ok(v),
+            Either::Right(provider_id) => Err(ProviderCollectionError::AtNotFound(
+                provider_id.name.clone(),
+                self.providers.keys().map(|k| k.name.clone()).collect(),
+            )
+            .into()),
+        }
+    }
+
+    /// `callable in collection`.
+    pub(crate) fn has(&self, callable: &'v dyn ProviderCallableLike) -> buck2_error::Result<bool> {
+        Ok(self.lookup(callable)?.is_left())
     }
 }
 
@@ -402,40 +400,22 @@ impl ProviderCollection<'static> {
 fn provider_collection_methods(builder: &mut MethodsBuilder) {
     fn get<'v>(
         this: &ProviderCollection<'v>,
-        index: Value<'v>,
-    ) -> starlark::Result<NoneOr<ValueOf<'v, ValueAsProviderLike<'v>>>> {
+        index: &'v dyn ProviderCallableLike,
+    ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
         Ok(this.get(index)?)
     }
 }
 
-#[starlark_value(type = "ProviderCollection", frozen_vtable, alloc = by_hand)]
+#[starlark_value(type = "ProviderCollection", frozen_vtable, alloc = by_hand, methods = provider_collection_methods)]
 impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
-    fn at(&self, index: Value<'v>, _heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        match self.get_impl(index, GetOp::At)? {
-            Either::Left(v) => Ok(v),
-            Either::Right(provider_id) => Err(buck2_error::Error::from(
-                ProviderCollectionError::AtNotFound(
-                    provider_id.name.clone(),
-                    self.providers.keys().map(|k| k.name.clone()).collect(),
-                ),
-            )
-            .into()),
-        }
+    fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
+        Ok(this.require(index)?)
     }
 
-    fn is_in(&self, other: Value<'v>) -> starlark::Result<bool> {
-        Ok(self.get_impl(other, GetOp::In)?.is_left())
-    }
-
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(PROVIDER_COLLECTION_METHODS.methods())
+    fn is_in(this: &Self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
+        Ok(this.has(other)?)
     }
 }
-
-starlark::methods_static!(PROVIDER_COLLECTION_METHODS = provider_collection_methods);
 
 unsafe impl<'v> Trace<'v> for ProviderCollection<'v> {
     fn trace(&mut self, tracer: &Tracer<'v>) {
@@ -559,13 +539,6 @@ impl FrozenProviderCollectionValue {
         self.as_ref().add_heap_ref(heap)
     }
 
-    pub fn add_frozen_heap_ref<'v>(
-        &self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.as_ref().add_frozen_heap_ref(heap)
-    }
-
     pub fn lookup_inner<'f>(
         &'f self,
         label: &ConfiguredProvidersLabel,
@@ -626,20 +599,13 @@ impl<'f> FrozenProviderCollectionValueRef<'f> {
         self.inner.add_to_heap(heap)
     }
 
-    pub fn add_frozen_heap_ref<'v>(
-        self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.inner.add_to_frozen_heap(heap)
-    }
-
     pub fn lookup_inner(
         self,
         label: &ConfiguredProvidersLabel,
     ) -> buck2_error::Result<FrozenProviderCollectionValueRef<'f>> {
         match label.name() {
             ProvidersName::Default => buck2_error::Ok(self),
-            ProvidersName::NonDefault(flavor) => match flavor.as_ref() {
+            ProvidersName::NonDefault(non_default) => match non_default.as_ref() {
                 NonDefaultProvidersName::Named(provider_names) => {
                     let inner = self.inner.try_map::<FrozenValueTyped<
                         'static,
@@ -688,7 +654,7 @@ impl<'f> FrozenProviderCollectionValueRef<'f> {
 }
 
 pub mod tester {
-    use buck2_interpreter::types::provider::callable::ValueAsProviderCallableLike;
+    use buck2_interpreter::types::provider::callable::ProviderCallableLike;
     use dupe::Dupe;
     use starlark::environment::GlobalsBuilder;
     use starlark::values::Heap;
@@ -736,14 +702,9 @@ pub mod tester {
 
         fn contains_provider<'v>(
             collection: Value<'v>,
-            provider: Value<'v>,
+            provider: &'v dyn ProviderCallableLike,
         ) -> starlark::Result<bool> {
-            let id = provider
-                .as_provider_callable()
-                .unwrap()
-                .id()
-                .unwrap()
-                .dupe();
+            let id = provider.id().unwrap().dupe();
 
             assert!(collection.is_frozen(), "a frozen value");
             let res = collection
@@ -778,8 +739,6 @@ pub mod tester {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    ProviderCollection<'static> as ProviderCollection
-)]
-pub(crate) fn register_provider_collection(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_provider_collection(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<ProviderCollection>();
+}

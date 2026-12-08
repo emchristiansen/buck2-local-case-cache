@@ -20,7 +20,15 @@ load(
     "@prelude//rust:dep_context.bzl",
     "DepCollectionContext",  # @unused Used as a type
 )
-load("@prelude//rust:link_info.bzl", "RustLinkInfo", "RustProcMacroMarker", "attr_crate", "get_available_proc_macros", "resolve_listed_deps")
+load(
+    "@prelude//rust:link_info.bzl",
+    "RustLinkInfo",
+    "RustProcMacroArchInfo",
+    "RustProcMacroMarker",
+    "attr_crate",
+    "get_available_proc_macros",
+    "resolve_listed_deps",
+)
 
 RustAnalyzerInfo = provider(
     fields = {
@@ -35,7 +43,8 @@ RustAnalyzerInfo = provider(
         "env": dict[str, cmd_args | str | ResolvedStringWithMacros],
         "features": list[str],
         # The list of rust deps needed for RustAnalyzer to function. Namely, this excludes things like
-        # exec deps used as inputs to genrules and other non-rust dependencies.
+        # exec deps used as inputs to genrules and other non-rust dependencies. Proc macro deps are
+        # their aliases, which only carry `RustProcMacroMarker`, and `available_proc_macros` follow.
         "rust_deps": list[Dependency],
         "rustc_flags": cmd_args,
         "target_kind": RustAnalyzerTargetKind,
@@ -68,14 +77,19 @@ def _compute_rust_deps(ctx: AnalysisContext, dep_ctx: DepCollectionContext) -> l
         panic_runtime = dep_ctx.panic_runtime,
     )
 
-    first_order_deps = [dep.dep for dep in resolve_listed_deps(ctx, dep_ctx) if RustLinkInfo in dep.dep or RustProcMacroMarker in dep.dep]
+    first_order_deps = [
+        dep.dep for dep in resolve_listed_deps(ctx, dep_ctx) if (RustLinkInfo in dep.dep and RustAnalyzerInfo in dep.dep) or RustProcMacroMarker in dep.dep
+    ]
 
-    return first_order_deps + get_available_proc_macros(ctx).values()
+    return first_order_deps + [dep for dep in get_available_proc_macros(ctx).values() if RustAnalyzerInfo in dep]
 
 def _compute_transitive_target_set(ctx: AnalysisContext, first_order_deps: list[Dependency]) -> set[ConfiguredTargetLabel]:
     transitive_targets = set([ctx.label.configured_target()])
     for dep in first_order_deps:
         if RustProcMacroMarker in dep:
+            continue
+        # Dual-arch proc-macro aggregates carry arch info, not analyzer info.
+        if RustProcMacroArchInfo in dep:
             continue
         target_sets = dep[RustAnalyzerInfo].transitive_target_set
         for target_set in target_sets:
@@ -99,7 +113,7 @@ def rust_analyzer_provider(ctx: AnalysisContext, compile_ctx: CompileContext, de
     toolchain_info = compile_ctx.toolchain_info
     rust_deps = _compute_rust_deps(ctx, compile_ctx.dep_ctx)
     return RustAnalyzerInfo(
-        available_proc_macros = get_available_proc_macros(ctx).values(),
+        available_proc_macros = [dep for dep in get_available_proc_macros(ctx).values() if RustAnalyzerInfo in dep],
         crate = attr_crate(ctx),
         crate_root = crate_root(ctx, default_roots),
         edition = ctx.attrs.edition or toolchain_info.default_edition,

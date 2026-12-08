@@ -45,13 +45,36 @@ struct Gen {
 /// a type parameter `T`; which trait bounds it depends on the dispatch.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Dispatch {
-    /// A `StarlarkType` method with a receiver: `T` is the representation, the entry builds the
-    /// receiver with `T::with_type` and calls the method on `T::Type`.
-    ViaRepresentation,
     /// A `StarlarkType` function without a receiver: `T` is the type itself.
     OnType,
     /// A `StarlarkValue` method: `T` is the representation and the method is called on it.
     OnRepresentation,
+    /// A `StarlarkType` function whose first parameter is the type's `Get`: `T` is the
+    /// representation, the entry makes the `Get` with `T::get_typed` and calls the function on
+    /// `T::Type`.
+    ViaGet,
+}
+
+/// `ty` is spelled `Self::Get`.
+pub(crate) fn is_self_get(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Path(path) => {
+            path.qself.is_none()
+                && path.path.segments.len() == 2
+                && path.path.segments[0].ident == "Self"
+                && path.path.segments[1].ident == "Get"
+        }
+        _ => false,
+    }
+}
+
+/// The parameter is the receiver of a method: `&self` of a `StarlarkValue` method, or a first
+/// parameter of type `Self::Get` of a `StarlarkType` method.
+fn is_receiver(param: &FnArg) -> bool {
+    match param {
+        FnArg::Receiver(_) => true,
+        FnArg::Typed(p) => is_self_get(&p.ty),
+    }
 }
 
 struct VTableEntry {
@@ -131,11 +154,10 @@ impl Gen {
 
     /// Parse `StarlarkValue` method parameter into vtable `fn` parameters and unpack exprs.
     fn vtable_entry_param(&self, span: Span, param: &FnArg) -> syn::Result<Vec<VTableFnParam>> {
-        match param {
-            // The receiver arrives twice: as the payload pointer, which is what a type with one
-            // representation needs, and as the `Value`, which a view needs to carry. Lifetimes
-            // are erased like every other parameter's.
-            FnArg::Receiver(_) => Ok(vec![
+        if let FnArg::Receiver(_) = param {
+            // A method of the representation is called on the payload. The `Value` comes along
+            // for its lifetime, which the result of such a method may borrow for.
+            return Ok(vec![
                 VTableFnParam {
                     span,
                     name: syn::parse_quote_spanned! {span=>
@@ -160,7 +182,26 @@ impl Gen {
                         ValueTyped::<T>::new_unchecked(std::mem::transmute::<Value<'_>, Value<'_>>(this))
                     },
                 },
-            ]),
+            ]);
+        }
+        if is_receiver(param) {
+            // The type's `Get` is made from the `Value`. Lifetimes are erased like every other
+            // parameter's.
+            return Ok(vec![VTableFnParam {
+                span,
+                name: syn::parse_quote_spanned! {span=>
+                    this
+                },
+                ty: syn::parse_quote_spanned! {span=>
+                    Value<'v>
+                },
+                unpack: syn::parse_quote_spanned! {span=>
+                    ValueTyped::<T>::new_unchecked(std::mem::transmute::<Value<'_>, Value<'_>>(this))
+                },
+            }]);
+        }
+        match param {
+            FnArg::Receiver(_) => unreachable!("handled above"),
             FnArg::Typed(p) => {
                 let name: &Ident = match &*p.pat {
                     Pat::Ident(p) => &p.ident,
@@ -231,18 +272,36 @@ impl Gen {
                     },
                 )
             }
-            Dispatch::ViaRepresentation => {
-                let [payload, value, args @ ..] = field_init_args.as_slice() else {
+            Dispatch::ViaGet => {
+                let [value, args @ ..] = field_init_args.as_slice() else {
                     unreachable!("a method with a receiver has a receiver");
                 };
-                (
-                    quote! { StarlarkValue<'v2> },
+                // `repr` and `str` of a type that writes neither are the `Display` of the
+                // representation, which the entry names statically. The trait's default has
+                // only the `Get` and reaches that `Display` through the value's vtable, which
+                // measured 18 more instructions on `"%s-%s" % (1, "x")`.
+                let call: syn::Expr = if fn_name == "collect_repr" || fn_name == "collect_str" {
+                    let str_first = (fn_name == "collect_str").then(|| {
+                        quote_spanned! {method.sig.span()=>
+                            if <T::Type as StarlarkType<'v2>>::HAS_collect_str {
+                                <T::Type as StarlarkType<'v2>>::collect_str(T::get_typed(#value), #(#args),*)
+                            } else
+                        }
+                    });
                     syn::parse_quote_spanned! {method.sig.span()=>
-                        T::with_type_at(#payload, #value, |receiver| {
-                            <T::Type as StarlarkType<'v2>>::#fn_name(receiver, #(#args),*)
-                        })
-                    },
-                )
+                        #str_first if <T::Type as StarlarkType<'v2>>::HAS_collect_repr {
+                            <T::Type as StarlarkType<'v2>>::collect_repr(T::get_typed(#value), #(#args),*)
+                        } else {
+                            let payload: &T = #value.as_ref();
+                            std::fmt::Write::write_fmt(#(#args),*, format_args!("{}", payload)).unwrap()
+                        }
+                    }
+                } else {
+                    syn::parse_quote_spanned! {method.sig.span()=>
+                        <T::Type as StarlarkType<'v2>>::#fn_name(T::get_typed(#value), #(#args),*)
+                    }
+                };
+                (quote! { StarlarkValue<'v2> }, call)
             }
         };
         let init = syn::parse_quote_spanned! {method.sig.span()=>
@@ -311,7 +370,7 @@ impl Gen {
         }
 
         let dispatch = match m.sig.inputs.first() {
-            Some(FnArg::Receiver(_)) => Dispatch::ViaRepresentation,
+            Some(param) if is_receiver(param) => Dispatch::ViaGet,
             _ => Dispatch::OnType,
         };
         Ok(Some(self.vtable_entry(m, dispatch)?))
@@ -331,7 +390,7 @@ impl Gen {
         for item in &mut trait_item.items {
             match item {
                 TraitItem::Fn(m) => {
-                    let has_receiver = matches!(m.sig.inputs.first(), Some(FnArg::Receiver(_)));
+                    let has_receiver = m.sig.inputs.first().is_some_and(is_receiver);
                     if let Some(entry) = self.process_starlark_value_vtable_fn(m)? {
                         let VTableEntry {
                             field,
@@ -377,14 +436,25 @@ impl Gen {
         }
         trait_item.items.extend(extra_items);
 
+        // The type's table of methods and attributes. It is data, not an entry to call: a
+        // lookup reads the pointer and probes the table.
+        ty_fields.push(Self::parse_named_field(quote! {
+            pub(crate) members: Option<crate::environment::MemberTableRef>
+        })?);
+        ty_inits.push(syn::parse_quote! { members: T::MEMBERS });
+        ty_uninits.push(syn::parse_quote! { members: None });
+
         // The `StarlarkValue` methods with vtable entries all the same; `StarlarkValue` says why
         // each is not a `StarlarkType` method.
         let representation_methods: [TraitItemFn; 2] = [
             syn::parse_quote! {
-                fn provide(&'v self, demand: &mut Demand<'_, 'v>);
+                fn type_matches_value(&self, value: Value<'v>, private: Private) -> bool;
             },
             syn::parse_quote! {
-                fn type_matches_value(&self, value: Value<'v>, private: Private) -> bool;
+                fn as_type_compiled_dyn(
+                    &'v self,
+                    private: Private,
+                ) -> Option<&'v dyn TypeCompiledDyn>;
             },
         ];
         for method in &representation_methods {
@@ -397,6 +467,18 @@ impl Gen {
             value_inits.push(init);
             value_uninits.push(init_for_uninitialized);
         }
+
+        // The memberships of the type in predicate types, for this representation. They are
+        // data, not an entry to call: `predicate_handle` reads them.
+        value_fields.push(Self::parse_named_field(quote! {
+            pub(crate) memberships: &'static [Membership<AnyRepresentation>]
+        })?);
+        value_inits.push(syn::parse_quote! {
+            memberships: Membership::in_vtable(<T::Type as Memberships<'v, T>>::MEMBERSHIPS)
+        });
+        value_uninits.push(syn::parse_quote! {
+            memberships: &[]
+        });
 
         Ok(quote_spanned! {
             self.trait_item.span() =>

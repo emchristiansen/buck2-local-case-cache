@@ -126,23 +126,26 @@ load(
 )
 load(
     ":link_info.bzl",
+    "CrateArtifactsProjection",  # @unused Used as a type
     "RustArtifact",
+    "RustCrateDeps",  # @unused Used as a type
     "RustCxxLinkGroupInfo",  # @unused Used as a type
-    "RustDependency",
+    "RustGraph",  # @unused Used as a type
     "RustProcMacroArchInfo",
     "RustProcMacroInfo",
-    "TransitiveDeps",
     "attr_crate",
     "attr_simple_crate_for_filenames",
+    "crate_artifacts_projection",
+    "crate_deps",
+    "crate_metadata",
     "executable_shared_lib_arguments_from_shared_library_info",
     "get_available_proc_macros",
-    "inherited_external_debug_info",
-    "inherited_merged_link_infos",
+    "graph_crates",
+    "inherited_rust_external_debug_info",
     "inherited_shared_libs",
     "normalize_crate",
-    "resolve_deps",
-    "resolve_rust_deps",
     "strategy_info",
+    "strategy_info_link_strategy",
 )
 load(
     ":outputs.bzl",
@@ -156,8 +159,6 @@ load(":resources.bzl", "rust_attr_resources")
 load(":rust_toolchain.bzl", "PanicRuntime", "RustToolchainInfo")
 load(
     ":sources.bzl",
-    "RustSources",
-    "RustSourcesTSet",
     "repository_sources",
     "source_package_prefix",
 )
@@ -180,7 +181,7 @@ def generate_rustdoc(
     common_args = _compute_common_args(
         ctx = ctx,
         compile_ctx = compile_ctx,
-        dep_ctx = compile_ctx.dep_ctx,
+        crate_deps = compile_ctx.crate_deps,
         # to make sure we get the rmeta's generated for the crate dependencies,
         # rather than full .rlibs
         emit = Emit("metadata-fast"),
@@ -293,7 +294,7 @@ def generate_rustdoc_coverage(
     common_args = _compute_common_args(
         ctx = ctx,
         compile_ctx = compile_ctx,
-        dep_ctx = compile_ctx.dep_ctx,
+        crate_deps = compile_ctx.crate_deps,
         # to make sure we get the rmeta's generated for the crate dependencies,
         # rather than full .rlibs
         emit = Emit("metadata-fast"),
@@ -393,11 +394,10 @@ def generate_rustdoc_test(
         panic_runtime = compile_ctx.dep_ctx.panic_runtime,
         linker_deps = compile_ctx.dep_ctx.linker_deps,
     )
-    transitive_srcs = ctx.actions.tset(
-        RustSourcesTSet,
-        value = compile_ctx.symlinked_srcs,
-        children = [d.dep[RustSources].tset for d in resolve_deps(ctx, doc_dep_ctx) if RustSources in d.dep],
-    )
+    if ctx.attrs.doc_deps or ctx.attrs.doc_named_deps:
+        doc_crate_deps = crate_deps(ctx, doc_dep_ctx)
+    else:
+        doc_crate_deps = compile_ctx.crate_deps
 
     resources = create_resource_db(
         ctx = ctx,
@@ -436,7 +436,7 @@ def generate_rustdoc_test(
     common_args = _compute_common_args(
         ctx = ctx,
         compile_ctx = compile_ctx,
-        dep_ctx = doc_dep_ctx,
+        crate_deps = doc_crate_deps,
         emit = Emit("link"),
         params = params,
         default_roots = default_roots,
@@ -464,11 +464,11 @@ def generate_rustdoc_test(
                         ctx,
                         compile_ctx.cxx_toolchain_info.pic_behavior,
                         link_infos,
-                        deps = inherited_merged_link_infos(ctx, doc_dep_ctx),
+                        deps = doc_crate_deps.merged_link_infos,
                         preferred_linkage = Linkage("static"),
                     )
                 ]
-                + inherited_merged_link_infos(ctx, doc_dep_ctx),
+                + doc_crate_deps.merged_link_infos,
                 params.dep_link_strategy,
                 prefer_stripped = False,
                 transformation_spec_context = None,
@@ -538,7 +538,6 @@ def generate_rustdoc_test(
             delimiter = "",
         ),
         hidden = [
-            transitive_srcs.project_as_args("artifacts"),
             link_args_output.hidden,
             executable_args.runtime_files,
         ],
@@ -673,7 +672,7 @@ def miri_command(
     common_args = _compute_common_args(
         ctx = ctx,
         compile_ctx = compile_ctx,
-        dep_ctx = compile_ctx.dep_ctx,
+        crate_deps = compile_ctx.crate_deps,
         emit = Emit("miri"),
         params = params,
         default_roots = default_roots,
@@ -747,7 +746,7 @@ def miri_command(
     # runs from the program tail: in the driver prefix Miri/rustc would
     # consume the flag instead of libtest.
     program_args = []
-    if is_test and toolchain_info.panic_runtime == PanicRuntime("abort"):
+    if is_test and toolchain_info.panic_runtime in [PanicRuntime("abort"), PanicRuntime("immediate-abort")]:
         program_args = ["--force-run-in-process"]
 
     wrapped_command = _long_command(
@@ -804,7 +803,7 @@ def rust_compile(
     common_args = _compute_common_args(
         ctx = ctx,
         compile_ctx = compile_ctx,
-        dep_ctx = compile_ctx.dep_ctx,
+        crate_deps = compile_ctx.crate_deps,
         emit = emit,
         params = params,
         default_roots = default_roots,
@@ -998,7 +997,7 @@ def rust_compile(
         if has_split_debug:
             inherited_debug_info = inherited_external_debug_info(
                 ctx = ctx,
-                dep_ctx = compile_ctx.dep_ctx,
+                compile_ctx = compile_ctx,
                 dep_link_strategy = params.dep_link_strategy,
             )
             external_debug_infos = project_artifacts(ctx.actions, inherited_debug_info)
@@ -1114,14 +1113,6 @@ def rust_compile(
         else:
             filtered_output = emit_op.output
 
-        singleton_tset = ctx.actions.tset(
-            TransitiveDeps,
-            value = RustArtifact(
-                artifact = filtered_output,
-                crate = attr_crate(ctx),
-            ),
-        )
-
         # FIXME(JakobDegen): What's going on with stripped objects in binaries? What is this what cxx does?
         if emit in [Emit("rlib"), Emit("link")]:
             stripped_output = strip_debug_info(
@@ -1161,7 +1152,6 @@ def rust_compile(
                 dwp_output = None
             product = RustcLinkedOutput(
                 output = filtered_output,
-                singleton_tset = singleton_tset,
                 stripped_output = stripped_output,
                 import_library = import_library,
                 pdb = pdb_artifact,
@@ -1170,7 +1160,6 @@ def rust_compile(
         else:
             product = RustcUnlinkedOutput(
                 output = filtered_output,
-                singleton_tset = singleton_tset,
                 stripped_output = stripped_output,
             )
 
@@ -1187,10 +1176,10 @@ def rust_compile(
     )
 
 # --extern <crate>=<path> for direct dependencies
-# -Ldependency=<dir> for transitive dependencies
+# -Ldependency=<dir> for all dependencies, direct and transitive
 # For native dependencies, we use -Clink-arg=@argsfile
 #
-# Second element of returned tuple is an @argsfile containing the -Ldependency=<dir> for transitive dependencies.
+# Second element of returned tuple is an @argsfile containing the -Ldependency=<dir> flags.
 # It is separate from the first element because some commands (e.g., rustc) do NOT support nested @argsfiles.
 #
 # Third element of returned tuple is a mapping from crate names back to target
@@ -1207,19 +1196,36 @@ def dependency_args(
     internal_tools_info: RustInternalToolsInfo,
     transitive_dependency_dirs: set[Artifact],
     toolchain_info: RustToolchainInfo,
-    deps: list[RustDependency],
+    crate_deps: RustCrateDeps,
     subdir: str,
     dep_link_strategy: LinkStrategy,
     dep_metadata_kind: MetadataKind,
-    is_rustdoc_test: bool,
     arch: str | None = None,
     cwd: Artifact | None = None,
+    # Whether the dependencies' sources are inputs along with their artifacts. Compiles need
+    # that (https://github.com/rust-lang/rust/issues/153898). Without it, every artifact is
+    # an input of its own, which only suits a small graph.
+    sources: bool = True,
 ) -> (cmd_args, cmd_args, list[(CrateName, Label)]):
-    args = cmd_args()
-    transitive_deps = []
+    projection = crate_artifacts_projection(toolchain_info, dep_link_strategy, dep_metadata_kind)
+    if sources:
+        args = cmd_args(hidden = crate_deps.graph.project_as_args(projection.args))
+    else:
+        rust_dep_link_strategy = strategy_info_link_strategy(toolchain_info, dep_link_strategy)
+        args = cmd_args(hidden = [crate.outputs[rust_dep_link_strategy].get(dep_metadata_kind) or [] for crate in graph_crates(crate_deps.graph)])
     crate_targets = []
     available_proc_macros = get_available_proc_macros(ctx)
-    for dep in deps:
+
+    # Scalar compiles (no arch-split toolchain) can still meet dual-arch
+    # proc-macro deps in single-arch final-arch configurations. Those
+    # compiles run on the execution host, so pick the variant matching the
+    # execution platform's cpu.
+    scalar_arch = arch
+    if scalar_arch == None:
+        exec_os_type = getattr(ctx.attrs, "_exec_os_type", None)
+        if exec_os_type != None:
+            scalar_arch = exec_os_type[OsLookup].cpu
+    for dep in crate_deps.direct:
         if dep.name:
             crate = CrateName(
                 simple = normalize_crate(dep.name),
@@ -1229,16 +1235,20 @@ def dependency_args(
             crate = dep.info.crate
 
         if isinstance(dep.info, RustProcMacroArchInfo):
-            asserts.true(arch != None)
-            variant = dep.info.arch_variants[arch]
-            artifact = variant.dylib
-            singleton_tset = variant.singleton_tset
-            transitive_artifacts = None
+            if scalar_arch == None or scalar_arch not in dep.info.arch_variants:
+                fail(
+                    "dependency `{}` resolved to dual-arch proc-macro variants {}, but this compile's execution platform has no matching arch variant (execution cpu `{}`)".format(
+                        dep.dep.label,
+                        dep.info.arch_variants.keys(),
+                        scalar_arch or "unknown",
+                    ),
+                )
+            artifact = dep.info.arch_variants[scalar_arch].dylib
+            split_metadata = None
         elif isinstance(dep.info, RustProcMacroInfo):
             asserts.false(arch)
             artifact = dep.info.dylib
-            singleton_tset = dep.info.singleton_tset
-            transitive_artifacts = None
+            split_metadata = None
         else:
             strategy = strategy_info(toolchain_info, dep.info, dep_link_strategy)
 
@@ -1254,33 +1264,51 @@ def dependency_args(
                         dep.dep.label, dep_metadata_kind.value, toolchain_info.rustc_target_triple or "unknown"
                     )
                 )
-            singleton_tset = strategy.singleton_tset[dep_metadata_kind]
-            transitive_artifacts = strategy.transitive_deps[dep_metadata_kind]
-
-            for label in strategy.transitive_proc_macro_deps:
-                proc_macro = available_proc_macros[label]
-                if arch == None:
-                    transitive_deps.append(proc_macro[RustProcMacroInfo].singleton_tset)
-                else:
-                    arch_info = proc_macro.get(RustProcMacroArchInfo)
-                    transitive_deps.append(arch_info.arch_variants[arch].singleton_tset)
+            split_metadata = (strategy.split_metadata or {}).get(dep_metadata_kind)
 
         args.add(extern_arg(dep.flags, crate, artifact))
+        if split_metadata:
+            args.add(extern_arg(dep.flags, crate, split_metadata))
         crate_targets.append((crate, dep.dep.label))
 
-        # Because deps of this *target* can also be transitive deps of this
-        # compiler invocation, pass the artifact (under its original crate name)
-        # through `-L` unconditionally for doc tests.
-        if is_rustdoc_test:
-            transitive_deps.append(singleton_tset)
-
-        # Unwanted transitive_deps have already been excluded
-        if transitive_artifacts != None:
-            transitive_deps.append(transitive_artifacts)
+    # The `-L` path has everything in `crate_deps`, the direct dependencies too. `--extern` is all
+    # that the crate itself needs to find those. Its doctests reach them through the crate though,
+    # that is as transitive dependencies of their own compile, which are found on the `-L` path
+    # (under their original crate names).
+    proc_macros = []
+    for label in crate_deps.proc_macro_deps:
+        proc_macro = available_proc_macros[label]
+        if arch == None:
+            scalar_info = proc_macro.get(RustProcMacroInfo)
+            if scalar_info != None:
+                proc_macros.append(RustArtifact(artifact = scalar_info.dylib, crate = scalar_info.crate))
+            else:
+                arch_info = proc_macro.get(RustProcMacroArchInfo)
+                if arch_info == None or scalar_arch == None or scalar_arch not in arch_info.arch_variants:
+                    fail(
+                        "transitive proc-macro dependency `{}` resolved to dual-arch proc-macro variants {}, but this compile's execution platform has no matching arch variant (execution cpu `{}`)".format(
+                            label,
+                            arch_info.arch_variants.keys() if arch_info != None else [],
+                            scalar_arch or "unknown",
+                        ),
+                    )
+                proc_macros.append(RustArtifact(artifact = arch_info.arch_variants[scalar_arch].dylib, crate = arch_info.crate))
+        else:
+            arch_info = proc_macro.get(RustProcMacroArchInfo)
+            proc_macros.append(RustArtifact(artifact = arch_info.arch_variants[arch].dylib, crate = arch_info.crate))
 
     prefix = "{}-{}-deps{}".format(subdir, arch, dep_metadata_kind.value)
-    transitive_deps = ctx.actions.tset(TransitiveDeps, children = transitive_deps)
-    argsfile = symlinked_dirs(ctx, internal_tools_info, transitive_dependency_dirs, prefix, transitive_deps, cwd)
+    argsfile = symlinked_dirs(
+        ctx,
+        internal_tools_info,
+        transitive_dependency_dirs,
+        prefix,
+        crate_deps.graph,
+        projection,
+        proc_macros,
+        arch,
+        cwd,
+    )
 
     return (args, argsfile, crate_targets)
 
@@ -1289,21 +1317,27 @@ def symlinked_dirs(
     internal_tools_info: RustInternalToolsInfo,
     transitive_dependency_dirs: set,
     prefix: str,
-    transitive_deps: TransitiveDeps,
+    # The caller has to make the artifacts of these crates inputs of whatever uses the result.
+    crates: RustGraph,
+    # Which of the crates' artifacts.
+    projection: CrateArtifactsProjection,
+    proc_macros: list[RustArtifact],
+    arch: str | None,
     cwd: Artifact | None,
 ) -> cmd_args:
     name = "{}-symlinked_dirs".format(prefix)
 
     transitive_dependency_dir = ctx.actions.declare_output(name, dir = True, has_content_based_path = False)
 
-    artifacts = transitive_deps.project_as_json("artifacts")
-
     # Pass the list of rlibs to transitive_dependency_symlinks.py through a file
     # because there can be a lot of them. This avoids running out of command
     # line length, particularly on Windows.
     artifacts_json = ctx.actions.write_json(
         "{}-symlinked_dirs.json".format(prefix),
-        artifacts,
+        {
+            "crates": crates.project_as_json(projection.json),
+            "proc_macros": [(proc_macro.artifact, proc_macro.crate.dynamic) for proc_macro in proc_macros],
+        },
         pretty = True,
         has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
     )
@@ -1318,7 +1352,10 @@ def symlinked_dirs(
             # Don't take a dependency on all the artifacts in here, just the dynamic names; the
             # rmetas/rlibs we only want to create symlinks to, so there's no need for them to
             # actually be available
-            hidden = transitive_deps.project_as_args("dynamic_name_args"),
+            hidden = [
+                crates.project_as_args("dynamic_names"),
+                [proc_macro.crate.dynamic for proc_macro in proc_macros if proc_macro.crate.dynamic],
+            ],
         ),
     ]
 
@@ -1334,7 +1371,7 @@ def symlinked_dirs(
     ctx.actions.run(
         arguments,
         category = "deps",
-        identifier = "{}-{}".format(prefix, len(transitive_dependency_dirs)),
+        identifier = str(len(transitive_dependency_dirs)) if arch == None else "{}-{}".format(arch, len(transitive_dependency_dirs)),
     )
 
     transitive_dependency_dirs.add(transitive_dependency_dir)
@@ -1343,7 +1380,7 @@ def symlinked_dirs(
         # Reference the directory Artifact (not the dirs file), so all of its children are included.
         transitive_dependency_dir,
         format = "@{}/dirs",
-        hidden = transitive_deps.project_as_args("artifacts_args"),
+        hidden = [proc_macro.artifact for proc_macro in proc_macros],
     )
 
 def _lintify(flag: str, clippy: bool, lints: list[str | ResolvedStringWithMacros]) -> cmd_args:
@@ -1391,6 +1428,16 @@ def _check_restricted_rustc_flags(flags: list[str | ResolvedStringWithMacros | A
                         + "If you have a legitimate need, set `uses_restricted_rustc_flags = True` on your target.",
                     )
 
+def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact], i: int) -> str | None:
+    flag = str(flags[i]).strip('"')
+    if flag in ("-C", "--codegen"):
+        return str(flags[i + 1]).strip('"') if i + 1 < len(flags) else None
+    if flag.startswith("--codegen="):
+        return flag.removeprefix("--codegen=")
+    if flag.startswith("-C"):
+        return flag.removeprefix("-C")
+    return None
+
 def _rustc_flags(flags: list[str | ResolvedStringWithMacros | Artifact], toolchain_info: RustToolchainInfo) -> list[str | ResolvedStringWithMacros | Artifact]:
     # Rustc's "-g" flag is documented as being exactly equivalent to
     # "-Cdebuginfo=2". Rustdoc supports the latter, it just doesn't have the
@@ -1399,44 +1446,52 @@ def _rustc_flags(flags: list[str | ResolvedStringWithMacros | Artifact], toolcha
         flag = str(flag).strip('"')
         if flag == "-g":
             flags[i] = "-Cdebuginfo=2"
+        option = _codegen_option(flags, i)
+        if option == None:
+            continue
         if toolchain_info.advanced_unstable_linking:
             # The extraction drops rustc's linker argv apart from its synthesized
             # inputs, so flags injected via `-Clink-arg` would be silently lost.
             # `uses_restricted_rustc_flags` does not exempt this: unlike the flags
             # that attribute normally guards, these would not merely be
             # unsupported, they would silently not happen.
-            if "-Clink-arg" in flag or (flag == "-C" and i + 1 < len(flags) and str(flags[i + 1]).strip('"').startswith("link-arg")):
+            if option.startswith("link-arg"):
                 fail("flags passed via `-Clink-arg` are dropped when linking through cxx; use the target's or toolchain's `linker_flags` instead")
 
             # Additional flags that rustc only forwards to the linker
-            if "-Cstrip" in flag or (flag == "-C" and i + 1 < len(flags) and str(flags[i + 1]).strip('"').startswith("strip")):
+            if option.startswith("strip"):
                 fail("`-Cstrip` has no effect when linking through cxx; use the `symbols` strip_mode, or `-Wl,--strip-all`/`-Wl,-S` in `linker_flags`, instead")
-            if "-Crpath" in flag or (flag == "-C" and i + 1 < len(flags) and str(flags[i + 1]).strip('"').startswith("rpath")):
+            if option.startswith("rpath"):
                 fail("`-Crpath` has no effect when linking through cxx; pass `-Wl,-rpath,...` in `linker_flags` instead")
-            if "-Clink-dead-code" in flag or (flag == "-C" and i + 1 < len(flags) and str(flags[i + 1]).strip('"').startswith("link-dead-code")):
+            if option.startswith("link-dead-code"):
                 fail("`-Clink-dead-code` has no effect when linking through cxx; pass `-Wl,--no-gc-sections` in `linker_flags` instead")
 
-        if toolchain_info.explicit_sysroot_deps:
+        if toolchain_info.explicit_sysroot_deps and option.startswith("link-self-contained"):
             # `-Clink-self-contained` selects linker inputs bundled in the
             # sysroot, and explicit sysroot deps point rustc at an empty one,
             # so everything it can enable is a dangling reference. Only the
             # subtractive forms make sense (the toolchain itself uses them to
             # keep rustc from consulting the empty sysroot).
-            value = None
-            if flag.startswith("-Clink-self-contained"):
-                value = flag.removeprefix("-Clink-self-contained").removeprefix("=")
-            elif flag == "-C" and i + 1 < len(flags):
-                next_flag = str(flags[i + 1]).strip('"')
-                if next_flag.startswith("link-self-contained"):
-                    value = next_flag.removeprefix("link-self-contained").removeprefix("=")
-            if value != None:
-                for part in value.split(","):
-                    if part == "" or part in ("y", "yes", "on", "true") or part.startswith("+"):
-                        fail(
-                            "`-Clink-self-contained` cannot enable bundled linker inputs: explicit sysroot deps leave the sysroot empty, so there is nothing there to link"
-                        )
+            value = option.removeprefix("link-self-contained").removeprefix("=")
+            for part in value.split(","):
+                if part == "" or part in ("y", "yes", "on", "true") or part.startswith("+"):
+                    fail(
+                        "`-Clink-self-contained` cannot enable bundled linker inputs: explicit sysroot deps leave the sysroot empty, so there is nothing there to link"
+                    )
 
     return flags
+
+def _panic_flags(toolchain_info: RustToolchainInfo) -> list[str]:
+    # `-Zpanic-abort-tests` makes the test harness work despite the abort
+    # runtime. Without nightly features it can't be passed; test targets
+    # will be rejected by rustc.
+    if toolchain_info.panic_runtime == PanicRuntime("abort"):
+        return ["-Cpanic=abort"] + (["-Zpanic-abort-tests=yes"] if toolchain_info.nightly_features else [])
+    if toolchain_info.panic_runtime == PanicRuntime("immediate-abort"):
+        if not toolchain_info.nightly_features:
+            fail('`panic_runtime = "immediate-abort"` passes the unstable `-Cpanic=immediate-abort` and requires a toolchain with `nightly_features = True`')
+        return ["-Cpanic=immediate-abort", "-Zunstable-options", "-Zpanic-abort-tests=yes"]
+    return []
 
 # Differently parameterized build outputs need to be assigned nonoverlapping
 # output paths. For example the pic and non-pic rlib cannot both be written to
@@ -1525,7 +1580,7 @@ def _abbreviated_subdir(
 def _compute_common_args(
     ctx: AnalysisContext,
     compile_ctx: CompileContext,
-    dep_ctx: DepCollectionContext,
+    crate_deps: RustCrateDeps,
     emit: Emit,
     params: BuildParams,
     default_roots: list[str],
@@ -1585,13 +1640,12 @@ def _compute_common_args(
                 internal_tools_info = compile_ctx.internal_tools_info,
                 transitive_dependency_dirs = compile_ctx.transitive_dependency_dirs,
                 toolchain_info = compile_ctx.toolchain_info,
-                deps = resolve_rust_deps(ctx, dep_ctx),
+                crate_deps = crate_deps,
                 subdir = subdir,
                 dep_link_strategy = params.dep_link_strategy,
                 dep_metadata_kind = dep_metadata_kind,
-                is_rustdoc_test = is_rustdoc_test,
             )
-            dep_args.add(cmd_args(hidden = compile_ctx.transitive_srcs.project_as_args("artifacts")))
+            dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
             dep_args.add(dep_argsfiles)
             if crate_type == CrateType("proc-macro"):
                 dep_args.add("--extern=proc_macro")
@@ -1599,21 +1653,19 @@ def _compute_common_args(
             dep_args = cmd_args()
             arch_args = {}
             crate_map = None
-            resolved_deps = resolve_rust_deps(ctx, dep_ctx)
             for arch in compile_ctx.arch_toolchain_info.arch_variants:
                 arch_dep_args, arch_dep_argsfiles, arch_crate_map = dependency_args(
                     ctx = ctx,
                     internal_tools_info = compile_ctx.internal_tools_info,
                     transitive_dependency_dirs = compile_ctx.transitive_dependency_dirs,
                     toolchain_info = compile_ctx.toolchain_info,
-                    deps = resolved_deps,
+                    crate_deps = crate_deps,
                     subdir = subdir,
                     dep_link_strategy = params.dep_link_strategy,
                     dep_metadata_kind = dep_metadata_kind,
-                    is_rustdoc_test = is_rustdoc_test,
                     arch = arch,
                 )
-                arch_dep_args.add(cmd_args(hidden = compile_ctx.transitive_srcs.project_as_args("artifacts")), arch_dep_argsfiles)
+                arch_dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs), arch_dep_argsfiles)
                 if crate_type == CrateType("proc-macro"):
                     arch_dep_args.add("--extern=proc_macro")
                 if crate_map != None and crate_map != arch_crate_map:
@@ -1730,14 +1782,7 @@ def _compute_common_args(
         "--crate-type={}".format(crate_type.value),
         "-Crelocation-model={}".format(params.reloc_model.value),
         "--edition={}".format(edition),
-        "-Cmetadata={}".format(
-            _metadata(
-                compile_ctx,
-                ctx.label,
-                is_rustdoc_test,
-                _host_agnostic_proc_macro(crate_type, emit, is_rustdoc_test, incremental_enabled),
-            )[0]
-        ),
+        "-Cmetadata={}".format(_metadata(ctx, is_rustdoc_test)[0]),
         # JSON diagnostics are for `rustc_action.py`; commands run at test time
         # print rendered text directly.
         ["--error-format=json", "--json=diagnostic-rendered-ansi"] if not (is_rustdoc_test or is_miri_run) else [],
@@ -1745,13 +1790,10 @@ def _compute_common_args(
         ["--target={}".format(toolchain_info.rustc_target_triple)] if toolchain_info.rustc_target_triple else [],
         split_debuginfo_flags,
         compile_ctx.sysroot_args,
-        # `-Zpanic-abort-tests` makes the test harness work despite the abort
-        # runtime. Without nightly features it can't be passed; test targets
-        # will be rejected by rustc.
-        (["-Cpanic=abort"] + (["-Zpanic-abort-tests=yes"] if toolchain_info.nightly_features else []))
-        if toolchain_info.panic_runtime == PanicRuntime("abort")
-        else [],
-        ["-Zsanitizer={}".format(toolchain_info.sanitizer.value)] if toolchain_info.sanitizer else [],
+        _panic_flags(toolchain_info),
+        # A proc macro runs inside rustc, so sanitizing it has no effect, and
+        # rustc rejects `-Zsanitizer` for proc-macro crates since 1.100.
+        ["-Zsanitizer={}".format(toolchain_info.sanitizer.value)] if toolchain_info.sanitizer and crate_type != CrateType("proc-macro") else [],
         ["-Cprofile-generate={}".format(toolchain_info.pgo_generate_dir), "-Zno-profiler-runtime"]
         if toolchain_info.pgo_generate_dir and toolchain_info.explicit_sysroot_deps and toolchain_info.explicit_sysroot_deps.core
         else [],
@@ -1797,7 +1839,7 @@ def rust_compile_invalidation_inputs(
     common_args = _compute_common_args(
         ctx = ctx,
         compile_ctx = compile_ctx,
-        dep_ctx = compile_ctx.dep_ctx,
+        crate_deps = compile_ctx.crate_deps,
         emit = emit,
         params = params,
         default_roots = default_roots,
@@ -1811,21 +1853,11 @@ def rust_compile_invalidation_inputs(
 def _host_agnostic_proc_macro(crate_type: CrateType, emit: Emit, is_rustdoc_test: bool, incremental_enabled: bool) -> bool:
     return crate_type == CrateType("proc-macro") and emit != Emit("clippy") and not is_rustdoc_test and not incremental_enabled
 
-# Returns the full label and its hash. The full label is used for `-Cmetadata`
-# which provided the primary disambiguator for two otherwise identically named
-# crates. The hash is added to the filename to give them a lower likelihood of
-# duplicate names, but it doesn't matter if they collide.
-def _metadata(
-    compile_ctx: CompileContext,
-    label: Label,
-    is_rustdoc_test: bool,
-    host_agnostic_proc_macro: bool,
-) -> (str, str):
-    raw_target = str(label.raw_target())
-    configuration_hash = (
-        compile_ctx.toolchain_info.proc_macro_configuration_hash if host_agnostic_proc_macro else compile_ctx.toolchain_info.configuration_hash
-    ) or label.configured_target().config().hash
-    metadata = "{}#{}".format(raw_target, configuration_hash)
+# Returns the crate's `-Cmetadata` and a hash of it. The hash is added to the
+# filename to give two otherwise identically named crates a lower likelihood
+# of duplicate names, but it doesn't matter if they collide.
+def _metadata(ctx: AnalysisContext, is_rustdoc_test: bool) -> (str, str):
+    metadata = crate_metadata(ctx)
 
     if is_rustdoc_test:
         metadata = "doctest/" + metadata
@@ -1999,15 +2031,7 @@ def _rustc_emit(
         # Don't support profiles with predeclared outputs
         crate_name_and_extra_for_profile = None
     else:
-        extra_hash = (
-            "-"
-            + _metadata(
-                compile_ctx,
-                ctx.label,
-                False,
-                _host_agnostic_proc_macro(crate_type, emit, False, incremental_enabled),
-            )[1]
-        )
+        extra_hash = "-" + _metadata(ctx, False)[1]
         emit_args.add("-Cextra-filename={}".format(extra_hash))
         crate_name_and_extra_for_profile = simple_crate + extra_hash
 
@@ -2214,7 +2238,7 @@ def _rustc_invoke(
         "--buck-target={}".format(ctx.label.raw_target()),
         ["--local-compile"] if local_compile else [],
         "--closed-nix-env" if toolchain_info.trial_nix_manifest != None else [],
-        hidden = [compile_ctx.transitive_srcs.project_as_args("artifacts")] + ([rustc_bin] if arch_programs == None else []),
+        hidden = [compile_ctx.symlinked_srcs] + ([rustc_bin] if arch_programs == None else []),
     )
 
     compile_cmd.add(crate_map_args)
@@ -2547,10 +2571,7 @@ def get_inherited_link_args(
     else:
         inherited_link_args = apple_build_link_args_with_deduped_flags(
             ctx,
-            deps_merged_link_infos = inherited_merged_link_infos(
-                ctx,
-                compile_ctx.dep_ctx,
-            ),
+            deps_merged_link_infos = compile_ctx.crate_deps.merged_link_infos,
             frameworks_linkable = None,
             link_strategy = dep_link_style,
             swiftmodule_linkable = None,
@@ -2559,6 +2580,20 @@ def get_inherited_link_args(
         )
 
     return inherited_link_args
+
+def inherited_external_debug_info(ctx: AnalysisContext, compile_ctx: CompileContext, dep_link_strategy: LinkStrategy) -> ArtifactTSet:
+    inherited_debug_infos = []
+    for d in compile_ctx.crate_deps.merged_link_infos:
+        native_debug_info = d._external_debug_info.get(dep_link_strategy)
+        if native_debug_info:
+            inherited_debug_infos.append(native_debug_info)
+
+    inherited_debug_infos.extend(inherited_rust_external_debug_info(ctx, compile_ctx.dep_ctx, dep_link_strategy))
+
+    return make_artifact_tset(
+        actions = ctx.actions,
+        children = inherited_debug_infos,
+    )
 
 def _windows_export_def(ctx: AnalysisContext, compile_ctx: CompileContext, static_lib: LinkInfo) -> Artifact:
     deffile = ctx.actions.declare_output("{}.def".format(compile_ctx.soname), has_content_based_path = True)
@@ -2575,6 +2610,12 @@ def _windows_export_def(ctx: AnalysisContext, compile_ctx: CompileContext, stati
         category = "rust_export_def",
     )
     return deffile
+
+def _pdb_alt_path_flags(compile_ctx: CompileContext) -> list[str]:
+    linker_info = compile_ctx.cxx_toolchain_info.linker_info
+    if linker_info.type == LinkerType("windows") and linker_info.is_pdb_generated:
+        return ["/PDBALTPATH:%_PDB%"]
+    return []
 
 def rust_link_shared(
     ctx: AnalysisContext,
@@ -2596,6 +2637,7 @@ def rust_link_shared(
     link_args = [
         LinkArgs(
             flags = cmd_args(
+                _pdb_alt_path_flags(compile_ctx),
                 compile_ctx.toolchain_info.linker_flags,
                 ctx.attrs.linker_flags,
             )
@@ -2648,6 +2690,8 @@ def rust_link_binary(
     output_has_content_based_path: bool,
     identifier: str | None,
     allow_cache_upload: bool,
+    build_info_json: Artifact | None = None,
+    link_groups_enabled: bool = False,
 ) -> CxxLinkResult:
     """Link an executable from the objects that a bin-crate `Emit("rlib")`
     `rust_compile` extracted, plus the link args of the dependency graph."""
@@ -2713,7 +2757,7 @@ def rust_link_binary(
     if split_debug_mode != SplitDebugMode("none"):
         inherited_debug_info = inherited_external_debug_info(
             ctx = ctx,
-            dep_ctx = compile_ctx.dep_ctx,
+            compile_ctx = compile_ctx,
             dep_link_strategy = dep_link_strategy,
         )
     else:
@@ -2730,6 +2774,7 @@ def rust_link_binary(
         # `binary_linker_flags` mirrors `cxx_executable`'s use of them.
         LinkArgs(
             flags = cmd_args(
+                _pdb_alt_path_flags(compile_ctx),
                 compile_ctx.cxx_toolchain_info.linker_info.binary_linker_flags,
                 compile_ctx.toolchain_info.linker_flags,
                 linker_flags,
@@ -2798,4 +2843,6 @@ def rust_link_binary(
             enable_distributed_thinlto = dist_thinlto,
             allow_cache_upload = allow_cache_upload,
         ),
+        build_info_json = build_info_json,
+        link_groups_enabled = link_groups_enabled,
     )

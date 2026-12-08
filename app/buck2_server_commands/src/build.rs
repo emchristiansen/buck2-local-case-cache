@@ -15,6 +15,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use buck2_build_api::actions::artifact::get_artifact_fs::GetArtifactFs;
+use buck2_build_api::actions::graph_recorder::with_graph_recording;
 use buck2_build_api::build;
 use buck2_build_api::build::AsyncBuildTargetResultBuilder;
 use buck2_build_api::build::BuildEvent;
@@ -39,7 +40,6 @@ use buck2_cli_proto::build_request::Uploads;
 use buck2_cli_proto::build_request::build_providers::Action as BuildProviderAction;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::legacy_configs::dice::HasLegacyConfigs;
-use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_common::liveliness_observer::LivelinessObserver;
 use buck2_common::liveliness_observer::TimeoutLivelinessObserver;
 use buck2_common::pattern::parse_from_cli::parse_patterns_with_modifiers_from_cli_args;
@@ -60,6 +60,7 @@ use buck2_core::provider::label::ProvidersLabel;
 use buck2_core::provider::label::ProvidersName;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_data::BuildResult;
+use buck2_data::action_graph_footer::Incomplete;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_events::dispatch::console_message;
@@ -72,6 +73,7 @@ use buck2_node::configured_universe::CqueryUniverse;
 use buck2_node::load_patterns::MissingTargetBehavior;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::target_calculation::ConfiguredTargetCalculation;
+use buck2_server_ctx::agent_recursive_patterns::check_recursive_patterns;
 use buck2_server_ctx::commands::send_build_phase_end;
 use buck2_server_ctx::commands::send_target_cfg_event;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
@@ -186,8 +188,6 @@ async fn build(
         Arc::new(TimeoutLivelinessObserver::new(timeout)) as Arc<dyn LivelinessObserver>
     });
 
-    let cell_resolver = ctx.ctx().get_cell_resolver().await?;
-
     let parsed_patterns_with_modifiers: Vec<
         ParsedPatternWithModifiers<ConfiguredProvidersPatternExtra>,
     > = parse_patterns_with_modifiers_from_cli_args(&mut ctx.ctx(), &request.target_patterns, cwd)
@@ -198,6 +198,11 @@ async fn build(
         .any(|p| p.modifiers.as_slice().is_some());
 
     server_ctx.log_target_pattern_with_modifiers(&parsed_patterns_with_modifiers);
+    check_recursive_patterns(
+        &server_ctx.buck_settings().invocation,
+        request.context.as_ref(),
+        &parsed_patterns_with_modifiers,
+    )?;
 
     let resolved_pattern: ResolvedPattern<ConfiguredProvidersPatternExtra> =
         ResolveTargetPatterns::resolve_with_modifiers(
@@ -239,9 +244,7 @@ async fn build(
         .with_buck_error_context(|| "Invalid final_artifact_uploads")
         .unwrap();
 
-    let build_report_metrics_config =
-        BuildReportMetricsConfig::from_buckconfig(&mut ctx.ctx(), cell_resolver.root_cell())
-            .await?;
+    let build_report_metrics_config = BuildReportMetricsConfig::new(&mut ctx.ctx()).await?;
     let graph_properties = build_report_metrics_config.graph_properties;
 
     let (streaming_build_result_tx, streaming_build_result_rx) =
@@ -287,15 +290,19 @@ async fn build(
         result
     });
 
-    let build_result = build::build_report::maybe_stream_build_reports(
-        build_future,
-        build_opts,
-        cloned_ctx,
-        server_ctx.project_root(),
-        server_ctx.working_dir(),
-        server_ctx.events().trace_id().dupe(),
-        graph_properties.dupe(),
-        streaming_build_result_rx,
+    let build_result = with_graph_recording(
+        ctx.dupe(),
+        build::build_report::maybe_stream_build_reports(
+            build_future,
+            build_opts,
+            cloned_ctx,
+            server_ctx.project_root(),
+            server_ctx.working_dir(),
+            server_ctx.events().trace_id().dupe(),
+            graph_properties.dupe(),
+            streaming_build_result_rx,
+        ),
+        |build_result| graph_incomplete(build_result, build_opts.fail_fast),
     )
     .await?;
 
@@ -357,13 +364,8 @@ async fn process_build_result(
     .await?;
 
     let serialized_build_report = if build_opts.unstable_print_build_report {
-        let build_report_opts = build_report_opts(
-            &mut ctx.ctx(),
-            &cell_resolver,
-            build_opts,
-            graph_properties_opts,
-        )
-        .await?;
+        let build_report_opts =
+            build_report_opts(&mut ctx.ctx(), build_opts, graph_properties_opts).await?;
 
         write_build_report(
             build_report_opts,
@@ -378,6 +380,7 @@ async fn process_build_result(
             detailed_metrics,
             action_graph_sketch_result,
             artifact_path_sketch_result,
+            None,
         )?
     } else {
         None
@@ -391,18 +394,17 @@ async fn process_build_result(
         provider_artifacts.extend(&mut outputs);
     }
 
-    let should_create_unhashed_links = ctx
-        .ctx()
-        .parse_legacy_config_property(
-            cell_resolver.root_cell(),
-            BuckconfigKeyRef {
-                section: "buck2",
-                property: "create_unhashed_links",
-            },
-        )
-        .await?;
+    let should_create_unhashed_links = {
+        let mut dice = ctx.ctx();
+        let root_config = dice.get_legacy_root_config_on_dice().await?;
+        server_ctx
+            .buck_settings()
+            .invocation
+            .buck_out
+            .unhashed_links(&mut root_config.view(&mut dice))?
+    };
 
-    if should_create_unhashed_links.unwrap_or(false) {
+    if should_create_unhashed_links {
         span_async(buck2_data::CreateOutputSymlinksStart {}, async {
             let lock = ctx
                 .per_transaction_data()
@@ -441,6 +443,19 @@ async fn process_build_result(
         serialized_build_report,
         errors,
     })
+}
+
+/// Why the recorded action graph may be incomplete, if it may.
+fn graph_incomplete(result: &BuildTargetResult, fail_fast: bool) -> Option<Incomplete> {
+    if result.configured.values().flatten().any(|r| r.timed_out()) {
+        Some(Incomplete::Timeout)
+    } else if result.build_failed && fail_fast {
+        Some(Incomplete::FailFast)
+    } else if result.build_failed {
+        Some(Incomplete::BuildFailed)
+    } else {
+        None
+    }
 }
 
 async fn build_targets(

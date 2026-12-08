@@ -80,7 +80,7 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
 use starlark::values::tuple::AllocTuple;
 
@@ -94,9 +94,10 @@ use crate::resolved_dynamic_value::StarlarkResolvedDynamicValue;
 
 /// The materialized inputs of a dynamic action, by artifact.
 pub type ArtifactValues<'v> =
-    ValueOf<'v, DictType<StarlarkArtifactView<'v>, StarlarkArtifactValue>>;
+    ValueOf<'v, StarlarkDict<'v, StarlarkArtifactView<'v>, StarlarkArtifactValue>>;
 /// The outputs of a dynamic action, declared on its own registry, by the artifact they stand for.
-pub type Outputs<'v> = ValueOf<'v, DictType<StarlarkArtifactView<'v>, StarlarkArtifactView<'v>>>;
+pub type Outputs<'v> =
+    ValueOf<'v, StarlarkDict<'v, StarlarkArtifactView<'v>, StarlarkArtifactView<'v>>>;
 
 pub enum DynamicLambdaArgs<'v> {
     OldPositional {

@@ -23,7 +23,6 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
@@ -34,8 +33,9 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -65,14 +65,8 @@ pub(crate) struct StarlarkUQueryCtx<'v> {
     allow_partial_graph: bool,
 }
 
-starlark::methods_static!(UQUERY_METHODS = uquery_methods);
-
-#[starlark_value(type = "bxl.UqueryContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkUQueryCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(UQUERY_METHODS.methods())
-    }
-}
+#[starlark_value(type = "bxl.UqueryContext", no_freeze, methods = uquery_methods)]
+impl<'v> StarlarkValue<'v> for StarlarkUQueryCtx<'v> {}
 
 pub(crate) async fn get_uquery_env(
     ctx: &BxlContextCoreData,
@@ -121,7 +115,7 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkUQueryCtx<'v>,
         from: TargetListExprArg<'v>,
         to: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this.ctx.via_dice(eval, |dice| {
@@ -155,7 +149,7 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkUQueryCtx<'v>,
         from: TargetListExprArg<'v>,
         to: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this.ctx.via_dice(eval, |dice| {
@@ -272,8 +266,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     fn deps<'v>(
         this: &StarlarkUQueryCtx<'v>,
         universe: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this
@@ -317,8 +311,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
         this: &StarlarkUQueryCtx<'v>,
         universe: TargetListExprArg<'v>,
         from: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this
@@ -614,7 +608,7 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     fn eval<'v>(
         this: &StarlarkUQueryCtx<'v>,
         query: &'v str,
-        #[starlark(default = NoneOr::None)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
+        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let query_args = match query_args {
@@ -649,7 +643,7 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
 
 #[derive(UnpackValue)]
 pub(crate) enum UnpackUnconfiguredQueryArgs<'v> {
-    ListOfStrings(ValueOf<'v, ListType<StarlarkStr>>),
+    ListOfStrings(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
 }
 

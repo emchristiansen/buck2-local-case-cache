@@ -19,12 +19,24 @@ use either::Either;
 
 use crate as starlark;
 use crate::const_frozen_string;
+use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::dict::AllocDict;
+use crate::values::dict::StarlarkDict;
 use crate::values::int::IntView;
+use crate::values::list::AllocList;
+use crate::values::list::StarlarkList;
+use crate::values::none::NoneOr;
+use crate::values::none::NoneType;
+use crate::values::set::StarlarkSet;
 use crate::values::string::StarlarkStr;
+use crate::values::tuple::AllocTuple;
+use crate::values::tuple::StarlarkTuple;
+use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::typing::StarlarkIter;
 use crate::values::typing::StarlarkNever;
 
 #[derive(UnpackValue, Eq, PartialEq, Debug)]
@@ -43,6 +55,39 @@ enum IntOrStr<'v> {
 
 #[derive(UnpackValue, Debug)]
 struct TransparentIntOrStr<'v>(IntOrStr<'v>);
+
+#[derive(UnpackValue)]
+#[expect(dead_code, reason = "only the type is used")]
+enum IntOrStrWhere<'v>
+where
+    'v: 'v,
+{
+    Int(IntView<'v>),
+    Str(&'v str),
+}
+
+/// Compiles if the type expression `A` takes every value of the type expression `T`.
+fn takes<'v, A: Accepts<'v, T, Path>, T, Path>() {}
+
+#[test]
+fn test_accepts() {
+    // A type takes itself.
+    takes::<IntView, IntView, _>();
+    // A union takes what an alternative takes.
+    takes::<NoneOr<IntView>, NoneType, _>();
+    takes::<NoneOr<IntView>, IntView, _>();
+    takes::<Either<IntView, StarlarkStr>, StarlarkStr, _>();
+    takes::<NoneOr<Either<IntView, StarlarkStr>>, StarlarkStr, _>();
+    takes::<IntOrStr, IntView, _>();
+    takes::<IntOrStr, StarlarkStr, _>();
+    takes::<TransparentIntOrStr, StarlarkStr, _>();
+    takes::<NoneOr<IntOrStrWhere>, StarlarkStr, _>();
+    // The empty list and the empty dict.
+    takes::<StarlarkList<StarlarkStr>, StarlarkList<StarlarkNever>, _>();
+    takes::<NoneOr<StarlarkList<StarlarkStr>>, StarlarkList<StarlarkNever>, _>();
+    takes::<StarlarkIter<Value>, StarlarkList<StarlarkNever>, _>();
+    takes::<StarlarkDict<StarlarkStr, IntView>, StarlarkDict<StarlarkNever, StarlarkNever>, _>();
+}
 
 #[test]
 fn test_starlark_type_repr() {
@@ -101,4 +146,48 @@ fn test_unpack_value() {
         .unwrap()
         .unwrap();
     assert_eq!("int 19", show(inner));
+}
+
+#[derive(UnpackValue)]
+enum StrOrContainer<'v> {
+    Str(&'v str),
+    List(StarlarkList<'v>),
+    Tuple(StarlarkTuple<'v>),
+    Dict(StarlarkDict<'v>),
+    Set(StarlarkSet<'v>),
+}
+
+#[test]
+fn test_str_and_container_payloads() {
+    assert_eq!(
+        Either::<
+            Either<Either<StarlarkStr, StarlarkList>, StarlarkTuple>,
+            Either<StarlarkDict, StarlarkSet>,
+        >::starlark_type_repr(),
+        StrOrContainer::starlark_type_repr()
+    );
+
+    Heap::temp(|heap| {
+        let show = |v: Value| match StrOrContainer::unpack_value_opt(v) {
+            Some(StrOrContainer::Str(s)) => format!("str {s}"),
+            Some(StrOrContainer::List(l)) => format!("list {}", l.len()),
+            Some(StrOrContainer::Tuple(t)) => format!("tuple {}", t.len()),
+            Some(StrOrContainer::Dict(d)) => format!("dict {}", d.len()),
+            Some(StrOrContainer::Set(_)) => "set".to_owned(),
+            None => "other".to_owned(),
+        };
+        assert_eq!("str abc", show(heap.alloc("abc").to_value()));
+        assert_eq!("list 2", show(heap.alloc(AllocList([1, 2])).to_value()));
+        assert_eq!(
+            "tuple 3",
+            show(heap.alloc(AllocTuple([1, 2, 3])).to_value())
+        );
+        assert_eq!("dict 1", show(heap.alloc(AllocDict([(1, 2)])).to_value()));
+        assert_eq!("other", show(Value::testing_new_int(1)));
+    });
+    let set = crate::assert::pass("set([1, 2])");
+    assert!(matches!(
+        StrOrContainer::unpack_value_opt(set.as_ref().value()),
+        Some(StrOrContainer::Set(s)) if s.iter().count() == 2
+    ));
 }

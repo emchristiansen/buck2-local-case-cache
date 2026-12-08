@@ -98,6 +98,10 @@ public class KotlinExtraParamsSerializer {
         kotlinExtraParams.getShouldKosabiUseShallowClassUsage(),
         kotlinExtraParams.getKosabiAbiValidationMode(),
         ImmutableList.copyOf(kotlinExtraParams.getKosabiJvmAbiGenOptionsList()),
-        kotlinExtraParams.getDisableKosabiKeptBodyStubCheck());
+        kotlinExtraParams.getDisableKosabiKeptBodyStubCheck(),
+        kotlinExtraParams.getShouldTrackIncrementalInputs(),
+        kotlinExtraParams.getShouldReclaimReadOnlyOutputs(),
+        ImmutableList.copyOf(kotlinExtraParams.getSourceOnlyAbiKspOptionsList()),
+        ImmutableList.copyOf(kotlinExtraParams.getLibraryKspOptionsList()));
   }
 }

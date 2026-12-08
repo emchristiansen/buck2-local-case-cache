@@ -99,6 +99,8 @@ JavaClasspathEntry = record(
     # Source and source-only ABIs can be produced independently of the full library.
     full_library_compiler_depth = field(JavaCompilerDepth | None, None),
     abi_compiler_depth = field(JavaCompilerDepth | None, None),
+    # The `.class` entries of `full_library`, one per line without the suffix, when the compiler writes them.
+    class_names = field(Artifact | None, None),
 )
 
 def _args_for_ast_dumper(entry: JavaClasspathEntry):
@@ -178,6 +180,8 @@ JavaPackagingDep = record(
     output_for_classpath_macro = Artifact,
     sources_jar = Artifact | None,
     compiler_depth = field(JavaCompilerDepth | None, None),
+    # The `.class` entries of `jar`, one per line without the suffix, when the compiler writes them.
+    class_names = field(Artifact | None, None),
 )
 
 def _full_jar_args(dep: JavaPackagingDep):
@@ -274,6 +278,7 @@ JavaCompileOutputs = record(
     incremental_state_dir = Artifact | None,
     used_jars_json = Artifact | None,
     compiler_class_to_source_map = field(Artifact | None, default = None),
+    command_proto_json = field(Artifact | None, default = None),
 )
 
 JavaProviders = record(
@@ -328,6 +333,8 @@ def make_compile_outputs(
     compiler_class_to_source_map: Artifact | None = None,
     full_library_compiler_depth: JavaCompilerDepth | None = None,
     abi_compiler_depth: JavaCompilerDepth | None = None,
+    command_proto_json: Artifact | None = None,
+    class_names: Artifact | None = None,
 ) -> JavaCompileOutputs:
     expect(classpath_abi != None or classpath_abi_dir == None, "A classpath_abi_dir should only be provided if a classpath_abi is provided!")
     return JavaCompileOutputs(
@@ -343,12 +350,14 @@ def make_compile_outputs(
             abi_jar_snapshot = abi_jar_snapshot,
             full_library_compiler_depth = full_library_compiler_depth,
             abi_compiler_depth = abi_compiler_depth,
+            class_names = class_names,
         ),
         annotation_processor_output = annotation_processor_output,
         preprocessed_library = preprocessed_library,
         incremental_state_dir = incremental_state_dir,
         used_jars_json = used_jars_json,
         compiler_class_to_source_map = compiler_class_to_source_map,
+        command_proto_json = command_proto_json,
     )
 
 def create_abi(actions: AnalysisActions, class_abi_generator: Dependency, library: Artifact, keepSynthetic: bool = False) -> Artifact:
@@ -423,6 +432,40 @@ def get_compiling_deps_tset(
         return children[0]
     return actions.tset(JavaCompilingDepsTSet, children = children)
 
+def compile_time_read_marker_output(compile_time_read_marker: Dependency) -> JavaClasspathEntry:
+    """The library output of a toolchain's `compile_time_read_marker`."""
+    marker = compile_time_read_marker[JavaLibraryInfo].library_output
+    expect(marker != None, "compile_time_read_marker {} has no library output".format(compile_time_read_marker.label))
+    return marker
+
+def add_compile_time_read_marker(
+    actions: AnalysisActions,
+    additional_classpath_entries: JavaCompilingDepsTSet | None,
+    compile_time_read_marker: Dependency | None,
+) -> JavaCompilingDepsTSet | None:
+    """
+    `additional_classpath_entries` plus a toolchain's `compile_time_read_marker`, as an entry of both
+    the full and the source-only ABI compile classpath. The marker's deps are not added.
+    """
+    if compile_time_read_marker == None:
+        return additional_classpath_entries
+    marker = compile_time_read_marker_output(compile_time_read_marker)
+    return get_compiling_deps_tset(
+        actions,
+        additional_classpath_entries = [additional_classpath_entries] if additional_classpath_entries else [],
+        value = JavaClasspathEntry(
+            full_library = marker.full_library,
+            abi = marker.abi,
+            abi_as_dir = marker.abi_as_dir,
+            # Source-only ABI compiles read the annotations of the annotation classes on their
+            # classpath too.
+            required_for_source_only_abi = True,
+            abi_jar_snapshot = marker.abi_jar_snapshot,
+            full_library_compiler_depth = marker.full_library_compiler_depth,
+            abi_compiler_depth = marker.abi_compiler_depth,
+        ),
+    )
+
 def single_library_compiling_deps_wrapper(actions: AnalysisActions, compiling_deps_tset: [JavaCompilingDepsTSet, None]) -> [JavaCompilingDepsTSetWrapper, None]:
     if compiling_deps_tset:
         return actions.tset(JavaCompilingDepsTSetWrapper, value = compiling_deps_tset)
@@ -465,6 +508,7 @@ def create_java_packaging_dep(
     proguard_config: Artifact | None = None,
     gwt_module: Artifact | None = None,
     compiler_depth: JavaCompilerDepth | None = None,
+    class_names: Artifact | None = None,
 ) -> JavaPackagingDep:
     if library_jar != None and has_srcs and _is_dexing_enabled(ctx):
         dex = get_dex_produced_from_java_library(
@@ -490,6 +534,7 @@ def create_java_packaging_dep(
         output_for_classpath_macro = output_for_classpath_macro or library_jar,
         sources_jar = sources_jar,
         compiler_depth = compiler_depth,
+        class_names = class_names,
     )
 
 def get_all_java_packaging_deps(ctx: AnalysisContext, deps: list[Dependency]) -> list[JavaPackagingDep]:
@@ -706,6 +751,7 @@ def _create_non_template_providers(
         gwt_module = gwt_module,
         dex_weight_factor = dex_weight_factor,
         compiler_depth = library_output.full_library_compiler_depth if library_output else None,
+        class_names = library_output.class_names if library_output else None,
     )
 
     java_packaging_info = get_java_packaging_info(

@@ -96,15 +96,25 @@ import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtClass
+import org.jetbrains.kotlin.psi.KtClassLiteralExpression
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
 import org.jetbrains.kotlin.types.ConstantValueKind
 
 @SuppressWarnings("PackageLocationMismatch")
-class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
-    FirAnalysisHandlerExtension() {
+class K2JvmAbiFirAnalysisHandlerExtension(
+    private val outputPath: String,
+    preserveDeclarationOrder: Boolean = true,
+) : FirAnalysisHandlerExtension() {
 
-  private val pipeline = AbiGenPipeline()
+  private val pipeline =
+      AbiGenPipeline(bytecodeSanitizer = BytecodeSanitizerStage(preserveDeclarationOrder))
+
+  /**
+   * The classes whose supertypes on missing transitive dependencies were stripped from FIR before
+   * IR conversion, each with the supertypes it lost.
+   */
+  private var strippedSupertypes: Map<ClassId, Set<ClassId>> = emptyMap()
 
   // Annotations a code-rewriting plugin is configured to read in THIS compilation:
   // allopen's explicit `annotation=` values plus its preset expansions (spring, quarkus,
@@ -165,6 +175,32 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
           module,
       )
 
+      // A Kotlin constant reading a same-module Java constant whose value is lost here would ship
+      // without its value (const val) or crash codegen (annotation argument), so report it first
+      // and stop before the backend on an error.
+      val unavailableJavaConstants =
+          findUnavailableJavaConstantReads(analysisResults.outputs.map { it.session to it.fir })
+      if (
+          reportUnavailableJavaConstantReads(
+              unavailableJavaConstants,
+              AbiRepairPolicy.parse(
+                  updatedConfiguration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
+              ),
+              messageCollector,
+          )
+      ) {
+        return false
+      }
+
+      // Reads the supertypes as resolution saw them, so it runs before missing ones are stripped.
+      pipeline.returnValueStatus.repair(
+          analysisResults,
+          record =
+              AbiRepairPolicy.parse(
+                  configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
+              ) != AbiRepairPolicy.OFF,
+      )
+
       // Decide before any FIR cleanup below rewrites declarations.
       pipeline.inlineBodies.decide(
           analysisResults,
@@ -172,6 +208,11 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
           messageCollector,
           pluginTriggerAnnotations(updatedConfiguration),
       )
+      if (
+          updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
+      ) {
+        pipeline.composeAbi.inferComposableTargets(analysisResults, sourceFiles, pipeline.repairLog)
+      }
 
       // Collect class usage from the resolved FIR tree for dep file tracking.
       // The DependencyTracker compiler plugin's FIR checkers don't run in kosabi's
@@ -183,9 +224,12 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
       // If any are found, strip their supertype references from FIR to prevent crashes
       // during FIR-to-IR fake override building.
       val missingTypes = collectMissingTypesFromFir(analysisResults)
-      if (missingTypes.isNotEmpty()) {
-        stripUnresolvableSupertypesFromFir(analysisResults, missingTypes)
-      }
+      strippedSupertypes =
+          if (missingTypes.isNotEmpty()) {
+            stripUnresolvableSupertypesFromFir(analysisResults, missingTypes)
+          } else {
+            emptyMap()
+          }
 
       runBackendForKosabi(
           messageCollector,
@@ -432,12 +476,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
   // classes, removing any supertype reference whose ClassId is in the missing set.
   // This is done BEFORE FIR-to-IR conversion to prevent crashes during fake override
   // building (Fir2IrDeclarationStorage.findContainingIrClassSymbol).
+  // Returns the classes that lost supertypes, each with the supertypes it lost.
   @OptIn(SymbolInternals::class)
   private fun stripUnresolvableSupertypesFromFir(
       analysisResults: FrontendOutputCompat,
       missingTypes: Set<ClassId>,
-  ) {
+  ): Map<ClassId, Set<ClassId>> {
     val visited = mutableSetOf<ClassId>()
+    val stripped = mutableMapOf<ClassId, Set<ClassId>>()
 
     fun stripFromClassRecursively(firClass: FirRegularClass, session: FirSession) {
       val classId = firClass.symbol.classId
@@ -453,6 +499,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
             coneType.lookupTag.classId in missingTypes
           }
       if (toRemove.isNotEmpty()) {
+        stripped[classId] =
+            toRemove.mapTo(LinkedHashSet()) {
+              ((it as FirResolvedTypeRef).coneType as ConeClassLikeType).lookupTag.classId
+            }
         val filtered = firClass.superTypeRefs - toRemove.toSet()
         try {
           // Works for standard FirRegularClass (Kotlin classes from bytecode or source)
@@ -509,6 +559,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
         )
       }
     }
+    return stripped
   }
 
   fun convertAnalyzedFirToIr(
@@ -523,20 +574,39 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
     val composeAbiEnabled =
         configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
     val allIrExtensions = buildList {
-      // Plugin extensions run first, before the emulations and the sanitizer read the IR they
-      // change (e.g. Compose stability reads the superclass DataClassGenerate injects).
-      addAll(abiRelevantPluginIrExtensions(project, configuration))
+      // The compiler's Compose plugin infers stability before DataClassGenerate changes a data
+      // class's superclass, so the emulation reads the superclasses recorded ahead of the plugin
+      // extensions.
+      if (composeAbiEnabled) {
+        add(pipeline.composeAbi.createDeclaredSuperclassRecorder())
+      }
+      // Plugin extensions run before the emulations and the sanitizer, which read the declarations
+      // they add.
+      addAll(
+          abiRelevantPluginIrExtensions(
+              project,
+              configuration,
+              sourceFiles,
+              configuration.messageCollector,
+              strippedSupertypes,
+          ),
+      )
       // Compose ABI emulation runs before the IR sanitizer so that any emulated
       // declarations are present when non-ABI content is stripped.
       if (composeAbiEnabled) {
         add(pipeline.composeAbi.createExtension())
       }
-      add(ParcelizeAbiEmulationExtension())
+      ParcelizeAbiEmulationExtension.createIfRegistered(project, configuration)?.let { add(it) }
       // Restores kept inline bodies before the sanitizer, which leaves exactly those bodies alone.
       if (pipeline.inlineBodies.keptFirFunctions.isNotEmpty()) {
         add(pipeline.inlineBodies.createExtension(configuration.messageCollector))
       }
       add(pipeline.irSanitizer.createExtension(sourceFiles))
+      // The calls in the restored inline bodies and in the constructor delegations the sanitizer
+      // synthesizes name the remapped Compose signatures.
+      if (composeAbiEnabled) {
+        add(pipeline.composeAbi.createCallSiteExtension())
+      }
     }
 
     val (moduleFragment, components, pluginContext, irActualizedResult, _, symbolTable) =
@@ -607,6 +677,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
     // Write bytecode from generationState.factory to disk.
     // Apply bytecode post-processing (see BytecodeSanitizerStage) in-memory before writing to
     // avoid a separate read-back pass.
+    // Numbering donors lowered real for their side effect; stub them now that codegen ran.
+    pipeline.bytecodeSanitizer.numberingDonors = pipeline.inlineBodies.numberingDonorMethods
     val outputFiles =
         result.classFileFactoryCompat.asList().map { outputFile ->
           val originalBytes = outputFile.asByteArray()
@@ -618,6 +690,17 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
               }
           AbiValidationOutputFile(outputFile.relativePath, bytes)
         }
+    // Every recorded donor must have been stubbed: an unstubbed donor ships its real body, and a
+    // kept body behind it may be misnumbered. Fail the compilation instead of shipping it.
+    for (unmatched in pipeline.bytecodeSanitizer.unmatchedDonors()) {
+      messageCollector.report(
+          CompilerMessageSeverity.ERROR,
+          "Kosabi inline bodies: the numbering donor `${unmatched.owner}.${unmatched.name}" +
+              "${unmatched.desc}` was not stubbed post-codegen: its method is missing from the " +
+              "bytecode. Remove `inline`, make the function private, or change its body; or set " +
+              "abi_generation_mode = \"class\".",
+      )
+    }
     val outputDir = configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY]
     if (outputDir != null) {
       outputFiles.forEach { outputFile ->
@@ -635,6 +718,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
         AbiRepairPolicy.parse(configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE)),
         AbiValidationInputs(outputFiles, configuration.jvmClasspathRoots),
         keptBodyStubCheck = configuration.get(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, true),
+        uncomputedApplierSeverity =
+            configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
     )
 
     // Generate .kotlin_module file
@@ -858,9 +943,16 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
       // For @Annotation(param = VALUE), we want "VALUE", not "param = VALUE"
       // For array expressions like [A, B], extract individual elements
       annotationEntry.valueArgumentList?.arguments?.forEachIndexed { index, argument ->
-        val expressionText = argument.getArgumentExpression()?.text ?: return@forEachIndexed
+        val expression = argument.getArgumentExpression() ?: return@forEachIndexed
+        // A class literal names a class, never a constant: synthesising one for `Nested.X::class`
+        // declares a top-level class named after the qualifier.
+        if (expression is KtClassLiteralExpression) return@forEachIndexed
+        val expressionText = expression.text
         val parameterName = argument.getArgumentName()?.asName?.asString()
         fun record(text: String) {
+          // Array elements are split from the text below, so their class literals are matched by
+          // text.
+          if (text.endsWith("::class")) return
           usedConstants.add(text)
           usageSites.add(ConstUsageSite(text, annotationShortName, parameterName, index))
         }
@@ -1122,6 +1214,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
     // Split 0 (root package + full nested path) finds root-packaged nested classes, and
     // no split is skipped for source packages: the dependencies provider cannot see
     // sources, so a hit always means the constant resolves from dependencies.
+    var foundQualifier: ClassId? = null
     for (splitPoint in segments.size - 1 downTo 0) {
       val packageFqName = FqName.fromSegments(segments.take(splitPoint).map { it.asString() })
       val classNameParts = segments.drop(splitPoint)
@@ -1237,7 +1330,17 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
           }
         }
         // Class exists but doesn't have the property/entry - continue probing
+        if (foundQualifier == null) foundQualifier = classId
       }
+    }
+
+    // The qualifier is a class of the classpath. A constant synthesised for it would be a second,
+    // top-level declaration of that name, never the member, so nothing is synthesised. The member
+    // may still be inherited; the record lets a fleet run count these cases (T299538734).
+    foundQualifier?.let {
+      session.jvmAbiGenService.state.undeclaredConstantMembers +=
+          UndeclaredConstantMember(it.asString(), propertyName)
+      return null
     }
 
     // No class found in dependencies with the property - generate a stub using heuristic
@@ -1274,24 +1377,42 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
           ClassId(packageFqName, FqName.fromSegments(classNameParts.map { it.asString() }), false)
         }
 
-    // If the class already exists in dependencies but doesn't have the property,
-    // the property might be in its Companion object. Check if a Companion exists
-    // and if so, generate the stub for the Companion class instead to avoid conflicts.
-    val existingClass = session.dependenciesSymbolProvider.getClassLikeSymbolByClassId(baseClassId)
-    if (existingClass != null) {
-      val companionClassId = baseClassId.createNestedClassId(Name.identifier("Companion"))
-      val existingCompanion =
-          session.dependenciesSymbolProvider.getClassLikeSymbolByClassId(companionClassId)
-      if (existingCompanion != null) {
-        // Companion exists but doesn't have the property - generate stub in Companion
-        return companionClassId
-      }
-      // Class exists but no Companion - can't generate stub without conflict
-      // Return null to avoid generating conflicting class
+    // The heuristic split reads the qualifier's first `originalImportLength - 1` names as the
+    // package. If those names are a class of the classpath (an imported nested class whose own
+    // name the classpath lacks), the synthesised class would put a package of that name next to
+    // the class, and kotlinc would bind the import to it. Refuse instead.
+    val classAtPackage = classNamed(packageFqName, session)
+    if (classAtPackage != null) {
+      session.jvmAbiGenService.state.refusedConstants +=
+          "Kosabi source-only ABI: the constant `${baseClassId.asSingleFqName()}.$propertyName` " +
+              "is not available: `$packageFqName` is a class on the source-only ABI classpath " +
+              "(`${classAtPackage.asString()}`), and it does not declare " +
+              "`${baseClassId.relativeClassName}`. To fix, add the target that declares " +
+              "`${baseClassId.asSingleFqName()}` to THIS target's `source_only_abi_deps`."
       return null
     }
 
     return baseClassId
+  }
+
+  /**
+   * The classpath class whose qualified name is [fqName], read under every split. Only the
+   * dependencies provider is asked: the session's provider includes this plugin's generated
+   * classes, whose set is computed on first use and must not be read before it is filled.
+   */
+  private fun classNamed(fqName: FqName, session: FirSession): ClassId? {
+    val segments = fqName.pathSegments()
+    for (splitPoint in segments.size - 1 downTo 0) {
+      val classId = ClassId(
+          FqName.fromSegments(segments.take(splitPoint).map { it.asString() }),
+          FqName.fromSegments(segments.drop(splitPoint).map { it.asString() }),
+          false,
+      )
+      if (session.dependenciesSymbolProvider.getClassLikeSymbolByClassId(classId) != null) {
+        return classId
+      }
+    }
+    return null
   }
 
   // A frontend entry point for Kosabi.
@@ -1350,8 +1471,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
       // Skip checkers - ABI generation only needs resolved types, and third-party
       // plugin checkers (like Litho K2) crash on unresolved references from stubs.
       val firFiles = session.buildFirFromKtFiles(sources)
+      // Compose ABI emulation reads composable bodies (the applier inference runs on them
+      // below), so body skipping stays off while it is enabled.
+      val skipNonAbiBodies =
+          configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false &&
+              configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) != true
       val (scopeSession, fir) =
-          if (configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false) {
+          if (skipNonAbiBodies) {
             session.runResolutionSkippingNonAbiBodies(firFiles)
           } else {
             session.runResolution(firFiles)
@@ -1367,6 +1493,19 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
   }
 
   private fun reportFabricatedConstants(state: AbiGenState, configuration: CompilerConfiguration) {
+    for (message in state.refusedConstants) {
+      configuration.messageCollector.report(CompilerMessageSeverity.ERROR, message)
+    }
+    pipeline.repairLog.undeclaredConstantMembers.addAll(state.undeclaredConstantMembers)
+    // INFO never fails a build under `-Werror`; the KOSABI_ prefix keeps the lines greppable.
+    for (member in state.undeclaredConstantMembers) {
+      configuration.messageCollector.report(
+          CompilerMessageSeverity.INFO,
+          "KOSABI_UNDECLARED_CONSTANT_MEMBER class=`${member.classId}` member=`${member.name}`: " +
+              "the class is on the source-only ABI classpath and declares no such property, " +
+              "field or enum entry, so no constant was synthesised.",
+      )
+    }
     if (state.fabricatedConstants.isEmpty()) return
     pipeline.repairLog.fabricatedConstants.addAll(state.fabricatedConstants)
 
@@ -1383,10 +1522,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(private val outputPath: String) :
                 else "type unknown, assumed String"}) " +
               "was emitted instead, so this ABI does not match a class-ABI build. " +
               "To fix, add the target that declares the constant to THIS target's " +
-              "`source_only_abi_deps`. Reach for `required_for_source_only_abi = True` on the " +
-              "declaring target only when many consumers need it: that is a global edge which " +
-              "puts its ABI on the source-only ABI classpath of every consumer, not just this " +
-              "one.",
+              "`source_only_abi_deps`.",
       )
     }
   }
@@ -1829,6 +1965,12 @@ class AbiGenState {
 
   /** Constants whose usages disagreed about the type; treated the same as having no hint. */
   val ambiguousConstantTypeHints: MutableSet<String> = mutableSetOf()
+
+  /** Errors for constants that cannot be synthesised without a wrong class name. */
+  val refusedConstants: MutableSet<String> = linkedSetOf()
+
+  /** Constants whose qualifier is a classpath class that does not declare them. */
+  val undeclaredConstantMembers: MutableSet<UndeclaredConstantMember> = linkedSetOf()
 
   /** Every constant synthesised during this compilation. See [AbiGenRepairLog]. */
   val fabricatedConstants: MutableList<FabricatedConstant> = mutableListOf()

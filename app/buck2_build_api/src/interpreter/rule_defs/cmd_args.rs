@@ -9,7 +9,7 @@
  */
 
 mod builder;
-pub mod command_line_arg_like_type;
+pub mod cmd_args_like;
 mod options;
 pub(crate) mod regex;
 pub(crate) mod shlex_quote;
@@ -17,7 +17,6 @@ mod sink;
 mod traits;
 mod typ;
 pub mod value;
-pub mod value_as;
 
 pub use builder::*;
 pub use sink::*;

@@ -163,7 +163,7 @@ pub macro soft_error_or_panic($category:expr, $err:expr $(, $k:ident : $v:expr)*
 /// ## Example
 ///
 /// ```ignore
-/// deprecation!("platform_flavor", err, owner: "yournamehere", started: "2023-03-09");
+/// deprecation!("old_syntax", err, owner: "yournamehere", started: "2023-03-09");
 /// ```
 pub macro deprecation($category:expr, $err:expr, owner: $owner:expr, started: $started:expr $(, $k:ident : $v:expr)* $(,)?) {
     {
@@ -584,7 +584,7 @@ pub fn validate_logview_category(category: &str) -> buck2_error::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     use super::*;
 

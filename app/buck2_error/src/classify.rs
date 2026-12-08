@@ -445,6 +445,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::DiceChangedToInvalid => rank!(tier0),
         ErrorTag::DiceInjectedKeyGotInvalidation => rank!(tier0),
         ErrorTag::DiceDuplicateActivationData => rank!(tier0),
+        ErrorTag::DicePageInFailed => rank!(tier0),
         // A dependency cycle between the user's keys.
         ErrorTag::DiceCycle => rank!(input),
         // "Resource temporarily unavailable"
@@ -457,6 +458,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::Environment => rank!(environment).hidden(),
         ErrorTag::Tier0 => rank!(tier0).hidden(),
         // Daemon disconnected with nothing in stderr, likely SIGKILLed.
+        // How a daemon was lost, which says less than any tag about why.
+        ErrorTag::ServerSigkill => rank!(environment),
         ErrorTag::DaemonDisconnect => rank!(environment),
         // Could not determine the BuckVersion
         ErrorTag::BuckVersionError => rank!(tier0),
@@ -471,6 +474,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // happens, it's probably because the user tried to shut down with Ctrl+C and something
         // about that didn't work
         ErrorTag::InterruptedByDaemonShutdown => rank!(input),
+        ErrorTag::DaemonInactivityTimeout => rank!(input),
         ErrorTag::DaemonIsBusy => rank!(input).exit_code(ExitCode::DaemonIsBusy),
         ErrorTag::DaemonPreempted => rank!(input).exit_code(ExitCode::DaemonPreempted),
         ErrorTag::ConfigureAttr => rank!(input),
@@ -490,6 +494,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::InputPathNotADirectory => rank!(input),
         ErrorTag::StarlarkFail => rank!(input),
         ErrorTag::StarlarkStackOverflow => rank!(input),
+        ErrorTag::StarlarkHeapLimit => rank!(input),
+        ErrorTag::StarlarkTickLimit => rank!(input),
         ErrorTag::StarlarkValue => rank!(input),
         ErrorTag::StarlarkFunction => rank!(input),
         ErrorTag::StarlarkScope => rank!(input),
@@ -497,7 +503,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::StarlarkNativeInput => rank!(input),
         ErrorTag::StarlarkRuntimeTypeError => rank!(input),
         ErrorTag::Visibility => rank!(input),
-        ErrorTag::Buck1Flavor => rank!(input),
         ErrorTag::TestDeadlineExpired => rank!(input),
         ErrorTag::TestListingFailed => rank!(input),
         ErrorTag::TestFailed => rank!(input),
@@ -513,6 +518,9 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // exhausted resource, and set the signal to yellow, not red.
         ErrorTag::ReResourceExhausted => rank!(input).exit_code(ExitCode::InfraError),
         ErrorTag::ReUserQuota => rank!(input).exit_code(ExitCode::InfraError),
+        // The action kept taking down the RE worker running it; the platform
+        // attributes that to the action.
+        ErrorTag::ReActionLostWorkers => rank!(input),
         // Test runner hit fatal errors during test execution
         ErrorTag::TestFatal => rank!(input),
 
@@ -658,7 +666,17 @@ mod tests {
         assert_eq!(
             Some(ErrorTag::ServerPanicked),
             best_tag([ErrorTag::ServerPanicked, ErrorTag::WatchmanTimeout])
-        )
+        );
+        for explained in [ErrorTag::ServerMemoryPressure, ErrorTag::ServerPanicked] {
+            assert_eq!(
+                Some(explained),
+                best_tag([ErrorTag::ServerSigkill, explained])
+            );
+        }
+        assert_eq!(
+            Some(ErrorTag::ServerSigkill),
+            best_tag([ErrorTag::ServerSigkill, ErrorTag::DaemonDisconnect])
+        );
     }
 
     #[test]

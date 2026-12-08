@@ -66,7 +66,6 @@ use crate::values::ValueError;
 use crate::values::ValueIdentity;
 use crate::values::ValueTyped;
 use crate::values::bool::value::VALUE_FALSE_TRUE;
-use crate::values::demand::request_value_impl;
 use crate::values::dict::Dict;
 use crate::values::dict::value::DictGen;
 use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
@@ -859,7 +858,7 @@ impl<'v> Value<'v> {
     }
 
     pub(crate) fn name_for_call_stack(self) -> String {
-        self.get_ref().name_for_call_stack(self)
+        self.get_ref().name_for_call_stack()
     }
 
     /// Convert the value to JSON.
@@ -892,7 +891,7 @@ impl<'v> Value<'v> {
     /// Produce an iterable from a value.
     #[inline]
     pub fn iterate(self, heap: Heap<'v>) -> crate::Result<StarlarkIterator<'v>> {
-        let iter = self.get_ref().iterate(self, heap)?;
+        let iter = self.get_ref().iterate(heap)?;
         Ok(StarlarkIterator::new(iter, heap))
     }
 
@@ -974,32 +973,47 @@ impl<'v> Value<'v> {
         }
     }
 
+    /// Whether the value's representation is `T`: the test of
+    /// [`downcast_ref`](Self::downcast_ref), without the reference. A handle is made from this,
+    /// since testing the `Option` of a reference costs a check that the reference is not null.
+    #[inline]
+    pub(crate) fn has_representation<T: StarlarkValue<'v>>(self) -> bool {
+        if T::static_type_id() == StarlarkStr::static_type_id() {
+            self.is_str()
+        } else if PointerI32::type_is_pointer_i32::<T>() {
+            self.unpack_inline_int().is_some()
+        } else {
+            match self.0.unpack_ptr() {
+                None => false,
+                Some(entry) => {
+                    // A forward or a reservation is not a `T`, and which of the two it is
+                    // does not matter here. Decoding it with `state` in every downcast,
+                    // together with the panic of `state` on a tag that is neither, was 2%
+                    // of the CPU time of an analysis. A debug build decodes it all the
+                    // same, for that panic.
+                    debug_assert!(
+                        entry.is_value()
+                            || !matches!(entry.state(), AValueHeapEntryState::Value(_))
+                    );
+                    // SAFETY: just checked to be a live value.
+                    entry.is_value()
+                        && unsafe { self.0.value_header_ptr_unchecked() }
+                            .unpack()
+                            .is::<T>()
+                }
+            }
+        }
+    }
+
     /// Get a reference to underlying data or [`None`]
     /// if contained object has different type than requested.
     #[inline]
     pub fn downcast_ref<T: StarlarkValue<'v>>(self) -> Option<&'v T> {
-        if T::static_type_id() == StarlarkStr::static_type_id() {
-            if self.is_str() {
-                // SAFETY: we just checked this is string, and requested type is string.
-                Some(unsafe { self.downcast_ref_unchecked() })
-            } else {
-                None
-            }
-        } else if PointerI32::type_is_pointer_i32::<T>() {
-            if self.unpack_inline_int().is_some() {
-                // SAFETY: we just checked this is int, and requested type is int.
-                Some(unsafe { self.downcast_ref_unchecked() })
-            } else {
-                None
-            }
+        if self.has_representation::<T>() {
+            // SAFETY: the representation was just checked to be `T`.
+            Some(unsafe { self.downcast_ref_unchecked() })
         } else {
-            match self.0.unpack_ptr()?.state() {
-                // SAFETY: just checked to be a live value.
-                AValueHeapEntryState::Value(_) => unsafe { self.0.value_header_ptr_unchecked() }
-                    .unpack()
-                    .downcast_ref::<T>(),
-                AValueHeapEntryState::Forward(_) | AValueHeapEntryState::Reservation(_) => None,
-            }
+            None
         }
     }
 
@@ -1041,10 +1055,10 @@ impl<'v> Value<'v> {
     /// Return the attribute with the given name.
     pub fn get_attr(self, attribute: &str, heap: Heap<'v>) -> crate::Result<Option<Value<'v>>> {
         let aref = self.get_ref();
-        if let Some(methods) = aref.vtable().methods() {
+        if let Some(members) = aref.vtable().members() {
             let attribute = Hashed::new(attribute);
-            if let Some(v) = methods.get_hashed(attribute) {
-                return Ok(Some(v.at().bind(self, heap)?));
+            if let Some(member) = members.get_str(attribute) {
+                return Ok(Some(member.bind(self, heap)?));
             }
             Ok(aref.get_attr_hashed(attribute, heap))
         } else {
@@ -1064,8 +1078,8 @@ impl<'v> Value<'v> {
     /// [`get_attr`](Value::get_attr) succeeds, but potentially more efficient.
     pub fn has_attr(self, attribute: &str, heap: Heap<'v>) -> bool {
         let aref = self.get_ref();
-        if let Some(methods) = aref.vtable().methods() {
-            if methods.get(attribute).is_some() {
+        if let Some(members) = aref.vtable().members() {
+            if members.get_str(Hashed::new(attribute)).is_some() {
                 return true;
             }
         }
@@ -1076,20 +1090,17 @@ impl<'v> Value<'v> {
     /// `dir()` function.
     pub fn dir_attr(self) -> Vec<String> {
         let aref = self.get_ref();
-        let mut result = if let Some(methods) = aref.vtable().methods() {
-            let mut res = methods.names();
-            res.extend(aref.dir_attr());
-            res
-        } else {
-            aref.dir_attr()
-        };
+        let mut result = aref.dir_attr();
+        if let Some(members) = aref.vtable().members() {
+            result.extend(
+                members
+                    .members()
+                    .into_iter()
+                    .map(|member| member.name().to_owned()),
+            );
+        }
         result.sort();
         result
-    }
-
-    /// Request a value provided by [`StarlarkValue::provide`].
-    pub fn request_value<T: AnyLifetime<'v>>(self) -> Option<T> {
-        request_value_impl(self)
     }
 
     #[cold]
