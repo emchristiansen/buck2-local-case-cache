@@ -196,13 +196,19 @@ pub(crate) async fn kill_with_timeout(
         }
     };
 
-    hard_kill_impl(pid, time_req_sent, time_to_kill).await
+    hard_kill_impl(pid, info.pid_start_time, time_req_sent, time_to_kill).await
 }
 
 pub(crate) async fn hard_kill(info: &DaemonProcessInfo) -> buck2_error::Result<()> {
     let pid = Pid::from_i64(info.pid)?;
 
-    hard_kill_impl(pid, Instant::now(), FORCE_SHUTDOWN_TIMEOUT).await
+    hard_kill_impl(
+        pid,
+        info.pid_start_time,
+        Instant::now(),
+        FORCE_SHUTDOWN_TIMEOUT,
+    )
+    .await
 }
 
 pub(crate) async fn hard_kill_until(
@@ -214,11 +220,20 @@ pub(crate) async fn hard_kill_until(
     let deadline = deadline.down_deadline()?.deadline();
 
     let now = Instant::now();
-    hard_kill_impl(pid, now, deadline.saturating_duration_since(now)).await
+    hard_kill_impl(
+        pid,
+        info.pid_start_time,
+        now,
+        deadline.saturating_duration_since(now),
+    )
+    .await
 }
 
+/// Kills the daemon recorded as `pid` with `start_time`. A pid that no longer names the recorded
+/// daemon is not signalled: the daemon is gone, whatever now has its pid.
 async fn hard_kill_impl(
     pid: Pid,
+    start_time: u64,
     start_at: Instant,
     deadline: Duration,
 ) -> buck2_error::Result<()> {
@@ -231,7 +246,7 @@ async fn hard_kill_impl(
             .unwrap_or("<unknown>")
     );
 
-    let Some(handle) = kill::kill(pid)? else {
+    let Some(handle) = kill::kill_recorded(pid, start_time)? else {
         return Ok(());
     };
     let timestamp_after_kill = Instant::now();
