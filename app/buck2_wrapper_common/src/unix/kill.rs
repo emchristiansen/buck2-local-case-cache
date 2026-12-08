@@ -59,6 +59,60 @@ pub(crate) fn kill(pid: Pid) -> buck2_error::Result<Option<KilledProcessHandleIm
     }
 }
 
+/// Send `KILL` to `pid` if `is_target` holds both before and after a pidfd for it is opened. A pidfd
+/// refers to one process for good, so the signal cannot reach a process that reused the pid. A pid
+/// that names no process, or a thread other than a thread-group leader, is not signalled.
+#[cfg(target_os = "linux")]
+pub(crate) fn kill_if(
+    pid: Pid,
+    is_target: impl Fn() -> bool,
+) -> buck2_error::Result<Option<KilledProcessHandleImpl>> {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+
+    use nix::errno::Errno;
+    use nix::libc;
+
+    if !is_target() {
+        return Ok(None);
+    }
+    let pid_nix = pid.to_nix()?;
+    // SAFETY: `pidfd_open` takes no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_nix.as_raw(), 0) };
+    if fd < 0 {
+        return match Errno::last() {
+            // `EINVAL` (`ENOENT` on newer kernels): the pid is a thread, not a process.
+            Errno::ESRCH | Errno::EINVAL | Errno::ENOENT => Ok(None),
+            // Kernels before 5.3: a pid reused between the check and the signal gets it.
+            Errno::ENOSYS => kill(pid),
+            e => Err(e).with_buck_error_context(|| format!("Failed to open a pidfd for pid {pid}")),
+        };
+    }
+    // SAFETY: `pidfd_open` returned a new file descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    if !is_target() {
+        return Ok(None);
+    }
+    // SAFETY: `fd` is a pidfd; a null `siginfo` is allowed and sends a plain `SIGKILL`.
+    let res = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if res == 0 {
+        return Ok(Some(KilledProcessHandleImpl { pid }));
+    }
+    match Errno::last() {
+        Errno::ESRCH => Ok(None),
+        e => Err(e).with_buck_error_context(|| format!("Failed to kill pid {pid}")),
+    }
+}
+
 pub(crate) struct KilledProcessHandleImpl {
     pid: Pid,
 }

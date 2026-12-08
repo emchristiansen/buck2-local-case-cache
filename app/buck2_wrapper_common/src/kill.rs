@@ -135,6 +135,31 @@ pub fn kill(pid: Pid) -> buck2_error::Result<Option<KilledProcessHandle>> {
     }
 }
 
+/// Send `KILL` to the process recorded as `pid` with `start_time`, its [`process_start_time`], but
+/// only while that pid still names the recorded process.
+///
+/// Returns `None`, having sent nothing, when it does not: the process is gone, the record has no
+/// start time (`0`), or the pid now names another process or a thread of one. On Linux the signal
+/// goes through a pidfd opened after the identity check and checked again, so it cannot reach a
+/// process that reused the pid meanwhile. Elsewhere this is [`kill`].
+pub fn kill_recorded(
+    pid: Pid,
+    start_time: u64,
+) -> buck2_error::Result<Option<KilledProcessHandle>> {
+    #[cfg(target_os = "linux")]
+    let handle = imp::kill_if(pid, || {
+        start_time != 0
+            && process_start_time(Some(pid))
+                .is_some_and(|actual| actual.abs_diff(start_time) <= RECORDED_START_TIME_TOLERANCE)
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    let handle = {
+        let _unused = start_time;
+        imp::kill(pid)?
+    };
+    Ok(handle.map(|handle| KilledProcessHandle { handle }))
+}
+
 /// Emergency shutdown for a shared daemon on Linux. Tenant proxies among the descendants are
 /// left alone: each exits on its own once it sees the daemon gone, after clearing its slot.
 ///
@@ -532,6 +557,70 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(!status.success(), "the process should have been killed");
+        Ok(())
+    }
+
+    /// A recorded pid that is now the id of a thread of a live process is not signalled, even
+    /// when its start time matches: `pidfd_open` refuses a thread that is not a process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_kill_recorded_thread_id_is_not_signalled() -> buck2_error::Result<()> {
+        let (tid_sender, tid_receiver) = std::sync::mpsc::channel();
+        let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: `gettid` takes no arguments and cannot fail.
+            tid_sender
+                .send(unsafe { nix::libc::syscall(nix::libc::SYS_gettid) })
+                .unwrap();
+            let _stopped = stop_receiver.recv();
+        });
+        let tid = tid_receiver.recv().unwrap();
+        let pid = Pid::from_u32(tid as u32)?;
+        assert_ne!(pid.to_u32(), std::process::id());
+        let start = process_start_time(Some(pid))
+            .or_else(|| process_start_time(None))
+            .expect("start time available");
+        // Had the signal been sent to the thread id, it would have killed this test process.
+        assert!(super::kill_recorded(pid, start)?.is_none());
+        stop_sender.send(()).unwrap();
+        thread.join().unwrap();
+        Ok(())
+    }
+
+    /// Only a record whose start time names the running process gets it killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_kill_recorded_checks_start_time() -> buck2_error::Result<()> {
+        let mut command = background_command("sleep");
+        command
+            .arg("1000")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut process = command.spawn()?;
+        let pid = Pid::from_u32(process.id())?;
+        let start = process_start_time(Some(pid)).expect("process start time available");
+
+        assert!(
+            super::kill_recorded(pid, 0)?.is_none(),
+            "a record without a start time is not killed"
+        );
+        assert!(
+            super::kill_recorded(pid, start - super::RECORDED_START_TIME_TOLERANCE - 1)?.is_none(),
+            "a start time beyond the tolerance names another process"
+        );
+        assert!(
+            process.try_wait()?.is_none(),
+            "no signal reached the process"
+        );
+
+        let handle = super::kill_recorded(pid, start)?.expect("the recorded process is killed");
+        let status = process.wait()?;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(nix::libc::SIGKILL)
+        );
+        assert!(handle.has_exited()?);
         Ok(())
     }
 

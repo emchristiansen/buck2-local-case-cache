@@ -1676,10 +1676,11 @@ async fn try_connect_existing(
     match tokio::time::timeout(rem_duration, buckd_info.create_channel()).await {
         Ok(Ok(channel)) => Ok(channel),
         Ok(Err(_)) => {
-            let Ok(pid) = buckd_info.pid() else {
+            if buckd_info.pid().is_err() {
                 return Err(buck2_data::DaemonWasStartedReason::CouldNotLoadBuckdInfo);
-            };
-            let buckd_process_exists = process_exists(pid).unwrap_or(true);
+            }
+            // A pid that now names another process is a daemon that exited.
+            let buckd_process_exists = buckd_info.may_be_running().unwrap_or(true);
             if !buckd_process_exists {
                 // We don't delete the `buckd.info` file, and if we failed to connect,
                 // the most likely reason is that the daemon process doesn't exist.
