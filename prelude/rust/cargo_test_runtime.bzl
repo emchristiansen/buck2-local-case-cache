@@ -41,12 +41,10 @@ action's project root before any test or listing sees it, and refuses an unset,
 empty, absolute or escaping value. The entries are therefore written only for a
 libtest test (`framework = True`) that runs under that runner.
 
-No other writer may set them: a target that names any of them in `run_env`, any
-`CARGO_BIN_EXE_*` in `env`, or any of them in a `--project-relative-env` of its
-`args`, fails analysis. On a remote test the same holds for `HOME` and `TMPDIR`,
-in `env` as well as `run_env`. `env` may still carry a compile-time
-`CARGO_MANIFEST_DIR` for rustc; the runtime value above replaces it in the
-test's environment.
+A target that names any of these variables in `run_env` or in a `--project-relative-env` of its `args` fails analysis.
+Neither `env` nor `compile_env` may set a `CARGO_BIN_EXE_*` variable.
+On a remote test, `env` and `run_env` also reserve `HOME` and `TMPDIR`.
+A test may set `CARGO_MANIFEST_DIR` for rustc in `env`, and the runtime value above replaces it when the test runs.
 
 Every source file in `srcs` is also an input of the test action, at its
 project path, as in the checkout Cargo runs tests in. A test that reads its
@@ -124,8 +122,8 @@ def cargo_test_runtime_attrs() -> dict[str, Attr]:
             doc = """
                 Cargo binary name -> binary target. The prelude writes
                 `CARGO_BIN_EXE_<name>`: an absolute path at run time and a
-                project-relative path at compile time. Never put
-                `CARGO_BIN_EXE_*` into `env` or `run_env`.
+                project-relative path at compile time.
+                Never put `CARGO_BIN_EXE_*` into `env`, `compile_env`, or `run_env`.
             """,
         ),
         "runtime_tools": attrs.option(
@@ -282,12 +280,14 @@ def cargo_test_runtime(ctx: AnalysisContext, runner_applies: bool, remote: bool,
     remote_paths = _REMOTE_PATHS if remote else []
     account_homes = _REMOTE_ACCOUNT_HOME if remote else []
     label = ctx.label
-    for key in ctx.attrs.env:
-        if key.startswith(CARGO_BIN_EXE_PREFIX):
-            fail("{}: env must not set {}; use cargo_bin_exes".format(label, key))
-    for field in ["env", "run_env"]:
-        if CARGO_TARGET_TMPDIR in getattr(ctx.attrs, field):
-            fail("{}: {} must not set {}; the prelude writes it".format(label, field, CARGO_TARGET_TMPDIR))
+    for field in ["env", "compile_env"]:
+        for key in getattr(ctx.attrs, field):
+            if key.startswith(CARGO_BIN_EXE_PREFIX):
+                fail("{}: {} must not set {}; use cargo_bin_exes".format(label, field, key))
+            if key == CARGO_TARGET_TMPDIR:
+                fail("{}: {} must not set {}; the prelude writes it".format(label, field, key))
+    if CARGO_TARGET_TMPDIR in ctx.attrs.run_env:
+        fail("{}: run_env must not set {}; the prelude writes it".format(label, CARGO_TARGET_TMPDIR))
     bins = {}
     for name, dep in ctx.attrs.cargo_bin_exes.items():
         _check_bin_name(label, name)
