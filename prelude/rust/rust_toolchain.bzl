@@ -106,6 +106,9 @@ rust_toolchain_attrs = {
     "rustc_env": provider_field(dict[str, typing.Any], default = {}),
     # Hidden source required by the maintained workstation NativeLink worker.
     "trial_nix_manifest": provider_field(Artifact | None, default = None),
+    # Remote-only toolchains may omit dependency sources from Rust compile inputs.
+    # Keep them by default so local and remote macro expansion produces the same crate hashes.
+    "dependency_sources_are_compile_inputs": provider_field(bool, default = True),
     # Prefix for libtest test commands that runs each test in its own process.
     "test_process_runner": provider_field(RunInfo | None, default = None),
     # Prefix for a Rust test command that sets the host's secret read route.

@@ -1208,7 +1208,7 @@ def dependency_args(
     sources: bool = True,
 ) -> (cmd_args, cmd_args, list[(CrateName, Label)]):
     projection = crate_artifacts_projection(toolchain_info, dep_link_strategy, dep_metadata_kind)
-    if sources:
+    if sources and toolchain_info.dependency_sources_are_compile_inputs:
         args = cmd_args(hidden = crate_deps.graph.project_as_args(projection.args))
     else:
         rust_dep_link_strategy = strategy_info_link_strategy(toolchain_info, dep_link_strategy)
@@ -2224,6 +2224,8 @@ def _rustc_invoke(
 
     # A compile that bakes a checkout path runs here and is never cached.
     local_compile = getattr(ctx.attrs, "local_only_compile", False)
+    if local_compile and not toolchain_info.dependency_sources_are_compile_inputs:
+        fail("{}: local_only_compile needs a toolchain with dependency_sources_are_compile_inputs".format(ctx.label))
 
     # Save diagnostic outputs
     diag = "clippy" if is_clippy else "diag"
