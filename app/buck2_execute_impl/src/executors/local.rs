@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::ops::ControlFlow;
@@ -65,6 +66,7 @@ use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::request::NetworkAccess;
+use buck2_execute::execute::result::CommandCancellationReason;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::result::ContentBasedOutputsAt;
@@ -115,8 +117,8 @@ use host_sharing::host_sharing::HostSharingGuard;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 
-use crate::executors::worker::WorkerHandle;
 use crate::executors::worker::WorkerPool;
+use crate::executors::worker::WorkerRequest;
 use crate::sqlite::incremental_state_db::IncrementalDbState;
 
 #[derive(Debug, buck2_error::Error)]
@@ -311,11 +313,12 @@ impl LocalExecutor {
         liveliness_observer: impl LivelinessObserver + 'static,
         scratch_path: &ScratchPath,
         args: &[String],
-        worker: Option<&WorkerHandle>,
+        worker: Option<WorkerRequest>,
         env: &[(&str, StrOrOsStr<'_>)],
         cgroup: Option<CgroupPathBuf>,
         freeze_rx: impl ActionFreezeEventReceiver,
         network_access: Option<NetworkAccess>,
+        held: Arc<dyn Any + Send + Sync>,
     ) -> Result<
         (
             TimeSpan,
@@ -361,7 +364,7 @@ impl LocalExecutor {
                     })
                     .collect();
 
-                let stage = match worker {
+                let stage = match &worker {
                     None => buck2_data::LocalExecute {
                         command: Some(buck2_data::LocalCommand {
                             action_digest: action_digest.to_string(),
@@ -394,7 +397,13 @@ impl LocalExecutor {
                         .map(|(k, v)| (OsString::from(k), v.to_owned()))
                         .collect();
                     Ok(worker
-                        .exec_cmd(request.args(), env, request.timeout(), &liveliness_observer)
+                        .exec_cmd(
+                            request.args(),
+                            env,
+                            request.timeout(),
+                            &liveliness_observer,
+                            held,
+                        )
                         .await)
                 } else {
                     self.exec(
@@ -438,9 +447,10 @@ impl LocalExecutor {
         liveliness_observer: impl LivelinessObserver + 'static,
         scratch_path: &ScratchPath,
         args: &[String],
-        worker: Option<&WorkerHandle>,
+        worker: Option<WorkerRequest>,
         env: &[(&str, StrOrOsStr<'_>)],
         network_access: Option<NetworkAccess>,
+        held: &Arc<dyn Any + Send + Sync>,
     ) -> Result<
         (
             TimeSpan,
@@ -450,6 +460,7 @@ impl LocalExecutor {
         ),
         CommandExecutionResult,
     > {
+        let mut worker = worker;
         let (cgroup_session, mut start_future) =
             if worker.is_some() || request.skip_resource_control() {
                 (None, None)
@@ -525,11 +536,14 @@ impl LocalExecutor {
                     liveliness_observer,
                     scratch_path,
                     args,
-                    worker,
+                    // A worker's command has no cgroup session to be killed and retried
+                    // under, so its request is made once.
+                    worker.take(),
                     env,
                     cgroup_session.as_ref().map(|s| s.path.clone()),
                     freeze_rx,
                     network_access,
+                    held.dupe(),
                 )
                 .await;
 
@@ -577,6 +591,24 @@ impl LocalExecutor {
             return manager.error("no_args", LocalExecutionError::NoArgs);
         }
 
+        // Cancel-before-materialization: a supersede that landed while this action was queued
+        // must not pay for input fetch. Skip materialization entirely when the command's own
+        // liveliness has already ended (see `superseded_before_materialization`); the timing
+        // below carries zero materialization cost.
+        if superseded_before_materialization(&manager.inner.command_liveliness_observer).await {
+            return manager.cancel(
+                CommandExecutionKind::Local {
+                    digest: action_digest.dupe(),
+                    command: args.to_vec(),
+                    env: request.env().clone(),
+                    working_directory: request.working_directory().to_owned(),
+                    environment_rule: request.local_environment_rule(),
+                },
+                CommandCancellationReason::NotSpecified,
+                CommandExecutionMetadata::empty(TimeSpan::start_now().end_now()),
+            );
+        }
+
         manager.start_waiting_category(WaitingCategory::MaterializingInputs);
         let executor_stage_result = executor_stage_async(
             buck2_data::LocalStage {
@@ -622,12 +654,15 @@ impl LocalExecutor {
         // this function; its hold on the outputs lasts as long.
         let MaterializedInputPaths {
             scratch: scratch_path,
-            lease: _inputs_lease,
+            lease: inputs_lease,
             outputs: outputs_lease,
             ..
         } = materialized_inputs;
         // An action with neither outputs nor a scratch path has nothing to report under it.
-        let outputs_lease = outputs_lease.unwrap_or_else(WriteLease::noop);
+        let outputs_lease = Arc::new(outputs_lease.unwrap_or_else(WriteLease::noop));
+        // This call holds the leases to its end, and so does a worker's request, which may still
+        // be running the command after this call has returned.
+        let held: Arc<dyn Any + Send + Sync> = Arc::new((inputs_lease, outputs_lease.dupe()));
         // Set once the run's outputs have been collected: the leases `publish` returned over
         // them, none under the disk-state core, which join the outputs lease for the result's
         // readers.
@@ -742,7 +777,7 @@ impl LocalExecutor {
                 .boxed()
                 .await?;
 
-            let execution_kind = match worker {
+            let execution_kind = match &worker {
                 None => CommandExecutionKind::Local {
                     digest: action_digest.dupe(),
                     command: args.to_vec(),
@@ -767,9 +802,10 @@ impl LocalExecutor {
                     liveliness_observer,
                     &scratch_path,
                     args,
-                    worker.as_deref(),
+                    worker,
                     &env,
                     network_access,
+                    &held,
                 )
                 .await
             {
@@ -834,6 +870,11 @@ impl LocalExecutor {
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
                             memory_peak: None,
+                            execution_isa: s
+                                .execution_isa
+                                .as_deref()
+                                .and_then(buck2_data::ExecutionIsa::from_arch)
+                                .map(|isa| isa as i32),
                         });
 
                     if let Some(memory_peak) =
@@ -951,7 +992,7 @@ impl LocalExecutor {
         }
         .await;
         if let Some(mut published) = published {
-            published.push(outputs_lease.into_read_lease());
+            published.push(ReadLease::new(outputs_lease));
             result.held_outputs = Some(HeldOutputs {
                 lease: ReadLease::join(published),
                 content_based_at: self.content_based_outputs_at(),
@@ -1119,7 +1160,7 @@ impl LocalExecutor {
         _dispatcher: EventDispatcher,
     ) -> ControlFlow<
         CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
+        (Option<WorkerRequest>, CommandExecutionManagerWithClaim),
     > {
         ControlFlow::Continue((None, manager))
     }
@@ -1132,68 +1173,76 @@ impl LocalExecutor {
         dispatcher: EventDispatcher,
     ) -> ControlFlow<
         CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
+        (Option<WorkerRequest>, CommandExecutionManagerWithClaim),
     > {
         if let (Some(worker_spec), Some(worker_pool), ForkserverAccess::Client(_)) =
             (request.worker(), self.worker_pool.dupe(), &self.forkserver)
         {
-            let env = worker_spec
-                .env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-            let (new_worker, worker_fut) = worker_pool.get_or_create_worker(
-                worker_spec,
-                env,
-                &self.root,
-                self.forkserver.dupe(),
-                dispatcher,
-            );
+            // A request on the worker may pass its timeout between the pool handing the worker
+            // out and this action taking it for its own request. The worker is then to be
+            // killed, and the pool starts another.
+            loop {
+                let env = worker_spec
+                    .env
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+                let (new_worker, worker_fut) = worker_pool.get_or_create_worker(
+                    worker_spec,
+                    env,
+                    &self.root,
+                    self.forkserver.dupe(),
+                    dispatcher.dupe(),
+                );
 
-            if let Some(Ok(worker)) = worker_fut.peek() {
-                return ControlFlow::Continue((Some(worker.clone()), manager));
-            }
-
-            // Might make more sense for the stage to always be `WorkerWait` and for `WorkerInit` to be a separate, top level event
-            let stage = if new_worker {
-                buck2_data::LocalStage {
-                    stage: Some(
-                        buck2_data::WorkerInit {
-                            command: Some(buck2_data::WorkerInitCommand {
-                                argv: worker_spec.exe.clone(),
-                                env: worker_spec
-                                    .env
-                                    .iter()
-                                    .map(|(k, v)| buck2_data::EnvironmentEntry {
-                                        key: k.to_owned(),
-                                        value: v.to_owned(),
-                                    })
-                                    .collect(),
-                            }),
+                let worker = if let Some(Ok(worker)) = worker_fut.peek() {
+                    worker.dupe()
+                } else {
+                    // Might make more sense for the stage to always be `WorkerWait` and for `WorkerInit` to be a separate, top level event
+                    let stage = if new_worker {
+                        buck2_data::LocalStage {
+                            stage: Some(
+                                buck2_data::WorkerInit {
+                                    command: Some(buck2_data::WorkerInitCommand {
+                                        argv: worker_spec.exe.clone(),
+                                        env: worker_spec
+                                            .env
+                                            .iter()
+                                            .map(|(k, v)| buck2_data::EnvironmentEntry {
+                                                key: k.to_owned(),
+                                                value: v.to_owned(),
+                                            })
+                                            .collect(),
+                                    }),
+                                }
+                                .into(),
+                            ),
                         }
-                        .into(),
-                    ),
-                }
-            } else {
-                buck2_data::LocalStage {
-                    stage: Some(buck2_data::WorkerWait {}.into()),
-                }
-            };
-
-            match executor_stage_async(stage, worker_fut).await {
-                Ok(worker) => ControlFlow::Continue((Some(worker), manager)),
-                Err(e) => {
-                    let res = {
-                        let (manager, _missing_materialized_inputs) = check_inputs(
-                            manager,
-                            &self.artifact_fs,
-                            self.blocking_executor.as_ref(),
-                            request,
-                        )
-                        .await?;
-
-                        e.to_command_execution_result(request, manager)
+                    } else {
+                        buck2_data::LocalStage {
+                            stage: Some(buck2_data::WorkerWait {}.into()),
+                        }
                     };
-                    ControlFlow::Break(res)
+
+                    match executor_stage_async(stage, worker_fut).await {
+                        Ok(worker) => worker,
+                        Err(e) => {
+                            let res = {
+                                let (manager, _missing_materialized_inputs) = check_inputs(
+                                    manager,
+                                    &self.artifact_fs,
+                                    self.blocking_executor.as_ref(),
+                                    request,
+                                )
+                                .await?;
+
+                                e.to_command_execution_result(request, manager)
+                            };
+                            return ControlFlow::Break(res);
+                        }
+                    }
+                };
+                if let Some(worker_request) = worker.begin_request() {
+                    return ControlFlow::Continue((Some(worker_request), manager));
                 }
             }
         } else {
@@ -1348,6 +1397,17 @@ impl LocalExecutor {
     }
 }
 
+/// Whether a queued action was superseded before it fetched its inputs: its command's own
+/// liveliness ended (a superseded test session, or one past `--overall-timeout`; test executions
+/// run under a never-cancelled context, so liveliness is how a supersede reaches them). A hybrid
+/// local leg's claim guard is deliberately not part of this: the remote leg restores it when it
+/// fails after claiming, and the local leg then has to run as the fallback.
+async fn superseded_before_materialization(
+    command_liveliness: &Arc<dyn LivelinessObserver>,
+) -> bool {
+    !command_liveliness.is_alive().await
+}
+
 /// Fills every output at once, as input materialization fetches its roots, and answers with
 /// the first error once every fill has ended. None is abandoned over another's failure: a fill
 /// dropped part-way may go on writing under the lease.
@@ -1444,8 +1504,10 @@ impl PreparedCommandExecutor for LocalExecutor {
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalQueued {}.into()),
             },
-            self.host_sharing_broker
-                .acquire(request.host_sharing_requirements()),
+            self.host_sharing_broker.acquire_with_priority(
+                request.host_sharing_requirements(),
+                request.local_priority(),
+            ),
         )
         .await;
         manager.start_waiting_category(WaitingCategory::Unknown);
@@ -1946,6 +2008,7 @@ mod tests {
     use std::cell::Cell;
     use std::str;
 
+    use buck2_common::liveliness_observer::LivelinessGuard;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_core::cells::CellResolver;
     use buck2_core::cells::cell_root_path::CellRootPathBuf;
@@ -2161,5 +2224,47 @@ mod tests {
 
         gate.let_through(2);
         assert!(fills.await.is_err());
+    }
+
+    /// A hybrid local leg's manager liveliness is the command's own ANDed with the remote leg's
+    /// claim guard (hybrid.rs `local_exec_cmd`). RE cancels that guard when it claims and restores
+    /// it when it fails after claiming, so the leg must not be read as superseded while RE holds
+    /// its claim: only the command's own liveliness counts.
+    #[tokio::test]
+    async fn test_hybrid_claim_guard_is_not_a_supersede() {
+        let (command, _command_guard) = LivelinessGuard::create();
+        let (claim, claim_guard) = LivelinessGuard::create();
+        let leg: Arc<dyn LivelinessObserver> = Arc::new(command.dupe().and(claim));
+
+        let claimed = claim_guard.cancel();
+        assert!(
+            !leg.is_alive().await,
+            "the leg's liveliness reads ended while RE holds its claim"
+        );
+        assert!(
+            !superseded_before_materialization(&command).await,
+            "RE's claim alone must not cancel the local leg before materialization"
+        );
+
+        let _released = claimed.restore().expect("RE released its claim");
+        assert!(
+            leg.is_alive().await,
+            "the leg's liveliness is back once RE fails after claiming"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_superseded_when_command_liveliness_ends() {
+        let (command, command_guard) = LivelinessGuard::create();
+        assert!(
+            !superseded_before_materialization(&command).await,
+            "a live command is not superseded"
+        );
+
+        drop(command_guard);
+        assert!(
+            superseded_before_materialization(&command).await,
+            "a command whose own liveliness ended (a superseded test session) is superseded"
+        );
     }
 }

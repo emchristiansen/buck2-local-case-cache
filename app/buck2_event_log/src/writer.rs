@@ -23,12 +23,25 @@ use counting_reader::CountingReader;
 use pin_project::pin_project;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
+use tokio::io::BufWriter;
 
 use crate::read::EventLogPathBuf;
 use crate::utils::Compression;
 use crate::utils::LogMode;
 
 type EventLogWriter = Box<dyn AsyncWrite + Send + Sync + Unpin + 'static>;
+
+/// The level that a zstd event log is compressed at.
+pub(crate) const ZSTD_LEVEL: i32 = 9;
+
+/// How much of a zstd log is given to its file at once, unless the log is flushed. The
+/// compressor gives it in smaller pieces, and each write to a file is a task for the pool of
+/// blocking threads.
+const FILE_BUFFER_BYTES: usize = 64 << 10;
+
+/// The level that a log is written at when its uploader compresses it again at `ZSTD_LEVEL`.
+/// Its writer has less to do for each event, and so keeps up with more of them.
+pub(crate) const ZSTD_LEVEL_BEFORE_UPLOAD: i32 = 1;
 
 mod counting_reader {
     use super::*;
@@ -97,6 +110,7 @@ impl NamedEventLogWriter {
         file: impl AsyncWrite + std::marker::Send + std::marker::Unpin + std::marker::Sync + 'static,
         bytes_written: Option<Arc<AtomicU64>>,
         event_log_type: EventLogType,
+        zstd_level: i32,
     ) -> Self {
         let file = match path.encoding.compression {
             Compression::None => {
@@ -107,8 +121,11 @@ impl NamedEventLogWriter {
                 async_compression::Level::Fastest,
             )) as EventLogWriter,
             Compression::Zstd => Box::new(ZstdEncoder::with_quality(
-                CountingReader::new(file, bytes_written),
-                async_compression::Level::Precise(9),
+                BufWriter::with_capacity(
+                    FILE_BUFFER_BYTES,
+                    CountingReader::new(file, bytes_written),
+                ),
+                async_compression::Level::Precise(zstd_level),
             )) as EventLogWriter,
         };
         Self {
@@ -168,7 +185,14 @@ impl NamedEventLogWriter {
         Ok(())
     }
 
-    async fn write_all(&mut self, buf: &[u8]) -> buck2_error::Result<()> {
+    /// Whether the file is a protobuf event log, which holds an event as
+    /// `serialize_to_protobuf_length_delimited` encodes it.
+    pub(crate) fn holds_protobuf_records(&self) -> bool {
+        self.event_log_type == EventLogType::System
+            && matches!(self.path.encoding.mode, LogMode::Protobuf)
+    }
+
+    pub(crate) async fn write_all(&mut self, buf: &[u8]) -> buck2_error::Result<()> {
         match self.file.write_all(buf).await {
             Ok(_) => Ok(()),
             // What read the pipe that the user had the log copied to is gone. The command

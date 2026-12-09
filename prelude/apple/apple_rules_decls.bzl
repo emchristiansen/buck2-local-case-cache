@@ -58,8 +58,9 @@ load("@prelude//apple/user:target_sdk_version_transition.bzl", "apple_test_targe
 load("@prelude//apple/user:watch_transition.bzl", "watch_transition")
 load("@prelude//apple/validation:required_reasons_tools.bzl", "RequiredReasonsToolsInfo", "required_reasons_tools_impl")
 load("@prelude//cxx:attrs.bzl", "cxx_common")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "HeaderMode")
 load("@prelude//cxx:groups_types.bzl", "GroupFilterInfo", "Traversal")
-load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo", "HeaderMode")
+load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo")
 load("@prelude//cxx:link_groups_types.bzl", "LINK_GROUP_MAP_ATTR")
 load("@prelude//decls:common.bzl", "CxxRuntimeType", "CxxSourceType", "HeadersAsRawHeadersMode", "LinkableDepType", "buck")
 load("@prelude//decls:native_common.bzl", "native_common")
@@ -871,6 +872,15 @@ apple_package = prelude_rule(
             "package_name": attrs.option(attrs.string(), default = None),
             "packager": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
             "packager_args": attrs.list(attrs.arg(), default = []),
+            "parallel_ipa_packaging": attrs.option(
+                attrs.bool(),
+                default = None,
+                doc = """
+                When true, passes `--parallel` to the default `ipa_package_maker` tool to
+                parallelize compression and stream entries without a staging copy. When unset,
+                falls back to the `apple.parallel_ipa_packaging` buckconfig (default false).
+                """,
+            ),
             "prepackaged_validators": attrs.list(
                 attrs.one_of(
                     attrs.exec_dep(providers = [RunInfo]),
@@ -880,6 +890,7 @@ apple_package = prelude_rule(
             ),
             "_ipa_compression_level": attrs.enum(IpaCompressionLevel.values()),
             "_ipa_package": attrs.dep(),
+            "_parallel_ipa_packaging": attrs.bool(default = False),
         }
         | apple_common.apple_tools_arg()
     ),
@@ -1081,7 +1092,6 @@ apple_test = prelude_rule(
         | apple_common.codesign_identity_arg()
         | apple_common.defaults_arg()
         | apple_common.deps_arg()
-        | cxx_common.exported_deps_arg()
         | apple_common.devirt_enabled_arg()
         | apple_common.diagnostics_arg()
         | apple_common.enable_cxx_interop_arg()
@@ -1112,9 +1122,6 @@ apple_test = prelude_rule(
             "destination_specifier": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),
             "entitlements_file": attrs.option(attrs.source(), default = None),
             "env": attrs.option(attrs.dict(key = attrs.string(), value = attrs.arg(exec_group = DefaultExecGroup), sorted = False), default = None),
-            # Need to keep both `exported_headers` and `headers` for Swift mixed modules
-            # to hide C++ code importing.
-            "exported_headers": attrs.named_set(attrs.source(), sorted = True, default = []),
             "exported_lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "exported_linker_flags": attrs.list(attrs.arg(), default = []),
             "exported_post_linker_flags": attrs.list(attrs.arg(), default = []),

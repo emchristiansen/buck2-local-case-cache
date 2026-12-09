@@ -8,6 +8,8 @@
 
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
+    "AsCompilerInfo",
+    "AsmCompilerInfo",
     "BinaryUtilitiesInfo",
     "CCompilerInfo",
     "CvtresCompilerInfo",
@@ -16,6 +18,7 @@ load(
     "CxxPlatformInfo",
     "CxxToolchainInfo",
     "DepTrackingMode",
+    "HeaderMode",
     "LinkerInfo",
     "LinkerType",
     "PicBehavior",
@@ -23,11 +26,10 @@ load(
     "RuntimeDependencyHandling",
     "ShlibInterfacesMode",
 )
-load("@prelude//cxx:headers.bzl", "HeaderMode")
 load("@prelude//cxx:linker.bzl", "is_pdb_generated")
 load("@prelude//decls:common.bzl", "buck")
-load("@prelude//linking:link_info.bzl", "LinkOrdering", "LinkStyle")
-load("@prelude//linking:lto.bzl", "LtoMode")
+load("@prelude//linking:link_info.bzl", "LinkOrdering")
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 
 CxxToolsInfo = provider(
@@ -204,12 +206,12 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
                 compiler_type = cxx_tools_info.compiler_type,
                 supports_content_based_paths = ctx.attrs.supports_content_based_paths,
             ),
-            as_compiler_info = CCompilerInfo(
+            as_compiler_info = AsCompilerInfo(
                 compiler = _run_info(cxx_tools_info.compiler),
                 compiler_type = cxx_tools_info.compiler_type,
                 supports_content_based_paths = ctx.attrs.supports_content_based_paths,
             ),
-            asm_compiler_info = CCompilerInfo(
+            asm_compiler_info = AsmCompilerInfo(
                 compiler = _run_info(cxx_tools_info.asm_compiler),
                 compiler_type = cxx_tools_info.asm_compiler_type,
             ),

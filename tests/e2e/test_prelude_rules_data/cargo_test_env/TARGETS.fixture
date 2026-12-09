@@ -1,0 +1,16 @@
+load(":defs.bzl", "cargo_test_env")
+
+cargo_test_env(
+    name = "bin_exe",
+    compile_env = {"CARGO_BIN_EXE_probe": "undeclared"},
+)
+
+cargo_test_env(
+    name = "target_tmpdir",
+    compile_env = {"CARGO_TARGET_TMPDIR": "undeclared"},
+)
+
+cargo_test_env(
+    name = "ordinary",
+    compile_env = {"BUILD_MODE": "probe"},
+)

@@ -240,10 +240,12 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::IoStaleNfsHandle => rank!(environment),
         ErrorTag::InvalidBuckOut => rank!(environment),
         ErrorTag::BuckdExeDeleted => rank!(environment),
+        ErrorTag::ForkserverStateDeleted => rank!(environment),
         ErrorTag::MissingProjectRoot => rank!(environment),
         ErrorTag::MissingHomeDir => rank!(environment),
         // Typically a checkout replaced the directory the daemon was started in.
         ErrorTag::DaemonStaleWorkingDir => rank!(environment),
+        ErrorTag::DaemonRestartMemoryPressure => rank!(environment),
         ErrorTag::ActionOom => rank!(environment).root_cause(),
         ErrorTag::DotslashError => rank!(environment),
         ErrorTag::SaplingNotFound => rank!(environment),
@@ -276,6 +278,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::BuckdInfoParseError => rank!(tier0),
         ErrorTag::MissingCommandResult => rank!(tier0),
         ErrorTag::DaemonWontDieFromKill => rank!(tier0),
+        ErrorTag::IsolationDirDeleted => rank!(tier0),
         ErrorTag::GrpcResponseMessageTooLarge => rank!(tier0),
         ErrorTag::ReClientCrash => rank!(tier0),
         ErrorTag::ReUnknownTcode => rank!(tier0),
@@ -521,6 +524,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // The action kept taking down the RE worker running it; the platform
         // attributes that to the action.
         ErrorTag::ReActionLostWorkers => rank!(input),
+        ErrorTag::ReUnsupportedDigestFunction => rank!(input),
         // Test runner hit fatal errors during test execution
         ErrorTag::TestFatal => rank!(input),
 

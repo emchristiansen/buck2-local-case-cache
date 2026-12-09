@@ -1233,6 +1233,42 @@ async fn test_unidaemon_failed_proxy_publication_releases_generation(
     killed
 }
 
+/// A proxy that exits before it publishes is reported by its exit status and what it wrote to
+/// its stderr, which the daemon's launcher would otherwise see only as a lost liveness link.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_proxy_exit_at_startup_is_reported(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    buck.set_env("BUCK2_TEST_PROXY_EXIT_AT_STARTUP", "exiting");
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let victim = isolated_buck(&tenants[0], "exiting");
+    let result = async {
+        tenants[1].build(&["//:tenant_value"]).await?;
+        let daemon = daemon_pid(&tenants[1]).await?;
+        let failure = victim.build(&["//:tenant_value"]).await.expect_failure();
+        failure
+            .assert_stderr_matches(
+                r"Launching tenant proxy: Tenant proxy exited during startup \(exit status: [1-9]\d*\)",
+            )
+            .assert_stderr_matches("BUCK2_TEST_PROXY_EXIT_AT_STARTUP. names .exiting");
+        // The slot's log keeps the first proxy's output; the next failure quotes only its own.
+        let quoted = |stderr: &str| stderr.matches("names `exiting`").count();
+        assert!(quoted(&failure.stderr) >= 1);
+        let again = victim.build(&["//:tenant_value"]).await.expect_failure();
+        assert_eq!(quoted(&again.stderr), quoted(&failure.stderr), "{}", again.stderr);
+        assert!(!proxy_slot(&victim).join("buckd.info").exists());
+        let entries = debug_tenants(&tenants[1]).await?;
+        assert!(!isolations(&entries)?.contains(&"exiting"));
+        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
 #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
 async fn test_unidaemon_repo_killall_preserves_other_checkout(
     buck: &Buck,
@@ -2109,6 +2145,88 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
     Ok(())
 }
 
+/// The state a shared daemon kept under its checkout, which it removes only when it exits
+/// normally, is removed by a client of that checkout that finds the namespace exited, as the
+/// namespace directory is: set aside under the namespace's lock, then removed. A namespace
+/// whose directory is already gone, removed by a client of another checkout, is found by the
+/// lifetime lock file it leaves under the home.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_exited_namespace_state_is_pruned(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenant = unidaemon_checkouts(buck, tmp_path, false)?.swap_remove(0);
+    let sibling = tmp_path
+        .join("home")
+        .join(".buck")
+        .join("buckd")
+        .join(".unidaemons")
+        .join("0".repeat(64))
+        .join("v2");
+    std::fs::create_dir_all(&sibling)?;
+    std::fs::write(
+        sibling.join("buckd.info"),
+        namespace_record(exited_process_pid().await?, 1),
+    )?;
+    // What daemons of that namespace, and of one whose directory is already gone, left behind.
+    let locks = tmp_path
+        .join("home")
+        .join(".buck")
+        .join("buckd")
+        .join(".unidaemon_locks");
+    std::fs::create_dir_all(&locks)?;
+    std::fs::write(locks.join(format!("{}.alive", "1".repeat(64))), "")?;
+    // A lock file whose namespace left no state here: not worth a namespace directory.
+    std::fs::write(locks.join(format!("{}.alive", "2".repeat(64))), "")?;
+    let state_root = tenant.cwd().join("buck-out").join("._buck2");
+    let left: Vec<PathBuf> = ["0".repeat(64), "1".repeat(64)]
+        .iter()
+        .flat_map(|key| {
+            let state_root = &state_root;
+            ["forkserver", "stash", "re_logs"]
+                .iter()
+                .map(move |kind| state_root.join(kind).join(key))
+        })
+        .collect();
+    for dir in &left {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("leftover"), "an exited daemon's")?;
+    }
+    let result = async {
+        tenant.build(&["//:tenant_value"]).await?;
+        tenant.build(&["//:tenant_value"]).await?;
+        assert!(!sibling.exists(), "the exited sibling namespace was pruned");
+        for dir in &left {
+            assert!(!dir.exists(), "{} was set aside", dir.display());
+        }
+        // Removed within the command's budget, which a few files do not exhaust.
+        assert!(
+            !state_root.join("exited").exists(),
+            "the state set aside was removed"
+        );
+        let own = state_root
+            .join("forkserver")
+            .join(namespace_name(tmp_path)?);
+        assert!(own.is_dir(), "the live namespace's state was left alone");
+        assert!(
+            !sibling
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("2".repeat(64))
+                .exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = tenant.kill().await;
+    result?;
+    killed?;
+    Ok(())
+}
+
 #[buck_test(
     data_dir = "test_daemon_data",
     skip_for_os = ["windows", "darwin"],
@@ -2234,6 +2352,33 @@ async fn test_killall_repo_reports_damaged_slot_metadata(buck: &Buck) -> anyhow:
     let killed = tenant.kill().await;
     result?;
     killed?;
+    Ok(())
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_tenant_lifecycle_lock_wait_outlasts_a_daemon_start(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.targets(&["//:rule"]).await?;
+    let path = proxy_slot(buck).join("buckd.lifecycle");
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)?;
+    lock.lock()?;
+    let start = Instant::now();
+    let failure = buck
+        .targets(&["//:rule"])
+        .env("BUCKD_STARTUP_INIT_TIMEOUT", "2")
+        .await
+        .expect_failure();
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(4), "gave up after {waited:?}");
+    failure.assert_stderr_matches("Error locking buckd.lifecycle of `");
+    failure.assert_stderr_matches("holds while it starts, replaces or stops the checkout's daemon");
+    drop(lock);
+    buck.targets(&["//:rule"]).await?;
+    buck.kill().await?;
     Ok(())
 }
 
@@ -2450,4 +2595,37 @@ fn has_a_file(dir: &Path) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+async fn settled_worker_runtime_tasks(buck: &Buck) -> anyhow::Result<u64> {
+    let mut fewest = u64::MAX;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let status = buck.status(&["--include-tokio-runtime-metrics"]).await?;
+        let status: Value = serde_json::from_str(&status.stdout)?;
+        let tasks = status["tokio_runtime_metrics"]["num_alive_tasks"]
+            .as_u64()
+            .context("status should report the worker runtime's tasks")?;
+        fewest = fewest.min(tasks);
+    }
+    Ok(fewest)
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_joined_tenant_runs_on_worker_runtime(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    tenants[0].build(&["//:tenant_value"]).await?;
+    let before = settled_worker_runtime_tasks(&tenants[0]).await?;
+    tenants[1].build(&["//:tenant_value"]).await?;
+    let after = settled_worker_runtime_tasks(&tenants[0]).await?;
+
+    assert!(
+        after > before,
+        "A tenant that joins a daemon should run its background tasks on the worker runtime: \
+         {before} tasks before it joined, {after} after"
+    );
+    Ok(())
 }

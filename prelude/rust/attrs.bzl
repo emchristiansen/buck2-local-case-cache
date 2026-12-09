@@ -184,7 +184,24 @@ def _build_and_run_env_arg():
             default = {},
             doc = """
     Set environment variables for this rule's invocations of rustc *and* during execution of
-     the tests. The environment variable values may include macros which are expanded.
+     the tests. The environment variable values may include macros which are expanded. Prefer
+     `compile_env` and `run_env`, which set a variable for only one of the two. Cannot be
+     combined with `compile_env`.
+""",
+        ),
+    }
+
+def _compile_env_arg():
+    return {
+        "compile_env": attrs.dict(
+            key = attrs.string(),
+            value = attrs.arg(),
+            sorted = False,
+            default = {},
+            doc = """
+    Set environment variables for this rule's invocations of rustc, but not during execution of
+     the tests. The environment variable values may include macros which are expanded. Cannot
+     be combined with `env`.
 """,
         ),
     }
@@ -246,6 +263,7 @@ rust_common = struct(
     env_arg = _env_arg,
     run_env_arg = _run_env_arg,
     build_and_run_env_arg = _build_and_run_env_arg,
+    compile_env_arg = _compile_env_arg,
     mapped_srcs_arg = mapped_srcs_arg,
     named_deps_arg = _named_deps_arg,
     rust_toolchain_arg = _rust_toolchain_arg,
@@ -320,7 +338,6 @@ def rust_common_attributes(is_binary: bool):
             """,
             ),
             "separate_debug_info": attrs.bool(default = False),
-            "use_content_based_paths": attrs.bool(default = True),
             "uses_restricted_rustc_flags": attrs.bool(default = False),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_target_os_type": buck.target_os_type_arg(),

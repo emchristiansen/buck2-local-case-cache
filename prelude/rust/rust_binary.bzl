@@ -29,6 +29,7 @@ load(
 load("@prelude//cxx:cxx_link_utility.bzl", "executable_shared_lib_arguments")
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
+    "PicBehavior",
     "RuntimeDependencyHandling",
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
@@ -61,14 +62,15 @@ load(
 )
 load(
     "@prelude//linking:link_info.bzl",
+    "LibOutputStyle",
     "LinkStrategy",
+    "get_lib_output_style",
     "process_link_strategy_for_pic_behavior",
     "unpack_link_args",
 )
 load(
     "@prelude//linking:linkable_graph.bzl",
     "create_linkable_graph",
-    "get_runtime_shared_libraries",
 )
 load(
     "@prelude//linking:shared_libraries.bzl",
@@ -460,7 +462,13 @@ def _rust_binary_common(
         # Only collect libs that would actually be built as shared libraries
         # given the current link strategy, matching cxx_binary behavior.
         linkable_graph = create_linkable_graph(ctx, deps = compile_ctx.crate_deps.linkable_graphs)
-        shlib_deps = get_runtime_shared_libraries(ctx.actions, linkable_graph, link_strategy)
+        for linkable_node in linkable_graph.nodes.traverse():
+            if linkable_node.linkable == None:
+                continue
+            preferred_linkage = linkable_node.linkable.preferred_linkage
+            output_style = get_lib_output_style(link_strategy, preferred_linkage, PicBehavior("supported"))
+            if output_style == LibOutputStyle("shared_lib") and not linkable_node.linkable.stub:
+                shlib_deps.append(merge_shared_libraries(ctx.actions, node = linkable_node.linkable.shared_libs))
 
     shlib_info = merge_shared_libraries(ctx.actions, deps = shlib_deps)
 
@@ -1128,6 +1136,8 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
     # Checked first, so a Miri-interpreted test meets it too: an opt-out needs its reason.
     supports_test_execution_caching = checked_test_execution_caching(ctx)
     _refuse_cached_host_bound_test(ctx, supports_test_execution_caching)
+    if ctx.attrs.env and ctx.attrs.compile_env:
+        fail("Cannot combine `env` with `compile_env`: set variables that rustc needs in `compile_env` and variables that the test needs in `run_env`")
     compile_ctx = compile_context(ctx, binary = True)
     toolchain_info = compile_ctx.toolchain_info
 
@@ -1366,6 +1376,7 @@ rust_test = prelude_rule(
         | rust_common.default_roots_arg()
         | rust_common.run_env_arg()
         | rust_common.build_and_run_env_arg()
+        | rust_common.compile_env_arg()
         | rust_binary_attrs_group(prefix = "")
         | rust_common_attributes(is_binary = True)
         | rust_analyzer_target_kind("test")

@@ -49,6 +49,7 @@ use crate::restarter::RestartState;
 use crate::signal_handler::with_simple_sigint_handler;
 use crate::subscribers::build_graph_stats::BuildGraphStats;
 use crate::subscribers::build_id_writer::BuildIdWriter;
+use crate::subscribers::daemon_event_log_upload::DaemonEventLogUpload;
 use crate::subscribers::event_log::EventLog;
 use crate::subscribers::health_check_subscriber::HealthCheckSubscriber;
 #[cfg(fbcode_build)]
@@ -122,16 +123,12 @@ fn update_events_ctx<T: StreamingCommand>(
         }
 
         if !event_log_opts.no_event_log {
-            // The daemon otherwise writes the command's log.
-            let log = ctx
-                .daemon_event_log
-                .is_none()
-                .then(|| command_event_log::<T>(ctx, paths));
-            let copies = event_log_copies(cmd, ctx);
-            if log.is_some() || copies.is_some() {
+            if ctx.daemon_event_log.is_some() {
+                subscribers.push(Box::<DaemonEventLogUpload>::default());
+            } else {
                 subscribers.push(Box::new(EventLog::new(
-                    log,
-                    copies,
+                    command_event_log::<T>(ctx, paths),
+                    event_log_copies(cmd, ctx),
                     ctx.working_dir.clone(),
                     cmd.sanitize_argv(ctx.argv.clone()),
                     ctx.start_time,
@@ -347,6 +344,10 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         self.event_log_opts()
     }
 
+    fn user_event_log(&self) -> &Option<PathArg> {
+        self.user_event_log()
+    }
+
     fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
         self.sanitize_argv(argv)
     }
@@ -368,6 +369,7 @@ fn command_event_log<T: StreamingCommand>(
             .buck_settings()
             .map(|settings| settings.invocation.event_log.retained_logs())
             .unwrap_or_else(|_| buck2_settings::EventLog::default().retained_logs()),
+        recompressed_for_upload: false,
     }
 }
 

@@ -142,6 +142,9 @@ use crate::materializers::deferred::io_handler::IoHandler;
 use crate::materializers::v2::clean_stale::Cleaner;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::index::DigestIndex;
+use crate::materializers::v2::symlink_targets::LinkTypes;
+use crate::materializers::v2::symlink_targets::PlannedRoots;
+use crate::materializers::v2::symlink_targets::Root;
 use crate::materializers::v2::task::Outcome;
 use crate::materializers::v2::task::Task;
 use crate::materializers::v2::tree::DiskTree;
@@ -199,6 +202,8 @@ pub struct DiskStateMaterializer<T: IoHandler + Allocative + 'static = DefaultIo
     materialize_final_artifacts: bool,
     /// Whether a reported root's files are made read-only (`buck2.readonly_outputs`).
     readonly_outputs: bool,
+    /// Whether a link's type, file or directory, is fixed when the link is made, as on Windows.
+    typed_links: bool,
     #[allocative(skip)]
     next_request: AtomicU64,
     #[allocative(skip)]
@@ -265,9 +270,10 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         let mut refused = Vec::new();
         for entry in sqlite_state.into_iter().flatten() {
             // Rows are trusted, as the deferred core trusts its own: what they say is on disk is
-            // tracked as such, and never checked against disk.
+            // tracked as such, and never checked against disk, link types included.
             let tracked = Tracked {
                 entry: DiskEntry::from_action(&entry.metadata),
+                links: entry.links,
                 last_access_time: entry.last_access_time,
                 classification: entry.classification,
             };
@@ -345,11 +351,27 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             blocking_executor,
             materialize_final_artifacts: configs.materialize_final_artifacts,
             readonly_outputs: configs.readonly_outputs,
+            typed_links: cfg!(windows),
             next_request: AtomicU64::new(0),
             shared,
             cleaner,
             entries_from_sqlite,
         })
+    }
+
+    /// Types links as Windows does, or not, whatever the platform.
+    #[cfg(test)]
+    pub(crate) fn type_links(&mut self, typed: bool) {
+        self.typed_links = typed;
+    }
+
+    /// The types `roots` gives the links of `root`, where links have types.
+    fn link_types(&self, roots: &PlannedRoots, root: &Root) -> LinkTypes {
+        if self.typed_links {
+            roots.link_types(&root.path, &root.entry)
+        } else {
+            LinkTypes::Untyped
+        }
     }
 
     /// Runs `f` on the processor thread with its state, and hands back what it returns.
@@ -408,6 +430,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         &self,
         guard: &RootGuard,
         entry: ArtifactMetadata,
+        links: LinkTypes,
         classification: ArtifactClassification,
     ) -> buck2_error::Result<()> {
         if self.readonly_outputs {
@@ -422,6 +445,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             hold,
             node: Tracked {
                 entry: DiskEntry::from_action(&entry),
+                links,
                 last_access_time: Timestamp::now(),
                 classification,
             },
@@ -445,6 +469,8 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         &self,
         granted: oneshot::Receiver<Granted>,
         root: &Root,
+        roots: Arc<PlannedRoots>,
+        links: LinkTypes,
         classification: ArtifactClassification,
         info: &Arc<CasDownloadInfo>,
         dispatcher: &EventDispatcher,
@@ -467,19 +493,33 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             }
             return Ok(held.into_guard());
         }
-        // A download of this very content that an earlier holder left running is taken over.
-        // Anything else running near the root is cancelled and waited for first: nothing may be
-        // writing there when this one does.
+        // A download of this very content that an earlier holder left running is taken over, if
+        // its link types serve this request's plan. Anything else running near the root is
+        // cancelled and waited for first: nothing may be writing there when this one does.
         let same = held.tasks.iter().position(|task| {
             task.root() == root.path
                 && !task.is_cancelled()
                 && artifact_metadata_matches_entry(task.entry(), &root.entry)
+                && task.links().serves(&links)
         });
         held.settle_except(same).await;
         if held.tasks.is_empty() {
+            // Only keep the request plan in the running download when Windows link creation
+            // actually needs it, so canceled downloads on Unix or link-free roots do not retain
+            // sibling roots in memory.
+            let download_roots = if !self.typed_links {
+                None
+            } else if matches!(&links, LinkTypes::Typed(typed) if !typed.is_empty()) {
+                Some(roots)
+            } else if contains_external_symlink(&root.entry) {
+                Some(Arc::default())
+            } else {
+                None
+            };
             held.tasks.push(Task::spawn(
                 root.path.clone(),
                 root.entry.dupe(),
+                links,
                 download_task(
                     self.io.dupe(),
                     self.blocking_executor.dupe(),
@@ -488,17 +528,24 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
                     self.sender.dupe(),
                     root.path.clone(),
                     root.entry.dupe(),
+                    download_roots,
                     exclusions,
                     info.dupe(),
                     dispatcher.dupe(),
                 ),
             ));
         }
+        let reported_links = held.tasks[0].links().dupe();
         match finished(held.finish().await) {
             Ok(()) => {
-                self.report(held.guard(), root.entry.dupe(), classification)
-                    .await
-                    .map_err(failed)?;
+                self.report(
+                    held.guard(),
+                    root.entry.dupe(),
+                    reported_links,
+                    classification,
+                )
+                .await
+                .map_err(failed)?;
                 Ok(held.into_guard())
             }
             Err(SharedMaterializingError::Error(e)) => Err(failed(e)),
@@ -566,12 +613,18 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
     }
 
     /// Records content this daemon produced at the guard's root, an action's output: the stash
-    /// takes it first, since it is nowhere else, then it is reported as an intermediate output.
-    /// A download is reported through `report` alone: the CAS has it.
+    /// takes it first, since it is nowhere else, then it is reported as an intermediate output,
+    /// its links as the action typed them. A download is reported through `report` alone: the
+    /// CAS has it.
     async fn report_produced(&self, guard: &RootGuard, root: Root) -> buck2_error::Result<()> {
         self.stash(&root).await;
-        self.report(guard, root.entry, ArtifactClassification::IntermediateOnly)
-            .await
+        self.report(
+            guard,
+            root.entry,
+            LinkTypes::Untyped,
+            ArtifactClassification::IntermediateOnly,
+        )
+        .await
     }
 
     /// The roots behind a write lease this materializer handed out.
@@ -715,25 +768,50 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         let dispatcher = get_dispatcher();
 
         // One request for the inputs and the outputs, then one future per root.
+        let links: Vec<LinkTypes> = plan
+            .roots
+            .as_slice()
+            .iter()
+            .map(|root| self.link_types(&plan.roots, root))
+            .collect();
         let mut wants: Vec<(ProjectRelativePathBuf, Want)> = plan
             .roots
+            .as_slice()
             .iter()
-            .map(|root| (root.path.clone(), Want::Content(root.entry.dupe())))
+            .zip(&links)
+            .map(|(root, links)| {
+                (
+                    root.path.clone(),
+                    Want::Content(root.entry.dupe(), links.dupe()),
+                )
+            })
             .collect();
         let has_outputs = !outputs.is_empty();
         wants.extend(outputs.into_iter().map(|path| (path, Want::Write)));
         let (mut answers, withdraw) = self.acquire(wants)?;
-        let outputs = answers.split_off(plan.roots.len());
-        let inputs = join_all(plan.roots.iter().zip(answers).map(|(root, answer)| {
-            self.materialize_root(answer, root, classification, &info, &dispatcher)
-        }));
+        let outputs = answers.split_off(plan.roots.as_slice().len());
+        let answers = answers.into_iter().zip(links);
+        let inputs = join_all(plan.roots.as_slice().iter().zip(answers).map(
+            |(root, (answer, links))| {
+                self.materialize_root(
+                    answer,
+                    root,
+                    plan.roots.dupe(),
+                    links,
+                    classification,
+                    &info,
+                    &dispatcher,
+                )
+            },
+        ));
         let outputs = self.take_all(outputs);
         let (inputs, outputs) = futures::join!(inputs, outputs);
         let outputs = outputs?;
         withdraw.disarm();
 
-        let mut lease = Vec::with_capacity(plan.roots.len());
-        let mut failures: Vec<Option<MaterializationError>> = Vec::with_capacity(plan.roots.len());
+        let mut lease = Vec::with_capacity(plan.roots.as_slice().len());
+        let mut failures: Vec<Option<MaterializationError>> =
+            Vec::with_capacity(plan.roots.as_slice().len());
         for result in inputs {
             match result {
                 Ok(guard) => {
@@ -837,9 +915,11 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
     ) -> buck2_error::Result<DeclareMatchOutcome> {
         let all_match = self
             .on_processor(move |processor| {
-                let all_match = artifacts
-                    .iter()
-                    .all(|(path, value)| processor.tree.matches(path, value.entry()));
+                let all_match = artifacts.iter().all(|(path, value)| {
+                    processor
+                        .tree
+                        .matches(path, value.entry(), &LinkTypes::Untyped)
+                });
                 if all_match {
                     let now = Timestamp::now();
                     let mut change = TreeChange::default();
@@ -906,6 +986,12 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         }
         // The download of a content root with nothing excluded and no report at its end: what is
         // there goes, and the content comes from a tracked path, the store or the CAS.
+        let single_root = self.typed_links.then(|| {
+            Arc::new(PlannedRoots::new(vec![Root {
+                path: path.clone(),
+                entry: entry.dupe(),
+            }]))
+        });
         download_task(
             self.io.dupe(),
             self.blocking_executor.dupe(),
@@ -914,6 +1000,7 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
             self.sender.dupe(),
             path,
             entry,
+            single_root,
             Vec::new(),
             Arc::new(CasDownloadInfo::new_tracked(re_use_case)),
             get_dispatcher(),
@@ -1177,14 +1264,6 @@ impl std::fmt::Display for TrackedDisplay {
 
 impl MaterializerEntry for TrackedDisplay {}
 
-/// One path with the entry that is, or is to be, there. Never a non-exhaustive directory: those
-/// are scaffolding around the roots inside them and are split up front.
-#[derive(Debug)]
-struct Root {
-    path: ProjectRelativePathBuf,
-    entry: ArtifactMetadata,
-}
-
 /// Splits `entry` at `path` into the roots it stands for: itself, unless it is a non-exhaustive
 /// directory, in which case each child in turn. Roots outside buck-out (a dep region rooted in a
 /// source tree) are dropped: nothing there is the materializer's to write.
@@ -1219,7 +1298,7 @@ fn split(
 
 /// A request's pairs as the roots the materializer works on.
 struct RequestPlan {
-    roots: Vec<Root>,
+    roots: Arc<PlannedRoots>,
     /// For each pair of the request, the indices of the roots it needs.
     pair_roots: Vec<Vec<usize>>,
 }
@@ -1275,13 +1354,16 @@ impl RequestPlan {
                 pair_roots[pair].push(root);
             }
         }
-        Self { roots, pair_roots }
+        Self {
+            roots: Arc::new(PlannedRoots::new(roots)),
+            pair_roots,
+        }
     }
 
     /// A plan that asks for nothing, for `pairs` pairs that all succeed.
     fn nothing(pairs: usize) -> Self {
         Self {
-            roots: Vec::new(),
+            roots: Arc::default(),
             pair_roots: vec![Vec::new(); pairs],
         }
     }
@@ -1300,6 +1382,7 @@ fn download_task<T: IoHandler>(
     sender: Sender,
     root: ProjectRelativePathBuf,
     entry: ArtifactMetadata,
+    roots: Option<Arc<PlannedRoots>>,
     exclusions: Vec<ProjectRelativePathBuf>,
     info: Arc<CasDownloadInfo>,
     dispatcher: EventDispatcher,
@@ -1417,6 +1500,7 @@ fn download_task<T: IoHandler>(
                 root,
                 Arc::new(ArtifactMaterializationMethod::CasDownload { info }),
                 delta,
+                roots,
                 dispatcher,
                 cancellations,
             )
@@ -1426,6 +1510,20 @@ fn download_task<T: IoHandler>(
         maybe_proxy_current_span(parent_span, move || with_dispatcher_async(scope, download))
             .boxed()
     }
+}
+
+/// Whether `entry` is, or contains, an external symlink.
+fn contains_external_symlink(entry: &ArtifactMetadata) -> bool {
+    let mut walk = unordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
+    while let Some((_, entry)) = walk.next() {
+        if matches!(
+            entry,
+            DirectoryEntry::Leaf(ActionDirectoryMember::ExternalSymlink(_))
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A file a root needs on disk.
@@ -2319,6 +2417,7 @@ impl Processor {
                 table.insert_disk_entry(
                     path,
                     &tracked.entry,
+                    &tracked.links,
                     tracked.last_access_time,
                     tracked.classification,
                 )?;
@@ -2390,11 +2489,15 @@ impl Processor {
 mod tests {
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_execute::artifact_utils::ArtifactValueBuilder;
     use buck2_execute::directory::ActionDirectoryBuilder;
     use buck2_execute::directory::ActionDirectoryMember;
+    use buck2_execute::directory::new_symlink;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
+    use crate::materializers::io::materialize_dirs_and_syms;
+    use crate::materializers::v2::symlink_targets::LinkType;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())
@@ -2509,9 +2612,173 @@ mod tests {
             ],
             &buck_out,
         );
-        let roots: Vec<&str> = plan.roots.iter().map(|root| root.path.as_str()).collect();
+        let roots: Vec<&str> = plan
+            .roots
+            .as_slice()
+            .iter()
+            .map(|root| root.path.as_str())
+            .collect();
         assert_eq!(roots, vec!["buck-out/d", "buck-out/e"]);
         assert_eq!(plan.pair_roots, vec![vec![0], vec![0], vec![1], vec![]]);
+    }
+
+    #[test]
+    fn test_link_type_follows_chains_to_a_directory() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = temp.path();
+        let outer = path("buck-out/config/outer");
+        let middle = path("buck-out/config/middle");
+        let inner = path("buck-out/config/inner");
+        let target = path("buck-out/content/out");
+        let mut builder = ArtifactValueBuilder::new(fs, DigestConfig::testing_default());
+        builder.add_symlink(&middle, &outer)?;
+        builder.add_symlink(&inner, &middle)?;
+        builder.add_symlinked(
+            &ArtifactValue::new(dir(&[("child", "content")]), None),
+            target.clone(),
+            &inner,
+        )?;
+        let value = builder.build(&outer)?;
+        let plan = RequestPlan::new(&[(outer.clone(), value)], &path("buck-out"));
+
+        // Every hop of the chain infers a directory, without anything on disk.
+        for root in plan.roots.as_slice() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = &root.entry {
+                assert_eq!(
+                    plan.roots
+                        .link_type(root.path.as_forward_relative_path(), link.target()),
+                    Some(LinkType::Directory),
+                    "{}",
+                    root.path
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_link_type_is_a_file_only_where_the_chain_ends_at_a_planned_file()
+    -> buck2_error::Result<()> {
+        let make_link = |p: &str, target: &str| -> buck2_error::Result<_> {
+            Ok((
+                path(p),
+                ArtifactValue::new(DirectoryEntry::Leaf(new_symlink(target)?), None),
+            ))
+        };
+        let plan = RequestPlan::new(
+            &[
+                make_link("buck-out/a", "b")?,
+                make_link("buck-out/b", "a")?,
+                make_link("buck-out/c", "missing")?,
+                make_link("buck-out/d", "payload")?,
+                make_link("buck-out/e", "../../outside")?,
+                make_link("buck-out/f", "d")?,
+                (
+                    path("buck-out/payload"),
+                    ArtifactValue::new(file("x"), None),
+                ),
+            ],
+            &path("buck-out"),
+        );
+        let roots = &plan.roots;
+        // A loop, a missing target and a target outside the plan leave the type to the disk.
+        let expected = [
+            ("buck-out/a", None),
+            ("buck-out/b", None),
+            ("buck-out/c", None),
+            ("buck-out/d", Some(LinkType::File)),
+            ("buck-out/e", None),
+            ("buck-out/f", Some(LinkType::File)),
+        ];
+        for (p, link_type) in expected {
+            let root = roots
+                .as_slice()
+                .iter()
+                .find(|root| root.path.as_str() == p)
+                .expect("every link is a root of the plan");
+            let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = &root.entry else {
+                panic!("`{p}` is a link");
+            };
+            assert_eq!(
+                roots.link_type(root.path.as_forward_relative_path(), link.target()),
+                link_type,
+                "{p}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_planned_links_take_their_type_from_the_plan() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = temp.path();
+        let mut builder = ActionDirectoryBuilder::empty_exhaustive();
+        for (p, entry) in [
+            ("out/child", file("content")),
+            ("payload.txt", file("payload")),
+            ("link", DirectoryEntry::Leaf(new_symlink("out")?)),
+            ("middle", DirectoryEntry::Leaf(new_symlink("link")?)),
+            (
+                "file_link",
+                DirectoryEntry::Leaf(new_symlink("payload.txt")?),
+            ),
+        ] {
+            builder
+                .insert(
+                    ForwardRelativePath::unchecked_new(p),
+                    entry.map_dir(|d| d.into_builder()),
+                )
+                .unwrap();
+        }
+        builder.mark_uniformly_exhaustive();
+        let entry: ArtifactMetadata = DirectoryEntry::Dir(
+            builder
+                .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+                .shared(&*INTERNER),
+        );
+        let root = path("buck-out/x");
+        let roots = PlannedRoots::new(vec![Root {
+            path: root.clone(),
+            entry: entry.dupe(),
+        }]);
+        let dest = fs.resolve(&root);
+        let at = |name: &str| dest.join(ForwardRelativePath::unchecked_new(name));
+        // An older directory, which a reader may still hold, is where the plan puts a file.
+        std::fs::create_dir_all(at("payload.txt/old"))?;
+
+        materialize_dirs_and_syms(entry.as_ref(), &dest, Some((fs, &roots)))?;
+
+        // Every link keeps its target, though nothing it points at is on disk yet.
+        for (link, target) in [
+            ("link", "out"),
+            ("middle", "link"),
+            ("file_link", "payload.txt"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(at(link))?.file_name(),
+                std::path::Path::new(target).file_name(),
+                "{link}"
+            );
+        }
+        // Only Windows records a link's type: the plan proves `link` and `middle`, through
+        // `link`, directory links, while `file_link` points at a file, whatever is there now.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            for (link, is_dir) in [("link", true), ("middle", true), ("file_link", false)] {
+                let file_type = std::fs::symlink_metadata(at(link))?.file_type();
+                assert_eq!(file_type.is_symlink_dir(), is_dir, "{link}");
+            }
+        }
+
+        // The directory link resolves once its target downloads, and the file link once its
+        // file replaces the older directory.
+        fs.write_file(path("buck-out/x/out/child"), "content", false)?;
+        assert_eq!(std::fs::read_to_string(at("link/child"))?, "content");
+        std::fs::remove_dir_all(at("payload.txt"))?;
+        fs.write_file(path("buck-out/x/payload.txt"), "payload", false)?;
+        assert_eq!(std::fs::read_to_string(at("file_link"))?, "payload");
+        Ok(())
     }
 
     #[test]
