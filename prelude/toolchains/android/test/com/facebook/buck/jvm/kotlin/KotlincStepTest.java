@@ -14,16 +14,26 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.facebook.buck.core.build.execution.context.IsolatedExecutionContext;
 import com.facebook.buck.core.filesystems.AbsPath;
 import com.facebook.buck.core.filesystems.RelPath;
+import com.facebook.buck.jvm.cd.command.kotlin.LanguageVersion;
+import com.facebook.buck.jvm.core.BuildTargetValue;
+import com.facebook.buck.jvm.java.CompilerOutputPaths;
+import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
+import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.ClasspathChanges;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlinSourceChanges;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlincMode;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.RebuildReason;
 import com.facebook.buck.testutil.TemporaryPaths;
+import com.facebook.buck.util.Verbosity;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedSet;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -439,6 +449,167 @@ public class KotlincStepTest {
     assertEquals(ImmutableList.of("src/A.kt"), Files.readAllLines(list));
   }
 
+  private static final String ABI_GEN_OPTION = "plugin:com.facebook.k2.jvm.abi.gen:";
+  private static final String ABI_GEN_GRADLE_OPTION = "plugin:com.facebook.k2.jvm.abi.gen.gradle:";
+
+  @Test
+  public void gradleOnlyOptionsOfTheToolchainFailTheStep() {
+    for (String option :
+        ImmutableList.of(
+            "inexactTypesFile=/tmp/inexact.txt",
+            "inexactTypesSourceRoots=/tmp/roots.txt",
+            "standInSources=/tmp/standins.txt",
+            "standInIndex=/tmp/index.txt",
+            "lazyStandIns=true",
+            "standInClassesDir=/tmp/standin-classes",
+            "standInJvmDefault=no-compatibility",
+            "standInJvmDefaultPaths=/tmp/modes.txt",
+            "stubInferredTypeCheck=true",
+            "unreadableImplicitTypes=true",
+            "unreadableDeclarations=/tmp/unreadable.txt",
+            "stubbedValueClasses=/tmp/value-classes.txt",
+            "draft=true",
+            "unknownReturnValueStatus=resolved",
+            "stubsgenDir=/tmp/stubs",
+            "stubsClassDir=/tmp/stubs-classes",
+            "stubsgenSkipJavaImports=true")) {
+      assertGradleOnly(ImmutableList.of(option), ImmutableList.of());
+    }
+    assertGradleOnly(
+        ImmutableList.of("composableInlineBodies=true", "inexactTypesSourceRoots=/tmp/roots.txt"),
+        ImmutableList.of());
+    assertGradleOnly(
+        ImmutableList.of("composableInlineBodies=true," + ABI_GEN_GRADLE_OPTION + "draft=true"),
+        ImmutableList.of());
+  }
+
+  @Test
+  public void gradleOnlyPluginIdAndOptionsOfTheExtraArgumentsFailTheStep() {
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "inexactTypesFile=/tmp/inexact.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "standInIndex=/tmp/index.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "anyFutureGradleOption=true"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_OPTION + "inexactTypesFile=/tmp/inexact.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P " + ABI_GEN_OPTION + "inexactTypesSourceRoots=/tmp/roots.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_OPTION + "standInSources=/tmp/standins.txt"));
+    assertGradleOnly(ImmutableList.of(), ImmutableList.of("-P", ABI_GEN_OPTION + "draft=true"));
+    assertGradleOnly(
+        ImmutableList.of(), ImmutableList.of("-P", ABI_GEN_OPTION + "stubsgenDir=/tmp/stubs"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of(
+            "-P",
+            ABI_GEN_OPTION
+                + "uncomputedApplierSeverity=error,"
+                + ABI_GEN_GRADLE_OPTION
+                + "standInIndex=/tmp/index.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of(
+            "-P",
+            ABI_GEN_OPTION
+                + "uncomputedApplierSeverity=error,"
+                + ABI_GEN_OPTION
+                + "inexactTypesFile=/tmp/inexact.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "draft=true"));
+  }
+
+  @Test
+  public void otherKosabiOptionsStillReachTheAbiGenPlugin() {
+    ImmutableList<String> options =
+        sourceOnlyAbiOptions(
+            ImmutableList.of("composableInlineBodies=true"),
+            ImmutableList.of(
+                "-P",
+                ABI_GEN_OPTION + "uncomputedApplierSeverity=error",
+                "-P",
+                "plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt",
+                "-P",
+                "plugin:com.example.other:draft=true"),
+            ImmutableList.of());
+
+    assertTrue(options.contains(ABI_GEN_OPTION + "composableInlineBodies=true"));
+    assertTrue(options.contains(ABI_GEN_OPTION + "uncomputedApplierSeverity=error"));
+    assertTrue(options.contains("plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt"));
+    assertTrue(options.contains("plugin:com.example.other:draft=true"));
+  }
+
+  private static void assertGradleOnly(
+      ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> extraArguments) {
+    assertGradleOnly(kosabiJvmAbiGenOptions, extraArguments, ImmutableList.of());
+  }
+
+  private static void assertGradleOnly(
+      ImmutableList<String> kosabiJvmAbiGenOptions,
+      ImmutableList<String> extraArguments,
+      ImmutableList<String> verboseModeOnlyExtraArguments) {
+    IllegalStateException error =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                sourceOnlyAbiOptions(
+                    kosabiJvmAbiGenOptions, extraArguments, verboseModeOnlyExtraArguments));
+    assertTrue(error.getMessage(), error.getMessage().contains("Gradle-only Kosabi options"));
+  }
+
+  /** The kotlinc options of a source-only ABI step that runs k2-jvm-abi-gen. */
+  private static ImmutableList<String> sourceOnlyAbiOptions(
+      ImmutableList<String> kosabiJvmAbiGenOptions,
+      ImmutableList<String> extraArguments,
+      ImmutableList<String> verboseModeOnlyExtraArguments) {
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(TEST_ROOT);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("abi"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            mock(Kotlinc.class),
+            extraArguments,
+            verboseModeOnlyExtraArguments,
+            mock(CompilerOutputPaths.class),
+            false,
+            RelPath.get("buck-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN, path("k2-jvm-abi-gen.jar")),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            mock(KotlinCDAnalytics.class),
+            mock(LanguageVersion.class),
+            true,
+            false,
+            "off",
+            kosabiJvmAbiGenOptions,
+            false);
+    return step.getOptions(context, ImmutableList.of());
+  }
+
   private static KotlincMode.Incremental incrementalMode(
       AbsPath workingDir, @Nullable RebuildReason rebuildReason) {
     return new KotlincMode.Incremental(
@@ -453,5 +624,94 @@ public class KotlincStepTest {
 
   private static AbsPath path(String relativePath) {
     return TEST_ROOT.resolve(relativePath);
+  }
+
+  @Test
+  public void effectiveJvmDefaultModeReadsLastFlagAndNormalizesLegacyNames() {
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xlambdas=class")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=no-compatibility")));
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=enable")));
+    assertEquals(
+        "disable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=disable")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=all")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=all-compatibility")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default=no-compatibility", "-jvm-default=enable")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=compatibility")));
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=bogus")));
+  }
+
+  @Test
+  public void effectiveJvmDefaultModeReadsTheTwoTokenForm() {
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default", "no-compatibility")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default", "no-compatibility", "-jvm-default=enable")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of(
+                "-Xjvm-default=all-compatibility", "-jvm-default", "no-compatibility")));
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default", "bogus")));
+    assertEquals("enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default", "all")));
+    assertEquals(
+        "disable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-Xjvm-default", "disable")));
+  }
+
+  @Test
+  public void effectiveJvmDefaultModeSkipsEmptyArgumentsAndResetsOnEmptyValues() {
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default", "", "no-compatibility")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-jvm-default=")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=", "-jvm-default=")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default=no-compatibility", "-jvm-default=")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-Xjvm-default=")));
+  }
+
+  @Test
+  public void effectiveJvmDefaultModePrefersTheCurrentFlagOverTheLegacyOne() {
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default=no-compatibility", "-Xjvm-default=all-compatibility")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-jvm-default", "enable")));
   }
 }

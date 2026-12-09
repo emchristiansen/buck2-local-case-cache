@@ -63,6 +63,35 @@ It takes `[android] sdk_path` from `$ANDROID_HOME` when that is set.
   absolute path; otherwise it uses the `adb` on `PATH`. `[android] adb` names
   another one for `buck2 install`.
 
+## Manifests of Gradle projects
+
+A Gradle project declares the app's package (`namespace`), `minSdk` and
+`targetSdk` in its build file, not in `AndroidManifest.xml`. Set them in
+`manifest_entries`:
+
+```python
+android_binary(
+    name = "app",
+    keystore = ":debug",
+    manifest_entries = {
+        "min_sdk_version": 24,
+        "namespace": "com.example.app",
+        "target_sdk_version": 35,
+    },
+    manifest_skeleton = "src/main/AndroidManifest.xml",
+    deps = [...],
+)
+```
+
+`namespace` becomes the package of the merged manifest and of the app's `R`
+class. The manifest merger checks the libraries' manifests against the two SDK
+versions, as Gradle does.
+
+For an `applicationId` other than the namespace, such as one with an
+`applicationIdSuffix`, also set `"application_id"`. The app installs under it
+and `${applicationId}` in the manifests becomes it, while the manifest's class
+names and the `R` class stay in the namespace.
+
 ## App bundles
 
 `android_bundle` builds an AAB. It needs a version code, which bundletool
@@ -161,6 +190,24 @@ The `cpu_filters` values are `arm64`, `armv7`, `x86` and `x86_64`, for the ABIs
   that target Android 15 and later.
 - strips them with the NDK's `llvm-strip` and gives them a build ID.
 
+## Core library desugaring
+
+To call `java.*` APIs that are newer than the app's min SDK, such as `java.time`
+below API 26, turn on core library desugaring, as `isCoreLibraryDesugaringEnabled`
+does in Gradle:
+
+```ini
+[android]
+  core_library_desugaring = true
+```
+
+D8 then rewrites those calls to `desugar_jdk_libs` 2.1.5, which `android_binary`
+adds to the APK in dex files of its own. Set `min_sdk_version` on the
+`android_binary`; without it, D8 assumes the oldest API level and the APK gets
+the whole library. The secondary dexes must stay raw, the default
+`dex_compression`, and below a `min_sdk_version` of 21 the binary needs
+`use_split_dex = True`.
+
 ## Dependencies from Maven
 
 The demo app declares each library from Maven as a `remote_file` and an
@@ -193,8 +240,13 @@ python3 maven_to_buck.py app/libs/external_deps.txt --out app/libs --package //a
 ```
 
 It adds the libraries' dependencies, picks one version of each library as Gradle
-does, and writes one BUCK file per library. To change a version, edit the list
-and run it again.
+does, and writes one BUCK file per library. Of a Kotlin Multiplatform library,
+such as `androidx.compose.ui:ui`, it takes the Android module Gradle would take,
+`ui-android`. A BOM in the list, such as
+`androidx.compose:compose-bom:2025.01.00`, versions the libraries listed as
+`group:artifact`, as Gradle's `platform()` does. A Gradle project can pass its
+version catalog, `gradle/libs.versions.toml`, instead of a list. To change a
+version, edit the list or the catalog and run it again.
 
 ## IntelliJ and Android Studio
 

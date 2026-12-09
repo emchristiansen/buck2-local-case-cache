@@ -35,6 +35,7 @@ use crate::typing::Ty;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::set::SetMut;
 use crate::values::set::SetRef;
@@ -43,7 +44,7 @@ use crate::values::set::value::SetGen;
 use crate::values::set::value::SetRepr;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
+use crate::values::type_expr::wrong_entry;
 
 /// A Starlark set. `StarlarkSet<'v>` is the type `set`, and `StarlarkSet<'v, T>` is `set[T]`,
 /// a set whose items are of the type `T`.
@@ -113,6 +114,19 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkSet<'v, T> {
             .all(|x| T::matches(x))
             .then_some(StarlarkSet::of_repr(repr))
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        SetRepr::of_value(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = SetRepr::of_value(value).and_then(|repr| {
+            let item = repr.to_ref().iter().find(|x| !T::matches(*x))?;
+            Some(wrong_entry::<T>("an item", item))
+        });
+        (Self::starlark_type_repr(), why)
+    }
 }
 
 /// Every value is a `typing.Any`, so no change to the set's items can invalidate the check.
@@ -123,24 +137,19 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkSet<'v, T> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for StarlarkSet<'v, T> {
-    type Expr = Self;
-
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkSet<'v, T>>
+    for ValueOfAndGet<'v, StarlarkSet<'v, T>>
+{
     #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        Self::get(value)
-    }
-}
-
-impl<'v, T> From<StarlarkSet<'v, T>> for Value<'v> {
-    #[inline]
-    fn from(set: StarlarkSet<'v, T>) -> Value<'v> {
-        set.repr.to_value()
+    fn from(set: StarlarkSet<'v, T>) -> Self {
+        // The items were `T`s when this was read, which is all a handle says, and this is
+        // what the value was read as.
+        ValueOfAndGet::new_unchecked(set.to_value(), set)
     }
 }
 
@@ -195,7 +204,7 @@ impl<'v, T> StarlarkSet<'v, T> {
     /// iterated. Not public, for that panic: the crate's own code holds it across nothing
     /// that could read the set.
     #[inline]
-    pub(crate) fn mutable(self) -> crate::Result<SetMut<'v>> {
+    pub(crate) fn mutable(self) -> anyhow::Result<SetMut<'v>> {
         self.repr.to_mut()
     }
 
@@ -264,8 +273,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkSet<'v, T> {
     /// The handle to this set, for a field or a return.
     #[inline]
     pub fn handle(self) -> ValueOf<'v, Self> {
-        // The items were `T`s when this was read, which is all a handle says.
-        ValueOf::new_unchecked(self.to_value())
+        ValueOfAndGet::from(self).handle()
     }
 
     /// The items. Each is checked to be a `T` as it is read, since the set may have been
@@ -389,6 +397,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkSet<'v, T>> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v> for StarlarkSet<'v, T> {
+    type Key = StarlarkSet<'v>;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::assert;
@@ -396,6 +408,7 @@ mod tests {
     use crate::values::StarlarkTypeExpr;
     use crate::values::UnpackValue;
     use crate::values::ValueOf;
+    use crate::values::ValueOfAndGet;
     use crate::values::int::IntView;
     use crate::values::set::StarlarkSet;
     use crate::values::set::value::SetData;
@@ -405,7 +418,8 @@ mod tests {
     fn test_reading() {
         let set = assert::pass("set([1, 2, 3])");
         let set = set.as_ref().value();
-        let (handle, reading) = ValueOf::<StarlarkSet<IntView>>::new_with_get(set).unwrap();
+        let read = ValueOfAndGet::<StarlarkSet<IntView>>::new(set).unwrap();
+        let (handle, reading) = (read.handle(), read.get());
         assert!(reading.to_value().ptr_eq(set));
         assert!(reading.handle().to_value().ptr_eq(set));
         assert_eq!(3, reading.len());
@@ -424,7 +438,7 @@ mod tests {
     fn test_the_set_type_and_a_set_of_anything_are_one() {
         assert_eq!(
             <StarlarkSet as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkSet as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::set(crate::typing::Ty::any()),
         );
     }
 
@@ -451,7 +465,7 @@ mod tests {
             // An item that is no longer a `T` is an error where it is read.
             reading
                 .untyped()
-                .insert(ValueOf::new_unchecked(heap.alloc("s").to_value()))
+                .insert(ValueOf::from(heap.alloc("s").to_value()))
                 .unwrap();
             assert!(reading.iter().last().unwrap().is_err());
             assert!(reading.remove(one.to_value()).unwrap());

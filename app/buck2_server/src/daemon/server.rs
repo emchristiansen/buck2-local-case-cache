@@ -12,6 +12,7 @@ use std::future;
 use std::io;
 use std::io::Write;
 use std::marker::PhantomData;
+use std::mem;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -140,12 +141,14 @@ use crate::ctx::ServerCommandContext;
 use crate::daemon::crash::crash;
 use crate::daemon::dice::TenantDiceProvider;
 use crate::daemon::event_log::daemon_event_log;
+use crate::daemon::event_log::end_logs;
 use crate::daemon::multi_event_stream::MultiEventStream;
 use crate::daemon::server_allocative::spawn_allocative;
 use crate::daemon::state::DaemonState;
 use crate::daemon::state::Registrant;
 use crate::file_status::file_status_command;
 use crate::hydration::hydration_command;
+use crate::memory_pressure_restart::wait_for_restart_reason;
 use crate::new_generic::new_generic_command;
 use crate::paging::EvictionGate;
 use crate::paging::cancel_active_page_out;
@@ -368,6 +371,16 @@ impl TenantStateInitPreferences {
                 .daemon_buck_settings()
                 .hydration
                 .key_read_ahead(),
+            projection_fingerprints: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .projection_fingerprints(),
+            compact_retained_memory: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .compact_retained_memory(),
         })?;
         let data = configure_dice_data_for_buck(DiceRootConfiguration {
             io,
@@ -424,6 +437,8 @@ pub(crate) struct BuckdServerData {
     start_time: prost_types::Timestamp,
     start_instant: Instant,
     daemon_shutdown: Arc<DaemonShutdown>,
+    /// This daemon runs as a thread inside its only client (`--no-buckd`).
+    in_process: bool,
     daemon_state: Arc<DaemonState>,
     #[allocative(skip)]
     cert_state: CertState,
@@ -440,22 +455,30 @@ pub(crate) struct BuckdServerData {
 /// How long a daemon that is restarting gives its commands to hear of it.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The most of the shutdown budget the daemon's final resource-control report may take.
+const SHUTDOWN_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The shutdown of the daemon that this process runs. An in-process daemon's is not kept
 /// here: its client is the only one that could start another.
 static DAEMON_SHUTDOWN: Mutex<Weak<DaemonShutdown>> = Mutex::new(Weak::new());
 
-/// Shuts the daemon down for `error`, for its clients to start another. An in-process daemon
-/// is left running.
+/// Shuts the daemon down for `error`, for its clients to start another and run their commands
+/// again. An in-process daemon is left running.
 pub fn restart_daemon(error: &buck2_error::Error) {
     let Some(daemon_shutdown) = DAEMON_SHUTDOWN.lock().upgrade() else {
         return;
     };
-    let shutdown = buck2_data::DaemonShutdown {
+    daemon_shutdown.start_shutdown(restart_shutdown(error), Some(RESTART_TIMEOUT));
+}
+
+/// What a daemon that restarts for `error` tells its commands as it shuts down.
+fn restart_shutdown(error: &buck2_error::Error) -> buck2_data::DaemonShutdown {
+    buck2_data::DaemonShutdown {
         reason: format!("{error:#}"),
         callers: Vec::new(),
         error_tag: None,
-    };
-    daemon_shutdown.start_shutdown(shutdown, Some(RESTART_TIMEOUT));
+        restart_error: Some(Box::new(error.into())),
+    }
 }
 
 /// The BuckdServer implements the DaemonApi.
@@ -522,6 +545,7 @@ impl BuckdServer {
                 reason: "The final tenant was evicted".to_owned(),
                 callers: Vec::new(),
                 error_tag: None,
+                restart_error: None,
             },
             None,
         );
@@ -817,9 +841,9 @@ impl BuckdServer {
         };
 
         let cert_state = CertState::new().await;
-        certs_validation_background_job(cert_state.dupe()).await;
+        certs_validation_background_job(&rt, cert_state.dupe());
         #[cfg(unix)]
-        executable_cache::keep_cached_background_job()?;
+        executable_cache::keep_cached_background_job(&rt)?;
         // Keeps the variable in `buck2 help-env` on platforms without the job.
         #[cfg(not(unix))]
         buck2_core::buck2_env_name!("DOTSLASH_ARTIFACT_DIR");
@@ -867,6 +891,7 @@ impl BuckdServer {
             },
             start_instant: Instant::now(),
             daemon_shutdown,
+            in_process,
             daemon_state: daemon_state.clone(),
             cert_state,
             inactivity_config: inactivity_config.clone(),
@@ -909,6 +934,18 @@ impl BuckdServer {
         let shutdown_deadline = shutdown_deadline
             .await
             .unwrap_or_else(|_| tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT);
+        // The report gets a small slice of the budget, so that a stalled Scribe send cannot
+        // take the time the log flush and the DICE idle wait below are owed.
+        let report_deadline =
+            shutdown_deadline.min(tokio::time::Instant::now() + SHUTDOWN_REPORT_TIMEOUT);
+        if let Some(memory_tracker) = &daemon_state.data().memory_tracker
+            && timeout_at(report_deadline, memory_tracker.report_daemon_shutdown())
+                .await
+                .is_err()
+        {
+            eprintln!("timed out reporting the daemon's shutdown");
+        }
+        end_logs(shutdown_deadline).await;
         if timeout_at(shutdown_deadline, daemon_state.data().wait_for_dice_idle())
             .await
             .is_err()
@@ -980,10 +1017,14 @@ impl BuckdServer {
     /// The body of `run_streaming`, compiled once for all commands. `#[inline(never)]` keeps
     /// it from being inlined back into each command's `run_streaming` instantiation.
     #[inline(never)]
-    fn run_streaming_erased(
-        &self,
+    /// Starts `command` and returns the stream of its events. `observed_command` is the
+    /// caller's until the command's events are streamed: it is what observes the command
+    /// from the time that is started here, so that the caller can end it if this fails.
+    fn run_streaming_erased<'a>(
+        &'a self,
         command: Box<dyn ErasedStreamingCommand>,
-    ) -> BoxFuture<'_, buck2_error::Result<Response<ResponseStream>>> {
+        observed_command: &'a mut ObservedCommand,
+    ) -> BoxFuture<'a, buck2_error::Result<Response<ResponseStream>>> {
         Box::pin(async move {
             let command_start = Instant::now();
 
@@ -1032,27 +1073,20 @@ impl BuckdServer {
             let data = daemon_state.data();
             // Observed before the tenant is set up, so a command whose tenant fails to set up, or
             // whose client goes away meanwhile, is reported too.
-            let observed_command = ObservedCommand::start(
+            *observed_command = ObservedCommand::start(
                 dispatch.trace_id(),
                 client_ctx,
                 &data.tenant_paths_for_client_context(client_ctx)?,
                 &data.daemon_buck_settings().event_forwarding,
             )?;
-            let tenant = match data.tenant_for_client_context(client_ctx).await {
-                Ok(tenant) => tenant,
-                Err(e) => {
-                    let e = error_before_stream(self.0.cert_state.dupe(), e).await;
-                    observed_command.end(&error_to_command_result(e.dupe()));
-                    return Ok(error_to_response_stream(e));
-                }
-            };
+            let tenant = data.tenant_for_client_context(client_ctx).await?;
             let repo = tenant.repo.dupe();
 
             if let Some(event_log_events) = event_log_events
                 && let Some(request) = &client_ctx.daemon_event_log
                 && let Some(event_log) = event_log_events
                     .write(client_ctx, request, &repo.paths)
-                    .await
+                    .await?
             {
                 dispatch.instant_event(event_log);
             }
@@ -1154,11 +1188,13 @@ impl BuckdServer {
                 )
             });
 
+            let in_process = self.0.in_process;
+            let daemon_age = command_start.duration_since(self.0.start_instant);
             let cancellation = tenant.cancellation.clone();
             let resp = streaming(
                 events,
                 state,
-                observed_command,
+                mem::take(observed_command),
                 dispatch.dupe(),
                 daemon_shutdown_channel,
                 &cancellation,
@@ -1198,7 +1234,50 @@ impl BuckdServer {
                                 total_disk_space_bytes,
                             )?;
 
-                            let res = command.run(&context, dispatch.dupe()).await;
+                            // A restart interrupts this command too, and its client runs it
+                            // again only where commands are restarted.
+                            let restart_reason = async {
+                                if in_process
+                                    || !context.base_context.repo().restart_daemon_on_error
+                                {
+                                    return std::future::pending().await;
+                                }
+                                let settings = &context.buck_settings().daemon;
+                                wait_for_restart_reason(
+                                    &settings.resource_control,
+                                    &settings.hydration,
+                                    daemon_age,
+                                    context.base_context.tenant.dice_manager.unsafe_dice(),
+                                    context.base_context.daemon.memory_tracker.as_ref(),
+                                )
+                                .await
+                            };
+                            let res = {
+                                let run = command.run(&context, dispatch.dupe());
+                                futures::pin_mut!(run);
+                                tokio::select! {
+                                    res = &mut run => res,
+                                    reason = restart_reason => {
+                                        // The restart usually takes this command with it
+                                        // before it reaches `finalize`, so the command sends
+                                        // its paging telemetry now, while its client still
+                                        // listens. A command that does finish first sends it
+                                        // again in `finalize`, and its client keeps the later.
+                                        context.emit_paging_summary().await;
+                                        let error = buck2_error!(
+                                            ErrorTag::DaemonRestartMemoryPressure,
+                                            "The buck2 daemon is restarting: {reason}"
+                                        );
+                                        let _reported = tag_error!(
+                                            "daemon_restart_memory_pressure",
+                                            error,
+                                            daemon_restart_requested: true,
+                                            task: false
+                                        );
+                                        run.await
+                                    }
+                                }
+                            };
 
                             // Build failures are reported inside a successful response, so the
                             // command's own result does not say whether a deferred read failed.
@@ -1307,11 +1386,18 @@ impl BuckdServer {
             _types: PhantomData,
         });
 
-        match self.run_streaming_erased(command).await {
+        let mut observed_command = ObservedCommand::default();
+        match self
+            .run_streaming_erased(command, &mut observed_command)
+            .await
+        {
             Ok(resp) => Ok(resp),
-            Err(e) => Ok(error_to_response_stream(
-                error_before_stream(self.0.cert_state.dupe(), e).await,
-            )),
+            Err(e) => {
+                let e = error_before_stream(self.0.cert_state.dupe(), e).await;
+                // The error is the result of a command that was observed to start.
+                observed_command.end(&error_to_command_result(e.dupe()));
+                Ok(error_to_response_stream(e))
+            }
         }
     }
 
@@ -1719,6 +1805,7 @@ impl DaemonApi for BuckdServer {
                 reason: req.reason,
                 callers: req.callers,
                 error_tag: None,
+                restart_error: None,
             };
 
             if self.0.daemon_state.data().routing().is_shared() {
@@ -2490,7 +2577,7 @@ impl DaemonApi for BuckdServer {
                 && let Some(request) = &client_ctx.daemon_event_log
                 && let Some(event_log) = event_log_events
                     .write(client_ctx, request, &tenant.repo.paths)
-                    .await
+                    .await?
             {
                 dispatcher.instant_event(event_log);
             }
@@ -2961,10 +3048,14 @@ async fn inactivity_timeout(
         reason,
         callers: Vec::new(),
         error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
+        restart_error: None,
     })
 }
 
 // Unix only: Windows refuses to delete an executable that is running.
+//
+// FIXME(jtbraun): Delete once every installed DotSlash keeps artifacts that a live process is
+// running (D121566551).
 #[cfg(unix)]
 mod executable_cache {
     use std::env;
@@ -2977,6 +3068,7 @@ mod executable_cache {
     use buck2_core::soft_error_or_panic;
     use buck2_fs::async_fs_util;
     use buck2_fs::paths::abs_path::AbsPathBuf;
+    use tokio::runtime::Handle;
 
     /// The directory whose mtime the launcher that cached this binary reads to tell whether the
     /// binary is in use.
@@ -2995,7 +3087,7 @@ mod executable_cache {
 
     /// A cache cleaner that judges use by mtime takes a daemon no client has run through the
     /// launcher for a while to be unused, and deletes the binary it is running.
-    pub(super) fn keep_cached_background_job() -> buck2_error::Result<()> {
+    pub(super) fn keep_cached_background_job(rt: &Handle) -> buck2_error::Result<()> {
         let dir = match cache_dir() {
             Ok(Some(dir)) => dir,
             Ok(None) => return Ok(()),
@@ -3005,7 +3097,7 @@ mod executable_cache {
             }
         };
 
-        tokio::task::spawn(async move {
+        rt.spawn(async move {
             const INTERVAL: Duration = Duration::from_secs(60 * 60);
             let mut reported = false;
             loop {
@@ -3026,8 +3118,8 @@ mod executable_cache {
     }
 }
 
-async fn certs_validation_background_job(cert_state: CertState) {
-    tokio::task::spawn(async move {
+fn certs_validation_background_job(rt: &Handle, cert_state: CertState) {
+    rt.spawn(async move {
         const CERTS_VALIDATION_INTERVAL: u64 = 60 * 60; // 1 hour
         loop {
             tokio::time::sleep(Duration::from_secs(CERTS_VALIDATION_INTERVAL)).await;
@@ -3225,6 +3317,20 @@ mod tests {
     use super::*;
     use crate::active_commands::ActiveCommandDropGuard;
     use crate::active_commands::REGISTRY_TEST_LOCK;
+
+    #[test]
+    fn test_restart_shuts_the_daemon_down_with_the_error_it_restarts_for() {
+        let tag = ErrorTag::DaemonRestartMemoryPressure;
+        let shutdown = restart_shutdown(&buck2_error!(tag, "memory pressure was 60%"));
+        assert_eq!(shutdown.reason, "memory pressure was 60%");
+        let error = shutdown.restart_error.expect("A restart reports its error");
+        // The report can append a backtrace when backtraces are enabled.
+        assert_eq!(
+            error.message.lines().next(),
+            Some("memory pressure was 60%")
+        );
+        assert!(error.tags.contains(&(tag as i32)), "{error:?}");
+    }
 
     /// These tests drive the shutdown signal to completion inside the test binary, under
     /// `tokio::time::pause`. A watchdog would sleep against the wall clock the paused deadline has
@@ -3478,6 +3584,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_shutdown_custom_idle_timeout() {
+        // The idle timeout broadcasts a shutdown.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
         let (_cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
@@ -3517,6 +3625,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_shutdown_command_resets_idle_timer() {
+        // The idle timeout broadcasts a shutdown.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded::<()>();

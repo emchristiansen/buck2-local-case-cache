@@ -16,12 +16,14 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.room.Room
 import com.example.frameworks.dagger.DaggerGreeterComponent
+import com.example.frameworks.desugaring.nextDay
 import com.example.frameworks.javaprocessors.DaggerOrigin
 import com.example.frameworks.moshi.Person
 import com.example.frameworks.parcelize.User
 import com.example.frameworks.room.Word
 import com.example.frameworks.room.WordDatabase
 import com.example.frameworks.serialization.Project
+import com.example.frameworks.viewbinding.inflateProfile
 import com.squareup.moshi.Moshi
 import kotlinx.serialization.json.Json
 
@@ -46,6 +48,8 @@ class SmokeActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     log("parcelize", parcel.readParcelable<User>(User::class.java.classLoader))
     parcel.recycle()
+    log("viewbinding", inflateProfile(layoutInflater, "Ada", "Engineer").userName.text)
+    log("desugaring", nextDay("2024-02-28"))
   }
 
   private fun log(framework: String, result: Any?) {

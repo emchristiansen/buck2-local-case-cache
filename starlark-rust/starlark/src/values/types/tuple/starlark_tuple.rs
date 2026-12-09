@@ -33,11 +33,11 @@ use crate::typing::Ty;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprHashable;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
 use crate::values::types::tuple::value::Tuple;
 use crate::values::types::tuple::value::VALUE_EMPTY_TUPLE;
 
@@ -108,6 +108,17 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkTuple<'v, T> 
             .all(|x| T::matches(*x))
             .then_some(StarlarkTuple::of_tuple(tuple))
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        ValueTyped::<Tuple>::new(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = ValueTyped::<Tuple>::new(value)
+            .and_then(|tuple| crate::values::type_expr::wrong_item::<T>(tuple.as_ref().content()));
+        (Self::starlark_type_repr(), why)
+    }
 }
 
 /// A tuple's items are fixed, so the check is as stable as the items' own.
@@ -121,24 +132,19 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkTuple<'v, T> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for StarlarkTuple<'v, T> {
-    type Expr = Self;
-
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkTuple<'v, T>>
+    for ValueOfAndGet<'v, StarlarkTuple<'v, T>>
+{
     #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        Self::get(value)
-    }
-}
-
-impl<'v, T> From<StarlarkTuple<'v, T>> for Value<'v> {
-    #[inline]
-    fn from(tuple: StarlarkTuple<'v, T>) -> Value<'v> {
-        tuple.tuple.to_value()
+    fn from(tuple: StarlarkTuple<'v, T>) -> Self {
+        // The items were `T`s when this was read, which is all a handle says, and this is
+        // what the value was read as.
+        ValueOfAndGet::new_unchecked(tuple.to_value(), tuple)
     }
 }
 
@@ -216,8 +222,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTuple<'v, T> {
     /// The handle to this tuple, for a field or a return.
     #[inline]
     pub fn handle(self) -> ValueOf<'v, Self> {
-        // The items were `T`s when this was read, which is all a handle says.
-        ValueOf::new_unchecked(self.to_value())
+        ValueOfAndGet::from(self).handle()
     }
 
     /// The items. Each is checked to be a `T` as it is read unless the tuple is frozen: the
@@ -341,12 +346,17 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkTuple<'v, T>> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v> for StarlarkTuple<'v, T> {
+    type Key = StarlarkTuple<'v>;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::values::Heap;
     use crate::values::StarlarkTypeExpr;
     use crate::values::UnpackValue;
     use crate::values::ValueOf;
+    use crate::values::ValueOfAndGet;
     use crate::values::int::IntView;
     use crate::values::string::StarlarkStr;
     use crate::values::tuple::AllocTuple;
@@ -356,7 +366,8 @@ mod tests {
     fn test_reading() {
         Heap::temp(|heap| {
             let tuple = heap.alloc(AllocTuple([1, 2, 3])).to_value();
-            let (handle, reading) = ValueOf::<StarlarkTuple<IntView>>::new_with_get(tuple).unwrap();
+            let read = ValueOfAndGet::<StarlarkTuple<IntView>>::new(tuple).unwrap();
+            let (handle, reading) = (read.handle(), read.get());
             assert!(reading.to_value().ptr_eq(tuple));
             assert!(reading.handle().to_value().ptr_eq(tuple));
             assert_eq!(3, reading.len());
@@ -379,7 +390,7 @@ mod tests {
     fn test_the_tuple_type_and_a_tuple_of_anything_are_one() {
         assert_eq!(
             <StarlarkTuple as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkTuple as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::any_tuple(),
         );
         Heap::temp(|heap| {
             let tuple = heap.alloc(AllocTuple(["a"])).to_value();

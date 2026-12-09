@@ -34,6 +34,9 @@ use crate::docs::DocModule;
 use crate::eval::Arguments;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
+use crate::typing::TyStructural;
+use crate::typing::function::TyCallRule;
+use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
 use crate::values::Heap;
 use crate::values::StarlarkPagable;
@@ -41,8 +44,6 @@ use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::namespace::typing::TyNamespaceFunction;
-use crate::values::types::namespace::typing::TyNamespace;
 
 #[derive(Clone, Copy, Debug, Trace, Freeze, Allocative, StarlarkPagable)]
 #[repr(C)]
@@ -97,7 +98,7 @@ impl<'v> Display for Namespace<'v> {
 
 #[starlark_value(type = "namespace")]
 impl<'v> StarlarkValue<'v> for Namespace<'v> {
-    #[starlark(constructor, ty_custom_function = TyNamespaceFunction)]
+    #[starlark(constructor, call_rule = TyCallRule::Namespace)]
     fn namespace(
         args: &Arguments<'v, '_>,
         heap: Heap<'v>,
@@ -148,22 +149,24 @@ impl<'v> StarlarkValue<'v> for Namespace<'v> {
         })
     }
 
-    fn get_type_starlark_repr() -> Ty {
-        Ty::custom(TyNamespace {
+    fn starlark_type_repr() -> Ty {
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
             fields: Default::default(),
             extra: true,
         })
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(Ty::custom(TyNamespace {
+    fn value_ty(this: &Self) -> Ty {
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
             fields: this
                 .fields
                 .iter()
                 .map(|(name, value)| (ArcStr::from(name.as_str()), Ty::of_value(value.value)))
                 .collect(),
             extra: false,
-        }))
+        })
     }
 }
 

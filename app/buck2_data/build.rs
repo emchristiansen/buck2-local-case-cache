@@ -141,6 +141,15 @@ fn main() -> io::Result<()> {
             "buck.data.CommandExecution.Failure.missing_materialized_inputs",
             "#[serde(default, skip_serializing_if = \"std::ops::Not::not\")]",
         )
+        // A JSON event log from a Buck2 that does not write these fields is still read.
+        .field_attribute(
+            "buck.data.ActionGraphFooter.lambda_inputs",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "buck.data.ActionGraphFooter.nothing_reused",
+            "#[serde(default)]",
+        )
         .field_attribute(
             "timestamp",
             "#[serde(with = \"::buck2_proto_serde::serialize_timestamp\")]",
@@ -163,6 +172,34 @@ fn main() -> io::Result<()> {
         )
         .field_attribute(
             "time_collected",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_action_execution",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.last_action_execution_end",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_command_execution_start",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_analysis",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_build_file_load",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_test_discovery",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_test_run",
             "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
         )
         .field_attribute(
@@ -324,6 +361,7 @@ fn main() -> io::Result<()> {
         .boxed("InstantEvent.data.resource_control_event")
         .boxed("InstantEvent.data.snapshot")
         .boxed("StructuredError.error")
+        .boxed("DaemonShutdown.restart_error")
         .extern_path(".buck.host_sharing", "::buck2_host_sharing_proto")
         .compile(proto_files, &includes)
 }

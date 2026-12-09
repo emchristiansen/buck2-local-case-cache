@@ -39,7 +39,9 @@ use crate::docs::DocProperty;
 use crate::eval::Arguments;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
-use crate::typing::TyStruct;
+use crate::typing::TyStructural;
+use crate::typing::function::TyCallRule;
+use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
 use crate::values::Heap;
 use crate::values::StarlarkPagable;
@@ -51,7 +53,6 @@ use crate::values::comparison::compare_small_map;
 use crate::values::comparison::equals_small_map;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::structs::unordered_hasher::UnorderedHasher;
-use crate::values::types::structs::structs::StructType;
 
 impl<'v> Struct<'v> {
     /// The result of calling `type()` on a struct.
@@ -95,7 +96,8 @@ impl<'v> Struct<'v> {
     }
 
     fn self_ty(&self) -> Ty {
-        Ty::custom(TyStruct {
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Struct,
             fields: self
                 .fields
                 .iter()
@@ -143,7 +145,7 @@ impl<'v> Display for Struct<'v> {
 
 #[starlark_value(type = Struct::TYPE)]
 impl<'v> StarlarkValue<'v> for Struct<'v> {
-    #[starlark(constructor, ty_custom_function = StructType)]
+    #[starlark(constructor, call_rule = TyCallRule::Struct)]
     fn r#struct(
         args: &Arguments<'v, '_>,
         heap: Heap<'v>,
@@ -213,12 +215,12 @@ impl<'v> StarlarkValue<'v> for Struct<'v> {
         DocItem::Member(DocMember::Property(DocProperty { docs: None, typ }))
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::any_struct()
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.self_ty())
+    fn value_ty(this: &Self) -> Ty {
+        this.self_ty()
     }
 }
 

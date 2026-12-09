@@ -189,6 +189,16 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// What a command's recorded result says about how it ended, in the words the command
+    /// profile keeps it in. `None` when it kept none, or one that does not say.
+    pub fn from_recorded_result(result: Option<&str>) -> Option<Outcome> {
+        match result {
+            Some("success") => Some(Outcome::Success),
+            Some("failed" | "tests-failed") => Some(Outcome::Failed),
+            _ => None,
+        }
+    }
+
     /// The one reading of a `run_end` every consumer shares: the
     /// `outcome` string when the record carries one, else the
     /// `result`/`exit` integer. An absent or null value is unknown.
@@ -395,6 +405,7 @@ pub struct StructureCounts {
     pub definitions: Option<u64>,
     pub definition_events: Option<u64>,
     pub alias_events: Option<u64>,
+    pub lambda_input_events: Option<u64>,
     pub unproven: Option<u64>,
 }
 
@@ -407,8 +418,11 @@ fn false_flag(flag: &bool) -> bool {
 }
 
 impl StructureCapture {
-    fn count_pairs(&self) -> [(&'static str, Option<u64>, Option<u64>); 4] {
-        [
+    /// Each count the recorder declared, beside the count of what was read. A trace written
+    /// before lambda input events were counted has neither count of them: it is held to the
+    /// counts it has, as it was when it was written.
+    fn count_pairs(&self) -> Vec<(&'static str, Option<u64>, Option<u64>)> {
+        let mut pairs = vec![
             (
                 "structural definitions",
                 self.declared.definitions,
@@ -429,7 +443,15 @@ impl StructureCapture {
                 self.declared.unproven,
                 self.observed.unproven,
             ),
-        ]
+        ];
+        let lambda_inputs = (
+            self.declared.lambda_input_events,
+            self.observed.lambda_input_events,
+        );
+        if lambda_inputs != (None, None) {
+            pairs.insert(3, ("lambda input events", lambda_inputs.0, lambda_inputs.1));
+        }
+        pairs
     }
 
     pub fn is_complete(&self) -> bool {
@@ -813,6 +835,7 @@ mod capture_tests {
             definitions: Some(1),
             definition_events: Some(2),
             alias_events: Some(1),
+            lambda_input_events: Some(1),
             unproven: Some(0),
         };
         let complete = StructureCapture {
@@ -840,6 +863,28 @@ mod capture_tests {
         let mut unavailable = complete.clone();
         unavailable.complete = None;
         assert!(!unavailable.is_complete());
+        // A trace written before lambda input events were counted has neither count of them.
+        let mut uncounted = complete.clone();
+        uncounted.declared.lambda_input_events = None;
+        uncounted.observed.lambda_input_events = None;
+        assert!(uncounted.is_complete(), "{:?}", uncounted.problems());
+        assert!(uncounted.problems().is_empty());
+        // One count without the other is still a count that does not agree.
+        let mut undeclared = complete.clone();
+        undeclared.declared.lambda_input_events = None;
+        assert!(!undeclared.is_complete());
+        assert_eq!(
+            undeclared.problems(),
+            ["lambda input events: declared None, observed Some(1)"]
+        );
+        let mut unobserved = complete.clone();
+        unobserved.observed.lambda_input_events = None;
+        assert!(!unobserved.is_complete());
+        // And the other counts are never taken as agreeing when both are absent.
+        let mut no_aliases = complete.clone();
+        no_aliases.declared.alias_events = None;
+        no_aliases.observed.alias_events = None;
+        assert!(!no_aliases.is_complete());
         let state = CaptureState::Started(CaptureStatus {
             structure: Some(complete),
             ..Default::default()
@@ -1161,11 +1206,17 @@ impl Trace {
     /// on the command line. Empty when the capture records none and the
     /// argv recovery found nothing.
     pub fn run_targets(&self, run_id: Option<&str>) -> &[String] {
-        let r = match run_id {
+        self.run_named(run_id)
+            .and_then(|r| r.targets.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// The run with the Command ID `run_id`, or the trace's first run when none is asked for.
+    pub fn run_named(&self, run_id: Option<&str>) -> Option<&RunInfo> {
+        match run_id {
             Some(id) => self.runs.iter().find(|r| r.run == id),
             None => self.runs.first(),
-        };
-        r.and_then(|r| r.targets.as_deref()).unwrap_or(&[])
+        }
     }
 }
 

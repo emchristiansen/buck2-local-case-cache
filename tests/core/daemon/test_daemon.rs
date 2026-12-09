@@ -431,10 +431,17 @@ async fn test_dead_daemon_port_reused(buck: &Buck) -> anyhow::Result<()> {
     info["endpoint"] = json!(format!("tcp:{port}"));
     std::fs::write(daemon_dir.join("buckd.info"), serde_json::to_string(&info)?)?;
 
-    buck.targets(&["//:rule"])
-        .await
-        .expect_failure()
-        .assert_stderr_matches("Error obtaining daemon status");
+    let result = buck.targets(&["//:rule"]).await?;
+    assert!(
+        result.stderr.contains("buck2 daemon is not running"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("killing daemon"),
+        "{}",
+        result.stderr
+    );
     Ok(())
 }
 
@@ -518,6 +525,20 @@ async fn test_status_fields(buck: &Buck) -> anyhow::Result<()> {
             .get("valid_buck_out_mount")
             .context("No `valid_buck_out_mount`")?
     ));
+    Ok(())
+}
+
+#[buck_test(write_invocation_record = true, skip_for_os = ["windows"])]
+async fn test_isolation_dir_deleted_under_daemon(buck: &Buck) -> anyhow::Result<()> {
+    buck.targets(&[":"]).await?; // Start the daemon
+    std::fs::remove_dir_all(buck.cwd().join("buck-out").join("v2"))?;
+
+    let res = buck.targets(&[":"]).await.expect_failure();
+    res.assert_stderr_matches("was deleted while the daemon was running");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+    assert_eq!(error["category_key"], "ISOLATION_DIR_DELETED");
+    assert_eq!(error["category"], "INFRA");
     Ok(())
 }
 

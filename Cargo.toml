@@ -164,9 +164,12 @@ members = [
   "dice/read_dump",
   "games",
   "gazebo/cmp_any",
+  "gazebo/derive_fields",
   "gazebo/display_container",
   "gazebo/dupe",
   "gazebo/dupe_derive",
+  "gazebo/embed",
+  "gazebo/embed_derive",
   "gazebo/hmap",
   "gazebo/strong_hash",
   "gazebo/strong_hash_derive",
@@ -350,6 +353,7 @@ ctor = "1.0.13"
 dashmap = { version = "6.2.1", features = ["rayon", "serde"] }
 debugserver-types = "0.5.0"
 derivative = "2.2"
+derive_fields = { path = "gazebo/derive_fields" }
 derive_more = { version = "2.1.1", features = ["full"] }
 dice = { path = "dice/dice", features = ["pagable"] }
 dice_core = { path = "dice/dice_core" }
@@ -365,12 +369,14 @@ egui = "0.36.2"
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
 either = "1.19.0"
 elf = "0.8"
+embed = { path = "gazebo/embed", features = ["compact_str", "pagable_dep", "strong_hash"] }
+embed_derive = { path = "gazebo/embed_derive" }
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"
 equivalent = "1.0.3"
 erased-serde = "0.4.11"
 faccess = "0.2.4"
-fancy-regex = "0.20.0"
+fancy-regex = "0.21.0"
 fbinit = "0.2"
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 fnv = "1.0"
@@ -380,7 +386,7 @@ futures-intrusive = "0.5.0"
 fxhash = "0.2.1"
 games = { path = "games" }
 glob = "0.3.4"
-globset = { version = "0.4.21", features = ["serde1"] }
+globset = { version = "0.4.22", features = ["serde1"] }
 h2 = "0.4.20"
 hashbrown = "0.17.1"
 hex = { version = "0.4.3", features = ["alloc"] }
@@ -427,7 +433,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 mini_map = { path = "shed/mini_map", features = ["pagable_dep"] }
 mini_vec = { path = "shed/mini_vec" }
 multimap = "0.10.1"
-nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
+nix = { version = "0.32.0", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "pthread", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
 nom = "8"
 nom-language = "0.1"
 notify = "9.0.0"
@@ -435,7 +441,7 @@ num-bigint = { version = "0.5.1", features = ["rand_0_10", "serde"] }
 num-traits = { version = "0.2.19", default-features = false }
 num_cpus = "1.16"
 num_enum = "0.7.6"
-object = { version = "0.40.0", features = ["read", "write"] }
+object = { version = "0.41.0", features = ["read", "write"] }
 once_cell = "1.21.4"
 os_str_bytes = { version = "7.2.1", features = ["conversions"] }
 pagable = { version = "0.4.2", path = "pagable", features = ["tokio"] }
@@ -510,7 +516,7 @@ strong_hash_derive = { version = "0.1.0", path = "gazebo/strong_hash_derive" }
 strsim = "0.11.1"
 strum = { version = "0.28.0", features = ["derive"] }
 superconsole = { version = "0.3.0", path = "superconsole" }
-syn = { version = "3.0.9", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = "1.0.2"
 sys-info = "0.9.1"
 sysinfo = { version = "0.40.1", features = ["system"], default-features = false }
@@ -526,8 +532,8 @@ textwrap = { version = "0.16.3", features = ["terminal_size"] }
 thiserror = "2.0.21"
 threadpool = "1.8.1"
 three_billion_instructions = { path = "shed/three_billion_instructions" }
-tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
-tikv-jemallocator = { version = "0.7.0", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.8.0", features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.8.0", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }
 tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
 tokio-retry = "0.3.2"
 tokio-rustls = { version = "0.26.6", features = ["logging", "ring", "tls12"], default-features = false }
@@ -552,7 +558,7 @@ vec1 = { version = "1.12.1", features = ["serde"] }
 walkdir = "2.3"
 watchman_client = "0.9"
 whoami = "2.1.3"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Rpc", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Rpc", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_TpmBaseServices", "Win32_UI_Shell"] }
 winver = "1"
 x509-parser = "0.18.1"
 xattr = "1.7.0"
@@ -666,7 +672,6 @@ wrong_self_convention = { level = "allow", priority = -2 }
 bare_trait_objects = { level = "warn", priority = -2 }
 dangling_pointers_from_temporaries = { level = "deny", priority = -2 }
 dead_code = { level = "warn" }
-dependency_on_unit_never_type_fallback = { level = "deny", priority = -2 }
 ellipsis_inclusive_range_patterns = { level = "warn", priority = -2 }
 incomplete_features = { level = "deny", priority = -2 }
 let_underscore_drop = { level = "warn" }

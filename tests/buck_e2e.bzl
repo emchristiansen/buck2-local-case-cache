@@ -44,6 +44,7 @@ def buck_e2e_test(
     network_access = None,
     visibility = None,
     meta_only = False,
+    typing_validation = None,
 ):
     """
     Custom macro for buck2/buckaemon end-to-end tests.
@@ -206,6 +207,7 @@ def buck_e2e_test(
             # Static listing reads the test names off the source: it would miss the test cases
             # `parametrize()` generates and list the method they come from.
             supports_static_listing = False,
+            typing_validation = typing_validation,
             **kwargs,
         )
 
@@ -309,6 +311,7 @@ def buck2_e2e_test(
     network_access = None,
     visibility = None,
     meta_only = False,
+    typing_validation = None,
 ):
     """
     Custom macro for buck2 end-to-end tests. All tests are run against buck2 compiled in-repo (compiled buck2).
@@ -336,6 +339,8 @@ def buck2_e2e_test(
         Default is False.
     meta_only:
         Whether the test needs Meta's infrastructure or repository; see `buck_e2e_test`.
+    typing_validation:
+        Passed to `python_unittest`; ignored for Rust tests.
     """
     kwargs = {
         "base_module": base_module,
@@ -354,6 +359,7 @@ def buck2_e2e_test(
         "resources": resources,
         "serialize_test_cases": serialize_test_cases,
         "srcs": srcs,
+        "typing_validation": typing_validation,
         "use_buck_api": use_buck_api,
         "visibility": visibility,
     }
@@ -372,6 +378,7 @@ def buck2_e2e_test(
 
     if test_with_compiled_buck2:
         compiled_env = dict(env)
+        compiled_kwargs = dict(kwargs)
 
         # TODO(ctolliday) use BUCK2_HARD_ERROR=panic
         compiled_env["BUCK2_HARD_ERROR"] = "true"
@@ -382,6 +389,9 @@ def buck2_e2e_test(
         # without them, their coverage is dropped and coverage-based test selection does not
         # link these tests to buck2 or tpx sources.
         if use_compiled_buck2_client_and_tpx:
+            # Coverage runs of these tests instrument only `fbcode/buck2`, so coverage-based
+            # test selection cannot link them to the tpx they run.
+            # @oss-disable[end= ]: compiled_kwargs["ci_srcs"] = list(kwargs["ci_srcs"]) + ["fbcode/testinfra/tpx/**"]
             compiled_env["LLVM_COVERAGE_ADDITIONAL_OBJECT_PATHS"] = ";".join(
                 ["$(location fbcode//buck2:symlinked_buck2_and_tpx)/" + binary for binary in ["buck2", "buck2-daemon", "buck2-tpx"]]
             )
@@ -408,7 +418,7 @@ def buck2_e2e_test(
                 # Always run these tests under rust opt build
                 # @oss-disable[end= ]: "ovr_config//build_mode:opt",
             ],
-            **kwargs,
+            **compiled_kwargs,
         )
 
     if with_deployed_buck2:

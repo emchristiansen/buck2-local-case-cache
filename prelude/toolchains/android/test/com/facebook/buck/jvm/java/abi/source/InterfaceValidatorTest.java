@@ -16,11 +16,25 @@ import static org.junit.Assert.assertTrue;
 
 import com.facebook.buck.jvm.java.testutil.compiler.CompilerTreeApiTest;
 import com.google.common.base.Joiner;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.sun.source.tree.CompilationUnitTree;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import javax.annotation.processing.AbstractProcessor;
+import javax.annotation.processing.RoundEnvironment;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+import javax.tools.ToolProvider;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -59,7 +73,8 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
 
   @Before
   public void setUp() {
-    taskListenerFactory = new ValidatingTaskListenerFactory("//:rule");
+    taskListenerFactory =
+        new ValidatingTaskListenerFactory("//:rule", testCompiler.getTypesFromNonAbiProcessors());
   }
 
   @Test
@@ -1671,6 +1686,178 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
                 "  KOSABI_JASABI_MISSING_SUPERTYPES: com.facebook.bar.Bar"));
   }
 
+  /**
+   * A classpath class whose class file makes javac warn when read: its annotation's class file is
+   * gone. Only the bridge computation reads it, through a method of the superclass the bridge does
+   * not involve.
+   */
+  private static final Map<String, String> WARNS_WHEN_READ =
+      ImmutableMap.of(
+          "com/facebook/gone/Gone.java",
+          "package com.facebook.gone; import java.lang.annotation.*;"
+              + " @Retention(RetentionPolicy.RUNTIME) public @interface Gone { int mv(); }",
+          "com/facebook/odd/Odd.java",
+          "package com.facebook.odd; @com.facebook.gone.Gone(mv = 1) public class Odd {}",
+          "com/facebook/bar/Runner.java",
+          "package com.facebook.bar; public interface Runner<T> {"
+              + " void run(T value, com.facebook.odd.Odd odd); }",
+          "com/facebook/bar/Base.java",
+          "package com.facebook.bar; public abstract class Base<T> implements Runner<T> { public"
+              + " abstract T get(); public void run(T value, com.facebook.odd.Odd odd) {} }");
+
+  private static final String FOO_BRIDGING_BASE =
+      "package com.facebook.foo; public abstract class Foo extends"
+          + " com.facebook.bar.Base<String> { @Override public String get() { return \"\"; } }";
+
+  @Test
+  public void testABridgeCheckWhoseJavacLogCannotBeReadSaysSoAndTheCompilePasses()
+      throws IOException {
+    InterfaceValidator.javacLogFailureForTesting = true;
+    String errors;
+    try {
+      errors =
+          compileWerrorAgainstWarningClassFile(
+              true, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+    } finally {
+      InterfaceValidator.javacLogFailureForTesting = false;
+    }
+    assertEquals("[]", errors);
+    assertNoBridgeNotes();
+    List<String> checkNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(message -> message.contains("Bridge method check"))
+            .collect(ImmutableList.toImmutableList());
+    assertEquals(checkNotes.toString(), 1, checkNotes.size());
+    assertTrue(
+        checkNotes.get(0),
+        checkNotes.get(0).contains("Bridge method check did not run: java.lang.LinkageError"));
+  }
+
+  @Test
+  public void testBridgeChecksReadClassFilesUntracked() throws IOException {
+    // The class files only the checks read must not count as used by the compile.
+    InterfaceValidator.bridgeCheckFaultForTesting =
+        type -> assertTrue(type.toString(), taskListenerFactory.untracked);
+    try {
+      assertEquals("[]", compileWerrorAgainstWarningClassFile(true));
+    } finally {
+      InterfaceValidator.bridgeCheckFaultForTesting = null;
+    }
+    assertEquals(1, taskListenerFactory.untrackedRuns);
+    assertEquals(0, taskListenerFactory.getBridgeCheckSkips());
+  }
+
+  @Test
+  public void testABridgeCheckThatCannotRunSaysSo() throws IOException {
+    InterfaceValidator.discardUnavailableForTesting = true;
+    try {
+      compileWerrorAgainstWarningClassFile(true, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+    } finally {
+      InterfaceValidator.discardUnavailableForTesting = false;
+    }
+    assertNoBridgeNotes();
+    List<String> checkNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(message -> message.contains("Bridge method check"))
+            .collect(ImmutableList.toImmutableList());
+    assertEquals(checkNotes.toString(), 1, checkNotes.size());
+    assertTrue(
+        checkNotes.get(0),
+        checkNotes
+            .get(0)
+            .contains("Bridge method check did not run: no javac log to drop diagnostics into"));
+  }
+
+  /** Compiles Foo with {@code -Werror}, running every phase, and returns the errors. */
+  private String compileWerrorAgainstWarningClassFile(boolean validate) throws IOException {
+    return compileWerrorAgainstWarningClassFile(
+        validate, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+  }
+
+  private String compileWerrorAgainstWarningClassFile(boolean validate, Map<String, String> sources)
+      throws IOException {
+    Path classes = compileToDeletedClassFile(WARNS_WHEN_READ);
+    testCompiler.addClasspath(ImmutableList.of(classes));
+    testCompiler.addCompilerOptions(ImmutableList.of("-Werror", "-Xlint:all"));
+    testCompiler.setAllowCompilationErrors(true);
+    initCompiler(sources);
+    if (validate) {
+      taskListenerFactory.setInheritedMemberTypesOnly(true);
+      testCompiler.setTaskListener(
+          taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    }
+    testCompiler.compile();
+    return testCompiler.getErrorMessages().toString();
+  }
+
+  private static Path compileToDeletedClassFile(Map<String, String> files) throws IOException {
+    Path sources = Files.createTempDirectory("gone-src");
+    Path classes = Files.createTempDirectory("gone-classes");
+    List<String> args = new ArrayList<>(List.of("-d", classes.toString()));
+    for (Map.Entry<String, String> file : files.entrySet()) {
+      Path path = sources.resolve(file.getKey());
+      Files.createDirectories(path.getParent());
+      Files.writeString(path, file.getValue());
+      args.add(path.toString());
+    }
+    assertEquals(
+        0, ToolProvider.getSystemJavaCompiler().run(null, null, null, args.toArray(new String[0])));
+    Files.delete(classes.resolve("com/facebook/gone/Gone.class"));
+    return classes;
+  }
+
+  @Test
+  public void testUnexpectedBridgeCheckFailureIsSkippedAndCounted() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    InterfaceValidator.bridgeCheckFaultForTesting =
+        type -> {
+          throw new ClassCastException("unexpected mirror for " + type);
+        };
+    try {
+      compileWithValidation(
+          Joiner.on('\n')
+              .join(
+                  "package com.facebook.foo;",
+                  "public class Foo extends com.facebook.bar.Bar<String> {",
+                  "  @Override public String get() { return null; }",
+                  "  public static class Inner extends com.facebook.bar.Bar<Integer> {",
+                  "    @Override public Integer get() { return null; }",
+                  "  }",
+                  "}"));
+    } finally {
+      InterfaceValidator.bridgeCheckFaultForTesting = null;
+    }
+    assertNoErrors();
+    assertNoBridgeNotes();
+    assertEquals(2, taskListenerFactory.getBridgeCheckSkips());
+    List<String> skipNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(m -> m.contains("Bridge method check skipped"))
+            .collect(Collectors.toList());
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, skipNotes.size());
+    assertTrue(
+        skipNotes.get(0),
+        skipNotes
+            .get(0)
+            .contains(
+                "Bridge method check skipped 2 classes: com.facebook.foo.Foo:"
+                    + " java.lang.ClassCastException"));
+  }
+
+  private List<String> bridgeNotes() {
+    return testCompiler.getNoteMessages().stream()
+        .filter(m -> m.contains("Source-only ABI generation cannot compute bridge methods"))
+        .collect(Collectors.toList());
+  }
+
+  private void assertNoBridgeNotes() {
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 0, bridgeNotes().size());
+  }
+
   @Test
   public void testInheritedMemberCheckPreservesAvailableDiamondPath() throws IOException {
     taskListenerFactory.setInheritedMemberTypesOnly(true);
@@ -1889,15 +2076,9 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
   }
 
   @Test
-  public void testInheritedMemberCheckDoesNotEnableLegacyAnnotationOrConstantChecks()
-      throws IOException {
+  public void testReducedClasspathCheckDoesNotRequireAnnotationRules() throws IOException {
     taskListenerFactory.setInheritedMemberTypesOnly(true);
-    withClasspath(
-        ImmutableMap.of(
-            "com/facebook/bar/Bar.java",
-            "package com.facebook.bar; public class Bar { public static final int VALUE = 1; }"));
-    compileWithValidation(
-        "import com.facebook.bar.Bar; @interface Foo { int value() default Bar.VALUE; }");
+    compileWithValidation("@interface Foo { int value() default 1; }");
     assertNoErrors();
   }
 
@@ -2437,13 +2618,696 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
     assertNoErrors();
   }
 
+  private static final ImmutableMap<String, String> STAR_IMPORT_CLASSPATH =
+      ImmutableMap.of(
+          "com/facebook/bar/Bar.java",
+          "package com.facebook.bar; public class Bar { public static class Nested { public static"
+              + " class Deeper { } } }",
+          "com/facebook/bar/Baz.java",
+          "package com.facebook.bar; public class Baz { }",
+          "com/facebook/bar/Keep.java",
+          "package com.facebook.bar; import java.lang.annotation.*;"
+              + " @Retention(RetentionPolicy.CLASS) public @interface Keep { }",
+          "com/facebook/bar/Gone.java",
+          "package com.facebook.bar; import java.lang.annotation.*;"
+              + " @Retention(RetentionPolicy.SOURCE) public @interface Gone { }",
+          "zz/Bar.java",
+          "package zz; public class Bar { public static class Nested { } }");
+
+  private void compileStarImportUser(String... lines) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(STAR_IMPORT_CLASSPATH);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(Joiner.on('\n').join(lines));
+  }
+
+  private static String starImportError(
+      int line, String importLine, String caret, String simpleNames, String qualifiedNames) {
+    return Joiner.on('\n')
+        .join(
+            String.format(
+                "Foo.java:%d: error: Source-only ABI generation resolves %s into package"
+                    + " com.facebook.foo: this on-demand import alone supplies the file's API with"
+                    + " %s, and the reduced classpath lacks %s.",
+                line, simpleNames, simpleNames, qualifiedNames),
+            importLine,
+            caret,
+            String.format(
+                "  Import %s explicitly (arc aast codemod --jast kosabiexpandjavastarimports"
+                    + " //:rule -- --only-locations <path of this file>:%d), or add the provider"
+                    + " of %s to source_only_abi_deps in //:rule.",
+                simpleNames, line, qualifiedNames),
+            "  KOSABI_JASABI_STAR_IMPORT: " + qualifiedNames);
+  }
+
+  @Test
+  public void testStarImportedTypeInSignatureOffReducedClasspathFails() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public Bar get() { return null; }",
+        "}");
+    assertError(
+        starImportError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Bar",
+            "com.facebook.bar.Bar"));
+  }
+
+  @Test
+  public void testStarImportReportedWithoutLineDebugInfo() throws IOException {
+    testCompiler.addCompilerOptions(ImmutableList.of("-g:none"));
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public Bar get() { return null; }",
+        "}");
+    assertError(
+        starImportError(
+                2,
+                "import com.facebook.bar.*;",
+                "                   ^",
+                "Bar",
+                "com.facebook.bar.Bar")
+            .replace("<path of this file>:2)", "<path of this file>:<line of this import>)"));
+  }
+
+  @Test
+  public void testStarImportedSupertypeOffReducedClasspathFails() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo extends Bar { }");
+    assertError(
+        starImportError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Bar",
+            "com.facebook.bar.Bar"));
+  }
+
+  @Test
+  public void testStarImportedRetainedAnnotationOffReducedClasspathFails() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;", "import com.facebook.bar.*;", "@Keep public class Foo { }");
+    assertError(
+        starImportError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Keep",
+            "com.facebook.bar.Keep"));
+  }
+
+  @Test
+  public void testStarImportedSourceAnnotationIsNotReported() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;", "import com.facebook.bar.*;", "@Gone public class Foo { }");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testStarImportedTypeUsedOnlyInBodiesIsNotReported() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public Object get() { Bar bar = null; return Bar.class; }",
+        "  private Bar hidden() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testSingleTypeImportBindsTheNameBeforeTheStarImport() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "import com.facebook.bar.Bar;",
+        "public class Foo {",
+        "  public Bar get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testTopLevelClassOfTheFilePackageBindsTheNameBeforeTheStarImport()
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public class Bar { }",
+            "com/facebook/foo/Bar.java",
+            "package com.facebook.foo; public class Bar { }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.bar.*;",
+                "public class Foo {",
+                "  public Bar get() { return null; }",
+                "}"));
+    assertNoErrors();
+  }
+
+  @Test
+  public void testClassTheFileDeclaresBindsTheNameBeforeTheStarImport() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public static class Bar { }",
+        "  public Bar get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testSingleTypeImportInAnotherFileDoesNotBindTheName() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(STAR_IMPORT_CLASSPATH);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Foo.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.bar.*;",
+                    "public class Foo {",
+                    "  public Bar get() { return null; }",
+                    "}"),
+            "Other.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.bar.Bar;",
+                    "class Other {",
+                    "  Bar bar() { return null; }",
+                    "}")));
+    assertError(
+        starImportError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Bar",
+            "com.facebook.bar.Bar"));
+  }
+
+  @Test
+  public void testStarImportedTypeOnTheReducedClasspathIsNotReported() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo extends Bar {",
+        "  public Baz get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testStarImportedQualifierOffReducedClasspathFails() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public Bar.Nested get() { return null; }",
+        "}");
+    assertError(
+        starImportError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Bar",
+            "com.facebook.bar.Bar"));
+  }
+
+  @Test
+  public void testFullyQualifiedNameIsNotReported() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public com.facebook.bar.Bar.Nested get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testFullyQualifiedNameInAPackageOffReducedClasspathIsNotReported()
+      throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public zz.Bar.Nested get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testStaticStarImportedQualifierHeadIsReportedOnlyByTheInheritedMemberCheck()
+      throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import static com.facebook.bar.Bar.*;",
+        "public class Foo {",
+        "  public Nested.Deeper get() { return null; }",
+        "}");
+    assertMissingInheritedBar();
+  }
+
+  private static final ImmutableMap<String, String> PACKAGE_SHADOW_CLASSPATH =
+      ImmutableMap.of(
+          "com/facebook/foo/Base.java",
+          "package com.facebook.foo; public interface Base { }",
+          "com/facebook/foo/Process.java",
+          "package com.facebook.foo; public interface Process { }",
+          "com/facebook/bar/Base.java",
+          "package com.facebook.bar; public interface Base { }",
+          "com/facebook/bar/Holder.java",
+          "package com.facebook.bar; public final class Holder { public interface Base { } }",
+          "com/facebook/bar/Generated.java",
+          "package com.facebook.bar; public interface Generated { }");
+
+  private void compileShadowedUser(String... lines) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(PACKAGE_SHADOW_CLASSPATH);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(Joiner.on('\n').join(lines));
+  }
+
+  private static String shadowError(
+      int line,
+      String sourceLine,
+      String caret,
+      String resolution,
+      String fix,
+      String packageType) {
+    return Joiner.on('\n')
+        .join(
+            String.format(
+                "Foo.java:%d: error: Source-only ABI generation resolves %s, but the compile"
+                    + " resolves it to %s of the file's own package, which the reduced classpath"
+                    + " lacks.",
+                line, resolution, packageType),
+            sourceLine,
+            caret,
+            "  " + fix,
+            "  KOSABI_JASABI_STAR_IMPORT: " + packageType);
+  }
+
+  private static String expandImportFix(int line, String packageType) {
+    return String.format(
+        "Import the names the file uses from this import explicitly (arc aast codemod --jast"
+            + " kosabiexpandjavastarimports //:rule -- --only-locations <path of this file>:%d), or"
+            + " add the provider of %s to source_only_abi_deps in //:rule.",
+        line, packageType);
+  }
+
+  @Test
+  public void testPackageClassShadowedByStarImportedClassFails() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo implements Base {",
+        "}");
+    assertError(
+        shadowError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Base through this on-demand import to com.facebook.bar.Base",
+            expandImportFix(2, "com.facebook.foo.Base"),
+            "com.facebook.foo.Base"));
+  }
+
+  @Test
+  public void testPackageShadowReportedWithoutLineDebugInfo() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.addCompilerOptions(ImmutableList.of("-g:none"));
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo implements Base {",
+        "}");
+    assertError(
+        shadowError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Base through this on-demand import to com.facebook.bar.Base",
+            expandImportFix(2, "com.facebook.foo.Base")
+                .replace("<path of this file>:2)", "<path of this file>:<line of this import>)"),
+            "com.facebook.foo.Base"));
+  }
+
+  @Test
+  public void testPackageClassShadowedByStaticStarImportedMemberTypeFails() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "import static com.facebook.bar.Holder.*;",
+        "public class Foo implements Base {",
+        "}");
+    assertError(
+        shadowError(
+            2,
+            "import static com.facebook.bar.Holder.*;",
+            "                              ^",
+            "Base through this on-demand import to com.facebook.bar.Holder.Base",
+            expandImportFix(2, "com.facebook.foo.Base"),
+            "com.facebook.foo.Base"));
+  }
+
+  @Test
+  public void testPackageClassShadowedByJavaLangFailsOncePerFile() throws IOException {
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "public class Foo {",
+        "  public Process get() { return null; }",
+        "  public Process other() { return null; }",
+        "}");
+    assertError(
+        shadowError(
+            3,
+            "  public Process get() { return null; }",
+            "         ^",
+            "Process to java.lang.Process",
+            "Write Process as com.facebook.foo.Process, or add the provider of"
+                + " com.facebook.foo.Process to source_only_abi_deps in //:rule.",
+            "com.facebook.foo.Process"));
+  }
+
+  @Test
+  public void testPackageClassOnTheReducedClasspathIsNotReported() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/foo:foo");
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo implements Base {",
+        "  public Process get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testPackageClassWithoutACompetingImportIsNotReported() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileShadowedUser("package com.facebook.foo;", "public class Foo implements Base {", "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testPackageClassShadowedByAClassOffTheReducedClasspathIsNotReported()
+      throws IOException {
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo implements Base {",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testPackageClassGeneratedInThisCompileIsNotReported() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(PACKAGE_SHADOW_CLASSPATH);
+    testCompiler.setAllowCompilationErrors(true);
+    initCompiler(
+        ImmutableMap.of(
+            "Foo.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.bar.*;",
+                    "public class Foo implements Generated {",
+                    "}")));
+    testCompiler.setProcessors(
+        ImmutableList.of(
+            new AbstractProcessor() {
+              @Override
+              public Set<String> getSupportedAnnotationTypes() {
+                return Collections.singleton("*");
+              }
+
+              @Override
+              public SourceVersion getSupportedSourceVersion() {
+                return SourceVersion.latestSupported();
+              }
+
+              @Override
+              public boolean process(
+                  Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+                if (processingEnv.getElementUtils().getTypeElement("com.facebook.foo.Generated")
+                    == null) {
+                  try (Writer writer =
+                      processingEnv
+                          .getFiler()
+                          .createSourceFile("com.facebook.foo.Generated")
+                          .openWriter()) {
+                    writer.write("package com.facebook.foo; public interface Generated { }");
+                  } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                  }
+                }
+                return false;
+              }
+            }));
+    testCompiler.setTaskListener(taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    testCompiler.parse();
+    testCompiler.enter();
+
+    // The compile resolves `Generated` to the class of the package that the processor generated,
+    // which this compile builds; the on-demand import's `Generated` is on the reduced classpath.
+    assertEquals(
+        "com.facebook.foo.Generated",
+        elements.getTypeElement("com.facebook.foo.Foo").getInterfaces().get(0).toString());
+    assertNoErrors();
+  }
+
+  @Test
+  public void testPackageClassFromNonAbiProcessorShadowedByJavaLangFails() throws IOException {
+    compileWithGeneratingProcessor(
+        true,
+        ImmutableMap.of(),
+        "package com.facebook.foo;",
+        "public class Foo {",
+        "  public Process get() { return null; }",
+        "}");
+    assertError(
+        nonAbiShadowError(
+            3,
+            "  public Process get() { return null; }",
+            "         ^",
+            "Process to java.lang.Process",
+            "Write Process as com.facebook.foo.Process.",
+            "com.facebook.foo.Process"));
+  }
+
+  @Test
+  public void testPackageClassFromAbiProcessorIsNotReported() throws IOException {
+    compileWithGeneratingProcessor(
+        false,
+        ImmutableMap.of(),
+        "package com.facebook.foo;",
+        "public class Foo {",
+        "  public Process get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testStarImportedTypeFromNonAbiProcessorFails() throws IOException {
+    compileWithGeneratingProcessor(
+        true,
+        ImmutableMap.of(),
+        "package com.facebook.foo;",
+        "import com.facebook.gen.*;",
+        "public class Foo {",
+        "  public Gen get() { return null; }",
+        "}");
+    assertError(
+        Joiner.on('\n')
+            .join(
+                "Foo.java:2: error: Source-only ABI generation resolves Gen into package"
+                    + " com.facebook.foo: this on-demand import alone supplies the file's API with"
+                    + " Gen, and only an annotation processor that does not affect the ABI"
+                    + " generates com.facebook.gen.Gen.",
+                "import com.facebook.gen.*;",
+                "                   ^",
+                "  Import Gen explicitly (arc aast codemod --jast kosabiexpandjavastarimports"
+                    + " //:rule -- --only-locations <path of this file>:2).",
+                "  KOSABI_JASABI_STAR_IMPORT: com.facebook.gen.Gen"));
+  }
+
+  @Test
+  public void testStarImportedTypesFromNonAbiProcessorAndClasspathNameOnlyTheProvidedEdge()
+      throws IOException {
+    compileWithGeneratingProcessor(
+        true,
+        ImmutableMap.of(
+            "com/facebook/gen/Other.java", "package com.facebook.gen; public interface Other { }"),
+        "package com.facebook.foo;",
+        "import com.facebook.gen.*;",
+        "public class Foo implements Other {",
+        "  public Gen get() { return null; }",
+        "}");
+    assertError(
+        Joiner.on('\n')
+            .join(
+                "Foo.java:2: error: Source-only ABI generation resolves Gen, Other into package"
+                    + " com.facebook.foo: this on-demand import alone supplies the file's API with"
+                    + " Gen, Other, and the reduced classpath lacks or only an annotation processor"
+                    + " that does not affect the ABI generates com.facebook.gen.Gen,"
+                    + " com.facebook.gen.Other.",
+                "import com.facebook.gen.*;",
+                "                   ^",
+                "  Import Gen, Other explicitly (arc aast codemod --jast"
+                    + " kosabiexpandjavastarimports //:rule -- --only-locations <path of this"
+                    + " file>:2), or add the provider of com.facebook.gen.Other to"
+                    + " source_only_abi_deps in //:rule.",
+                "  KOSABI_JASABI_STAR_IMPORT: com.facebook.gen.Gen, com.facebook.gen.Other"));
+  }
+
+  /**
+   * Compiles {@code lines} as {@code Foo.java} against {@code classpath}, with a processor that
+   * generates the interfaces {@code com.facebook.foo.Process} and {@code com.facebook.gen.Gen}.
+   */
+  private void compileWithGeneratingProcessor(
+      boolean doesNotAffectAbi, ImmutableMap<String, String> classpath, String... lines)
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    if (!classpath.isEmpty()) {
+      withClasspath(classpath);
+    }
+    testCompiler.setAllowCompilationErrors(true);
+    testCompiler.addProcessor(
+        new AbstractProcessor() {
+          private boolean generated;
+
+          @Override
+          public Set<String> getSupportedAnnotationTypes() {
+            return Collections.singleton("*");
+          }
+
+          @Override
+          public SourceVersion getSupportedSourceVersion() {
+            return SourceVersion.latestSupported();
+          }
+
+          @Override
+          public boolean process(
+              Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+            if (generated) {
+              return false;
+            }
+            generated = true;
+            generate(
+                "com.facebook.foo.Process",
+                "package com.facebook.foo; public interface Process { }");
+            generate("com.facebook.gen.Gen", "package com.facebook.gen; public interface Gen { }");
+            return false;
+          }
+
+          private void generate(String name, String source) {
+            try (Writer writer = processingEnv.getFiler().createSourceFile(name).openWriter()) {
+              writer.write(source);
+            } catch (IOException e) {
+              throw new UncheckedIOException(e);
+            }
+          }
+        },
+        doesNotAffectAbi);
+    initCompiler(ImmutableMap.of("Foo.java", Joiner.on('\n').join(lines)));
+    testCompiler.setTaskListener(taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    testCompiler.parse();
+    testCompiler.enter();
+  }
+
+  private static String nonAbiShadowError(
+      int line,
+      String sourceLine,
+      String caret,
+      String resolution,
+      String fix,
+      String packageType) {
+    return Joiner.on('\n')
+        .join(
+            String.format(
+                "Foo.java:%d: error: Source-only ABI generation resolves %s, but the compile"
+                    + " resolves it to %s of the file's own package, which only an annotation"
+                    + " processor that does not affect the ABI generates.",
+                line, resolution, packageType),
+            sourceLine,
+            caret,
+            "  " + fix,
+            "  KOSABI_JASABI_STAR_IMPORT: " + packageType);
+  }
+
+  @Test
+  public void testSingleTypeImportedPackageClassIsNotReported() throws IOException {
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileShadowedUser(
+        "package com.facebook.foo;",
+        "import com.facebook.foo.Base;",
+        "import com.facebook.bar.*;",
+        "public class Foo implements Base {",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testStaticStarImportedMemberTypeIsReportedOnlyByTheInheritedMemberCheck()
+      throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import static com.facebook.bar.Bar.*;",
+        "public class Foo {",
+        "  public Nested get() { return null; }",
+        "}");
+    assertMissingInheritedBar();
+  }
+
+  @Test
+  public void testOneErrorPerStarImportNamesEveryTypeItSupplies() throws IOException {
+    compileStarImportUser(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.*;",
+        "public class Foo {",
+        "  public Bar get() { return null; }",
+        "  public Baz baz() { return null; }",
+        "  public Bar again() { return null; }",
+        "}");
+    assertError(
+        starImportError(
+            2,
+            "import com.facebook.bar.*;",
+            "                   ^",
+            "Bar, Baz",
+            "com.facebook.bar.Bar, com.facebook.bar.Baz"));
+  }
+
   protected void compileWithValidation(String source) throws IOException {
     compileWithValidation(ImmutableMap.of("Foo.java", source));
   }
 
   protected Iterable<? extends CompilationUnitTree> compileWithValidation(
       Map<String, String> sources) throws IOException {
-    return compile(sources, taskListenerFactory);
+    Iterable<? extends CompilationUnitTree> units = compile(sources, taskListenerFactory);
+    taskListenerFactory.finishBridgeChecks();
+    return units;
   }
 
   private void assertFixTextsOfferOnlySourceOnlyAbiDeps(String provider) {

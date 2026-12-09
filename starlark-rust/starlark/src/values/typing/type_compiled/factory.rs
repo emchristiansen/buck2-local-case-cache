@@ -17,7 +17,6 @@
 
 use crate::pagable::static_value::static_type_compiled;
 use crate::typing::Ty;
-use crate::typing::custom::TyCustom;
 use crate::values::Heap;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
@@ -27,7 +26,6 @@ use crate::values::typing::type_compiled::matchers::IsBool;
 use crate::values::typing::type_compiled::matchers::IsInt;
 use crate::values::typing::type_compiled::matchers::IsNone;
 use crate::values::typing::type_compiled::matchers::IsStr;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 // Static type-compiled values for common types.
 static_type_compiled!(pub(crate) TYPE_COMPILED_NONE: IsNone, Ty::none());
@@ -48,14 +46,6 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
         TypeCompiled::alloc(matcher, self.ty.clone(), self.heap)
     }
 
-    fn custom(self, custom: &TyCustom) -> Self::Result {
-        custom.matcher_with_type_compiled_factory(self)
-    }
-
-    fn from_type_matcher_factory(self, factory: &TypeMatcherFactory) -> Self::Result {
-        factory.factory.type_compiled(self)
-    }
-
     fn any(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::any() {
             TypeCompiled::any()
@@ -66,7 +56,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn none(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::none() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_NONE.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_NONE.at())
         } else {
             self.alloc(IsNone)
         }
@@ -74,7 +64,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn bool(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::bool() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_BOOL.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_BOOL.at())
         } else {
             self.alloc(IsBool)
         }
@@ -82,7 +72,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn int(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::int() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_INT.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_INT.at())
         } else {
             self.alloc(IsInt)
         }
@@ -90,7 +80,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn str(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::string() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_STRING.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_STRING.at())
         } else {
             self.alloc(IsStr)
         }

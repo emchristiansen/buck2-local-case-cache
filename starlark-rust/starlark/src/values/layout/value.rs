@@ -46,6 +46,7 @@ use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
 use crate::eval::compiler::def::Def;
 use crate::eval::runtime::arguments::ArgumentsFull;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
 use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
@@ -66,8 +67,6 @@ use crate::values::ValueError;
 use crate::values::ValueIdentity;
 use crate::values::ValueTyped;
 use crate::values::bool::value::VALUE_FALSE_TRUE;
-use crate::values::dict::Dict;
-use crate::values::dict::value::DictGen;
 use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
 use crate::values::function::BoundMethod;
 use crate::values::function::FUNCTION_TYPE;
@@ -85,21 +84,18 @@ use crate::values::layout::vtable::AValueDynFull;
 use crate::values::layout::vtable::AValueVTable;
 use crate::values::list::value::VALUE_EMPTY_FROZEN_LIST;
 use crate::values::none::none_type::VALUE_NONE;
-use crate::values::range::Range;
 use crate::values::recursive_repr_or_json_guard::JsonStackError;
 use crate::values::recursive_repr_or_json_guard::json_stack_push;
 use crate::values::recursive_repr_or_json_guard::repr_stack_push;
 use crate::values::stack_guard;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::string::str_type::StarlarkStr;
-use crate::values::structs::value::Struct;
 use crate::values::tuple::value::VALUE_EMPTY_TUPLE;
 use crate::values::types::int::inline_int::InlineInt;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
-use crate::values::types::list::value::FrozenListData;
-use crate::values::types::list::value::ListGen;
 use crate::values::types::num::value::NumRef;
 use crate::values::types::tuple::value::Tuple;
+use crate::values::types::type_object::CallableTypeObject;
 
 // We already import another `ValueError`, hence the odd name.
 #[derive(Debug, thiserror::Error)]
@@ -619,29 +615,13 @@ impl<'v> Value<'v> {
         self.get_ref().right_shift(other, heap)
     }
 
-    /// Is this type builtin? We perform certain optimizations only on builtin types
-    /// because we know they have well defined semantics.
-    pub(crate) fn is_builtin(self) -> bool {
-        // The list is not comprehensive, this is fine.
-        // If some type is not listed here, some optimizations won't work for this type.
-        self.is_none()
-            || self.is_str()
-            || self.unpack_bool().is_some()
-            || NumRef::unpack_value(self).is_ok_and(|n| n.is_some())
-            || self.downcast_ref::<ListGen<FrozenListData<'v>>>().is_some()
-            || self.downcast_ref::<DictGen<Dict<'v>>>().is_some()
-            || self.downcast_ref::<Tuple<'v>>().is_some()
-            || self.downcast_ref::<Range>().is_some()
-            || self.downcast_ref::<Def<'v>>().is_some()
-            || self.downcast_ref::<NativeFunction<'v>>().is_some()
-            || self.downcast_ref::<Struct<'v>>().is_some()
-    }
-
     /// Can `invoke` be called on this object speculatively?
     /// (E. g. at compiled time when all the arguments are known.)
     pub(crate) fn speculative_exec_safe(self) -> bool {
         if let Some(v) = self.downcast_ref::<NativeFunction>() {
             v.speculative_exec_safe
+        } else if let Some(v) = self.downcast_ref::<CallableTypeObject>() {
+            v.speculative_exec_safe()
         } else if let Some(v) = self.downcast_ref::<BoundMethod>() {
             v.method.speculative_exec_safe
         } else {
@@ -667,7 +647,9 @@ impl<'v> Value<'v> {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        eval.with_call_stack(self, location, |eval| self.get_ref().invoke(args, eval))
+        eval.with_call_stack(FrameFunction::Value(self), location, |eval| {
+            self.get_ref().invoke(args, eval)
+        })
     }
 
     /// Callable parameters if known.
@@ -685,6 +667,8 @@ impl<'v> Value<'v> {
             Some(def.def_info.value.name.as_str())
         } else if let Some(native) = self.downcast_ref::<NativeFunction>() {
             Some(&native.name)
+        } else if let Some(object) = self.downcast_ref::<CallableTypeObject>() {
+            Some(object.name())
         } else {
             None
         }
@@ -795,11 +779,6 @@ impl<'v> Value<'v> {
     #[inline]
     pub(crate) fn starlark_type_id(self) -> StarlarkTypeId {
         self.vtable().starlark_type_id
-    }
-
-    /// The literal string that a user would need to use this in type annotations.
-    pub(crate) fn get_type_starlark_repr(self) -> Ty {
-        self.vtable().type_starlark_repr()
     }
 
     /// Add two [`Value`]s together. Will first try using [`add`](crate::values::StarlarkType::add),
@@ -1035,7 +1014,8 @@ impl<'v> Value<'v> {
     /// Plan is to make this return a data type at some point in the future, possibly
     /// move on to `StarlarkValue` and include data from members.
     pub fn describe(self, name: &str) -> String {
-        if self.get_type() == FUNCTION_TYPE {
+        // A type object that is called is described as a function is.
+        if self.get_type() == FUNCTION_TYPE || self.downcast_ref::<CallableTypeObject>().is_some() {
             format!("def {}: pass", self.to_repr().replace(" = ...", " = None"))
         } else {
             format!("# {} = {}", name, self.to_repr())
@@ -1103,8 +1083,9 @@ impl<'v> Value<'v> {
         result
     }
 
+    /// The `repr` of the value for an error message, with the middle of a long one left out.
     #[cold]
-    fn display_for_type_error(self) -> impl Display + 'v {
+    pub(crate) fn repr_for_type_error(self) -> String {
         fn split_at_safe(s: &str, index: usize) -> (&str, &str) {
             for index in index..s.len() {
                 if s.is_char_boundary(index) {
@@ -1114,31 +1095,41 @@ impl<'v> Value<'v> {
             (s, "")
         }
 
+        let mut repr = self.to_repr();
+
+        let max_len = 60usize;
+
+        if repr.len() > max_len && repr.chars().count() > max_len {
+            let truncated = "<<...>>";
+
+            // 1/3 from back, 2/3 from front, because front is usually more interesting.
+            let take_from_back = max_len.saturating_sub(truncated.len()) / 3;
+            let take_from_front = take_from_back * 2;
+
+            // Resulting repr is approximately `max_len` long.
+            repr = format!(
+                "{}{}{}",
+                split_at_safe(&repr, take_from_front).0,
+                truncated,
+                split_at_safe(&repr, repr.len().saturating_sub(take_from_back)).1
+            );
+        }
+
+        repr
+    }
+
+    #[cold]
+    fn display_for_type_error(self) -> impl Display + 'v {
         struct DisplayWithTypeImpl<'v>(Value<'v>);
 
         impl<'v> Display for DisplayWithTypeImpl<'v> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut repr = self.0.to_repr();
-
-                let max_len = 60usize;
-
-                if repr.len() > max_len && repr.chars().count() > max_len {
-                    let truncated = "<<...>>";
-
-                    // 1/3 from back, 2/3 from front, because front is usually more interesting.
-                    let take_from_back = max_len.saturating_sub(truncated.len()) / 3;
-                    let take_from_front = take_from_back * 2;
-
-                    // Resulting repr is approximately `max_len` long.
-                    repr = format!(
-                        "{}{}{}",
-                        split_at_safe(&repr, take_from_front).0,
-                        truncated,
-                        split_at_safe(&repr, repr.len().saturating_sub(take_from_back)).1
-                    );
-                }
-
-                write!(f, "{} (repr: {})", self.0.get_type(), repr)
+                write!(
+                    f,
+                    "{} (repr: {})",
+                    self.0.get_type(),
+                    self.0.repr_for_type_error()
+                )
             }
         }
 
@@ -1327,6 +1318,12 @@ mod tests {
     }
 
     #[test]
+    fn test_describe_type_with_constructor() {
+        let g = Globals::standard();
+        assert_eq!("def bool: pass", g.get("bool").unwrap().describe("bool"));
+    }
+
+    #[test]
     fn test_function_name_non_callable() {
         assert_eq!(None, Value::new_none().function_name());
         assert_eq!(None, Value::testing_new_int(5).function_name());
@@ -1347,7 +1344,7 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains("Value `function (repr: bool)` is not compatible with"),
+                .contains("Value `type (repr: bool)` is not compatible with"),
             "{e}"
         );
 
@@ -1357,7 +1354,7 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains("Value `function (repr: bool)` is not compatible with"),
+                .contains("Value `type (repr: bool)` is not compatible with"),
             "{e}"
         );
     }

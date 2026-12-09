@@ -7,6 +7,7 @@ android_library(
     visibility = ["PUBLIC"],
     deps = [
         "//dagger:dagger",
+        "//desugaring:desugaring",
         "//hilt:hilt",
         "//javaprocessors:javaprocessors",
         "//kapt:kapt",
@@ -18,5 +19,6 @@ android_library(
         "//parcelize:parcelize",
         "//room:room",
         "//serialization:serialization",
+        "//viewbinding:viewbinding",
     ],
 )

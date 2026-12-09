@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -202,13 +203,181 @@ class RenderTest(unittest.TestCase):
         self.assertIn('java_library(\n    name = "kmp",', text)
         self.assertIn('exported_deps = [\n        "//libs/g/kmp-jvm:kmp-jvm",', text)
 
+    def test_apk_is_a_file(self) -> None:
+        r = FakeRepo()
+        r.add("g", "orchestrator", "1", pom("g", "orchestrator", "1", packaging="apk"), ext="apk")
+        text = self.render(r, "g:orchestrator:1")
+        self.assertIn(
+            'remote_file(\n    name = "orchestrator",\n    out = "orchestrator-1.apk",\n'
+            f'    sha1 = "{hashlib.sha1(b"orchestrator-1.apk").hexdigest()}",\n'
+            f'    url = "mvn:{REPO}:g:orchestrator:apk:1",\n    visibility = ["PUBLIC"],\n)\n',
+            text,
+        )
+        self.assertNotIn("prebuilt", text)
+
+
+class PlatformTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = FakeRepo()
+        managed = "<dependencyManagement>" + deps(dep("g", "c", "4"), dep("g", "d", "2")) + "</dependencyManagement>"
+        self.repo.add("g", "bom", "1", pom("g", "bom", "1", managed, "pom"), ext="")
+        self.repo.add("g", "app", "1", pom("g", "app", "1", deps(dep("g", "c", "3"))))
+        self.repo.add("g", "new", "1", pom("g", "new", "1", deps(dep("g", "c", "5"))))
+        for v in ("3", "4", "5"):
+            self.repo.add("g", "c", v, pom("g", "c", v))
+        self.repo.add("g", "d", "2", pom("g", "d", "2"))
+        self.reader = m.PomReader(m.Repos([REPO], self.repo.fetch))
+
+    def resolve(self, *roots: tuple[str, str, str]) -> dict[str, str]:
+        libraries, platform = m.split_platforms(list(roots), self.reader)
+        return versions(m.resolve(libraries, self.reader, platform))
+
+    def test_bom_versions_libraries_and_raises_their_dependencies(self) -> None:
+        libraries, _ = m.split_platforms([("g", "bom", "1"), ("g", "app", "1"), ("g", "d", "")], self.reader)
+        self.assertEqual(libraries, [("g", "app", "1"), ("g", "d", "2")])
+        self.assertEqual(self.resolve(("g", "bom", "1"), ("g", "app", "1"), ("g", "d", "")), {"g:app": "1", "g:c": "4", "g:d": "2"})
+
+    def test_bom_does_not_lower_versions(self) -> None:
+        self.assertEqual(self.resolve(("g", "bom", "1"), ("g", "new", "1"))["g:c"], "5")
+
+    def test_library_without_version_needs_a_bom(self) -> None:
+        with self.assertRaises(SystemExit):
+            m.split_platforms([("g", "app", "1"), ("g", "d", "")], self.reader)
+
+
+class MultiplatformTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = FakeRepo()
+        # A Kotlin Multiplatform library: its POM names the JVM module, its module metadata both.
+        self.repo.add("g", "kmp", "1", pom("g", "kmp", "1", deps(dep("g", "kmp-jvm", "1"))))
+        self.module("kmp", variants={"androidJvm": "kmp-android", "jvm": "kmp-jvm", "native": "kmp-linuxx64"})
+        self.repo.add("g", "kmp-android", "1", pom("g", "kmp-android", "1", deps(dep("g", "core", "1")), "aar"), ext="aar")
+        self.module("kmp-android", component="kmp")
+        self.repo.add("g", "kmp-jvm", "1", pom("g", "kmp-jvm", "1"))
+        self.module("kmp-jvm", component="kmp")
+        self.repo.add("g", "core", "1", pom("g", "core", "1"))
+        # A JVM-only library, and a module whose POM names the other library's JVM module.
+        self.repo.add("g", "io", "1", pom("g", "io", "1", deps(dep("g", "io-jvm", "1"))))
+        self.module("io", variants={"jvm": "io-jvm"})
+        self.repo.add("g", "io-jvm", "1", pom("g", "io-jvm", "1", deps(dep("g", "kmp-jvm", "1"))))
+        self.module("io-jvm", component="io")
+
+    def module(self, artifact: str, variants: dict[str, str] | None = None, component: str | None = None) -> None:
+        meta: dict[str, object] = {"component": {"group": "g", "module": artifact, "version": "1"}, "variants": []}
+        if component:
+            meta["component"] = {"url": f"../../{component}/1/{component}-1.module", "group": "g", "module": component, "version": "1"}
+        for platform, target in (variants or {}).items():
+            for usage in ("java-api", "java-runtime"):
+                meta["variants"].append(
+                    {
+                        "name": f"{platform}-{usage}",
+                        "attributes": {"org.gradle.category": "library", "org.gradle.usage": usage, "org.jetbrains.kotlin.platform.type": platform},
+                        "available-at": {"url": f"../../{target}/1/{target}-1.module", "group": "g", "module": target, "version": "1"},
+                    }
+                )
+        base = f"{REPO}/g/{artifact}/1/{artifact}-1"
+        self.repo.files[base + ".module"] = json.dumps(meta).encode()
+        self.repo.files[base + ".pom"] = self.repo.files[base + ".pom"].replace(b"<groupId>", b"<!-- do_not_remove: published-with-gradle-metadata --><groupId>", 1)
+
+    def test_library_resolves_to_its_android_module(self) -> None:
+        graph = self.repo.resolve("g:kmp:1")
+        self.assertEqual(versions(graph), {"g:kmp": "1", "g:kmp-android": "1", "g:core": "1"})
+        self.assertEqual(graph[("g", "kmp")].packaging, m.ALIAS)
+        self.assertEqual(graph[("g", "kmp")].compile_deps, [("g", "kmp-android")])
+
+    def test_jvm_module_named_by_a_pom_resolves_to_the_android_module(self) -> None:
+        graph = self.repo.resolve("g:io:1")
+        self.assertEqual(sorted(versions(graph)), ["g:core", "g:io", "g:io-jvm", "g:kmp-android", "g:kmp-jvm"])
+        self.assertEqual(graph[("g", "kmp-jvm")].packaging, m.ALIAS)
+        self.assertEqual(graph[("g", "io-jvm")].compile_deps, [("g", "kmp-android")])
+
+    def test_platform_module_raises_the_version_of_its_library(self) -> None:
+        # `old` asks for the library before it was multiplatform, `new` for its JVM module.
+        self.repo.add("g", "kmp", "0", pom("g", "kmp", "0"))
+        self.repo.add("g", "old", "1", pom("g", "old", "1", deps(dep("g", "kmp", "0"))))
+        self.repo.add("g", "new", "1", pom("g", "new", "1", deps(dep("g", "kmp-jvm", "1"))))
+        graph = self.repo.resolve("g:old:1", "g:new:1")
+        self.assertEqual(graph[("g", "kmp")].version, "1")
+        self.assertEqual(graph[("g", "old")].compile_deps, [("g", "kmp-android")])
+        self.assertEqual(graph[("g", "new")].compile_deps, [("g", "kmp-android")])
+
+    def test_metadata_is_read_only_when_the_pom_says_it_exists(self) -> None:
+        fetched: list[str] = []
+
+        def fetch(url: str) -> bytes | None:
+            fetched.append(url)
+            return self.repo.fetch(url)
+
+        m.resolve([("g", "core", "1")], m.PomReader(m.Repos([REPO], fetch)))
+        self.assertEqual([u for u in fetched if u.endswith(".module")], [])
+
+    def test_alias_build_file(self) -> None:
+        repos = m.Repos([REPO], self.repo.fetch)
+        graph = m.resolve([("g", "kmp", "1")], m.PomReader(repos))
+        text = m.render(graph[("g", "kmp")], repos, "//libs", "deps.txt")
+        self.assertIn('alias(\n    name = "kmp",\n    actual = "//libs/g/kmp-android:kmp-android",', text)
+
 
 class FilesTest(unittest.TestCase):
     def test_parse_deps_file(self) -> None:
-        text = "# comment\n\ng:a:1  # trailing\ng:b:aar:2\n"
-        self.assertEqual(m.parse_deps_file(text), [("g", "a", "1"), ("g", "b", "2")])
-        with self.assertRaises(SystemExit):
-            m.parse_deps_file("g:a\n")
+        text = "# comment\n\ng:a:1  # trailing\ng:b:aar:2\ng:c\n"
+        self.assertEqual(m.parse_deps_file(text), [("g", "a", "1"), ("g", "b", "2"), ("g", "c", "")])
+        for bad in ("g\n", "g:a:\n", ":a:1\n", "g:a:b:c:d\n"):
+            with self.assertRaises(SystemExit, msg=bad):
+                m.parse_deps_file(bad)
+
+    def test_parse_version_catalog(self) -> None:
+        catalog = """
+[versions]
+core = "1.13.1"
+room = { require = "2.6.1" }
+kotlin = "2.1.0!!"
+
+[libraries]
+core = { module = "androidx.core:core-ktx", version.ref = "core" }
+room = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
+stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
+okhttp = "com.squareup.okhttp3:okhttp:4.12.0"
+compose-bom = { module = "androidx.compose:compose-bom", version = "2025.01.00" }
+material3 = { module = "androidx.compose.material3:material3" }
+ui = "androidx.compose.ui:ui"
+junit = { module = "junit:junit", version = { strictly = "4.13.2" } }
+
+[bundles]
+compose = ["material3", "ui"]
+
+[plugins]
+ksp = { id = "com.google.devtools.ksp", version = "2.1.0-1.0.29" }
+"""
+        self.assertEqual(
+            m.parse_version_catalog(catalog),
+            [
+                ("androidx.core", "core-ktx", "1.13.1"),
+                ("androidx.room", "room-runtime", "2.6.1"),
+                ("org.jetbrains.kotlin", "kotlin-stdlib", "2.1.0"),
+                ("com.squareup.okhttp3", "okhttp", "4.12.0"),
+                ("androidx.compose", "compose-bom", "2025.01.00"),
+                ("androidx.compose.material3", "material3", ""),
+                ("androidx.compose.ui", "ui", ""),
+                ("junit", "junit", "4.13.2"),
+            ],
+        )
+        for bad in (
+            '[libraries]\na = { module = "g:a", version.ref = "missing" }',
+            '[libraries]\na = { module = "g" }',
+            '[libraries]\na = "g"',
+            "[libraries\n",
+        ):
+            with self.assertRaises(SystemExit, msg=bad):
+                m.parse_version_catalog(bad)
+
+    def test_read_roots_by_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            toml, txt = Path(d) / "libs.versions.toml", Path(d) / "deps.txt"
+            toml.write_text('[libraries]\na = "g:a:1"\n')
+            txt.write_text("g:b:2\n")
+            self.assertEqual(m.read_roots(toml), [("g", "a", "1")])
+            self.assertEqual(m.read_roots(txt), [("g", "b", "2")])
 
     def test_write_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as d:

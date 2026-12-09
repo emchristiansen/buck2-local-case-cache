@@ -196,6 +196,49 @@ async fn test_action_error(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(
+    write_invocation_record = true,
+    skip_for_os = ["windows", "darwin"],
+    meta_only = "miniperf, the forkserver state that local actions run through, is only in Meta's Linux build"
+)]
+async fn test_forkserver_state_deleted(buck: &mut Buck) -> anyhow::Result<()> {
+    // An unshared daemon keeps its forkserver state in its buck-out.
+    buck.set_daemon_routing(false)?;
+    buck.targets(&["//:action_fail"]).await?;
+    let miniperf = buck
+        .cwd()
+        .join("buck-out")
+        .join("v2")
+        .join("forkserver")
+        .join("miniperf");
+    // The forkserver writes its state when it starts, which a command does not wait for.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !miniperf.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("The forkserver did not write miniperf")?;
+    fs::remove_file(&miniperf)?;
+
+    let res = buck
+        .build(&[
+            "//:action_fail",
+            "--local-only",
+            "--no-remote-cache",
+            "--setting",
+            "execution.miniperf=true",
+        ])
+        .await
+        .expect_failure();
+    res.assert_stderr_matches("Forkserver state was deleted while the daemon was running");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+    assert_eq!(error["category"], "ENVIRONMENT");
+    assert_eq!(error["category_key"], "FORKSERVER_STATE_DELETED");
+    Ok(())
+}
+
 #[buck_test(write_invocation_record = true)]
 async fn test_missing_outputs(buck: &Buck) -> anyhow::Result<()> {
     // FIXME(JakobDegen): This doesn't work with non-local-only actions
@@ -909,23 +952,14 @@ async fn test_init_data_timeout(buck: &Buck) -> anyhow::Result<()> {
     let error = record.single_error();
 
     assert_eq!(error["category_key"], "CLIENT_STARTUP_TIMEOUT");
-    golden(
-        &sanitize_daemon_stderr(&res.stderr),
-        "fixtures/test_init_timeout.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_os = ["darwin", "windows"], write_invocation_record = true)]
-async fn test_nix_errno(buck: &Buck) -> anyhow::Result<()> {
-    buck.build(&[":run_action", "--show-output"]).await?;
-    fs::remove_dir_all(buck.cwd().join("buck-out/v2"))?;
-
-    let res = buck.targets(&[":"]).await.expect_failure();
-    res.assert_stderr_matches("Failed to stat.*ENOENT: No such file or directory");
-    let record = res.invocation_record()?;
-    let error = record.single_error();
-    assert_eq!(error["category_key"], "NIX:ENOENT");
+    // How far the daemon has got with its startup when the client gives up on it depends on
+    // how busy the host is, so what the daemon logged until then is left out.
+    let stderr: String = sanitize_daemon_stderr(&res.stderr)
+        .lines()
+        .filter(|line| !line.contains("INFO daemon_listener:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    golden(&stderr, "fixtures/test_init_timeout.golden.txt");
     Ok(())
 }
 

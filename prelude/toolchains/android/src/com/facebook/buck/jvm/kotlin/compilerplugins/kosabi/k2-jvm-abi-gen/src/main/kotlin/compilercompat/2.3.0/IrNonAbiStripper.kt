@@ -8,8 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
-@file:Suppress("OPT_IN_USAGE_ERROR")
+@file:Suppress("PackageLocationMismatch", "OPT_IN_USAGE_ERROR")
 @file:OptIn(
     com.facebook.DeprecatedForRemovalCompilerApiCompat::class,
     com.facebook.DirectDeclarationsAccessCompat::class,
@@ -96,18 +95,7 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     }
 
     // Strip SOURCE retention annotations (not needed in ABI)
-    for (retentionAnnotation in annotationClass.annotations) {
-      val retentionClass = retentionAnnotation.symbol.owner.parent as? IrClass ?: continue
-      if (retentionClass.kotlinFqName.asString() == "kotlin.annotation.Retention") {
-        if (retentionAnnotation.valueArgumentsCount > 0) {
-          val arg = retentionAnnotation.getValueArgument(0)
-          if (arg is IrGetEnumValue && arg.symbol.owner.name.asString() == "SOURCE") {
-            return true
-          }
-        }
-      }
-    }
-    return false
+    return annotation.hasSourceRetention()
   }
 
   // Check if an annotation contains error types in its arguments.
@@ -196,7 +184,23 @@ internal class NonAbiDeclarationsStrippingIrExtension(
 
           override fun visitProperty(declaration: IrProperty) {
             declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+                if (declaration.origin == IrDeclarationOrigin.DELEGATED_MEMBER) {
+                  // A property delegated with `by` gets no annotations in the full compile: fir2ir
+                  // drops them when it generates its accessor bodies
+                  // (Fir2IrDelegatedMembersGenerationStrategy.generateDelegatedPropertyBody), which
+                  // it skips under SKIP_BODIES. The backend would otherwise write a `$annotations`
+                  // method.
+                  emptyList()
+                } else {
+                  // The JVM backend writes a `get<Name>$annotations` holder for every property
+                  // that has annotations left in IR (JvmPropertiesLowering), and codegen leaves the
+                  // SOURCE ones out of the class file: a property annotated only with `@Suppress`
+                  // gets an empty holder in the full compile. Keep its SOURCE annotations so the
+                  // ABI has it too.
+                  declaration.annotations
+                      .filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+                      .ifEmpty { declaration.annotations.filter { !hasErrorType(it) } }
+                }
             super.visitProperty(declaration)
           }
 
@@ -700,6 +704,10 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       // A kept inline body reaches it through a synthetic accessor in the file facade.
       if (declaration in privateFileMembersReachedFromKeptBodies) return@removeAll false
 
+      // A private inline function whose body a kept inline body inlines: the backend compiles it
+      // from its place in the class.
+      if (declaration in keptInlineBodies) return@removeAll false
+
       // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
       // stub.
       if (declaration.isMustKeepPrivateClass()) return@removeAll false
@@ -905,7 +913,8 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
               }
       if (!isBodyWellFormed) {
         declaration.body =
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
       }
       return super.visitConstructor(declaration)
     }
@@ -925,10 +934,41 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
             createValueClassDelegatingConstructorBody(declaration)
                 ?: irFactory.createBlockBody(-1, -1)
           } else {
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
           }
     }
     return super.visitConstructor(declaration)
+  }
+
+  /**
+   * The stub body of a constructor whose superclass has no constructor (see
+   * [AbiGenRepairLog.undelegatableConstructors]): a delegation to `kotlin.Any` with an instance
+   * initializer. An empty body would be a bare RETURN, or crash InnerClassesLowering for an inner
+   * class; this one is well formed for both.
+   */
+  private fun createUndelegatableConstructorBody(constructor: IrConstructor): IrBody {
+    val ownerClass = constructor.parentAsClass
+    val superClass =
+        ownerClass.superTypes.firstNotNullOfOrNull { superType ->
+          superType.classOrNull?.owner?.takeIf { it.kind == ClassKind.CLASS }
+        }
+    repairLog.recordUndelegatableConstructor(
+        ownerClass.kotlinFqName.asString(),
+        superClass?.kotlinFqName?.asString() ?: "kotlin.Any",
+    )
+    val anyConstructor = irBuiltins.anyClass.owner.constructors.first()
+    val delegatingCall =
+        DeclarationIrBuilder(pluginContext, constructor.symbol)
+            .irDelegatingConstructorCall(
+                anyConstructor,
+            )
+    return irFactory.createBlockBody(-1, -1).apply {
+      statements.add(delegatingCall)
+      statements.add(
+          IrInstanceInitializerCallImpl(-1, -1, ownerClass.symbol, irBuiltins.unitType),
+      )
+    }
   }
 
   /**

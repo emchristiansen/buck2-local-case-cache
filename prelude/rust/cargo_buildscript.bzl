@@ -97,7 +97,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         )
         deps = gather_explicit_sysroot_deps(dep_ctx)
         deps = resolve_crate_deps(ctx, resolve_rust_deps_inner(deps))
-        dep_args, dep_argsfiles, _ = dependency_args(
+        dep_args, _ = dependency_args(
             ctx = ctx,
             internal_tools_info = ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo],
             transitive_dependency_dirs = set(),
@@ -106,21 +106,17 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
             subdir = "any",
             dep_link_strategy = DEFAULT_STATIC_LINK_STRATEGY,
             dep_metadata_kind = MetadataKind("full"),
+            has_content_based_path = True,
             arch = arch,
-            cwd = cwd,
             # The build script only probes the compiler with what it is given here.
             sources = False,
         )
 
         null_path = "nul" if ctx.attrs._exec_os_type[OsLookup].os == Os("windows") else "/dev/null"
-        dep_args = cmd_args("--sysroot=" + null_path, dep_args, relative_to = cwd)
+        dep_args = cmd_args("--sysroot=" + null_path, "-Zunstable-options", dep_args, relative_to = cwd)
         dep_file_name = "rustc_dep_file" if arch == None else "rustc_dep_file_{}".format(arch)
-        dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = False)
-        sysroot_args = cmd_args(
-            cmd_args("@", dep_file, delimiter = "", hidden = dep_args),
-            # add dep_argsfiles as a separate argument because rustc does NOT support nested @argsfiles
-            dep_argsfiles,
-        )
+        dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = True)
+        sysroot_args = cmd_args("@", dep_file, delimiter = "", hidden = dep_args)
     elif arch != None:
         sysroot_args = cmd_args(
             "--sysroot=",
@@ -140,6 +136,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         # Build scripts pass the toolchain's `rustc_flags` back to this rustc in
         # `CARGO_ENCODED_RUSTFLAGS`, and those flags may need unstable functionality.
         env = {"RUSTC_BOOTSTRAP": "1"} if toolchain_info.nightly_features else {},
+        has_content_based_path = True,
     )
 
     return cmd_args(shim, hidden = shim)
@@ -328,7 +325,7 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
     for flag in rust_toolchain_info.rustc_flags:
         if isinstance(flag, ResolvedStringWithMacros):
             flag = str(flag)[1:-1]
-        if flag.startswith("-Copt-level="):
+        if type(flag) == "string" and flag.startswith("-Copt-level="):
             value = flag.removeprefix("-Copt-level=")
             if value in _RUSTC_OPT_LEVELS:
                 opt_level = value
@@ -418,12 +415,15 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
         rule_env["TARGET_CC"] = cc_shim
 
     # Artifact paths in `rule_env` are relative to the project root. The single-arch build script
-    # runs in `cwd`, so its RUSTC and target env need to be translated. The dual-arch trampoline
-    # makes paths absolute itself.
+    # runs in `cwd`, so its RUSTC, the rustc flags it passes back to it, and target env need to be
+    # translated. The dual-arch trampoline makes paths absolute itself.
     if arch_toolchain_info == None:
         if ctx.attrs.buildscript == None:
             fail("{} scalar build script is missing its executable".format(ctx.label))
-        cwd_env = {"RUSTC": _make_rustc_shim(ctx, cwd)} | ctx.attrs.env
+        cwd_env = {
+            "CARGO_ENCODED_RUSTFLAGS": rule_env["CARGO_ENCODED_RUSTFLAGS"],
+            "RUSTC": _make_rustc_shim(ctx, cwd),
+        } | ctx.attrs.env
         ctx.actions.run(
             cmd_args(ctx.attrs.runner[RunInfo], cmd_args("--buildscript=", ctx.attrs.buildscript[RunInfo], delimiter = ""), base_cmd),
             env = rule_env | {k: cmd_args(v, relative_to = cwd) for k, v in cwd_env.items()},

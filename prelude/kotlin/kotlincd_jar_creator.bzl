@@ -48,6 +48,7 @@ load(
     "prepare_final_jar",
     "setup_dep_files",
 )
+load("@prelude//kotlin:kotlin_compiler_plugin_info.bzl", "abi_affecting_plugins")
 load("@prelude//kotlin:kotlin_toolchain.bzl", "KotlinToolchainInfo")
 load("@prelude//kotlin:kotlin_utils.bzl", "get_kotlinc_compatible_target", "jvm_abi_gen_preserves_declaration_order")
 load("@prelude//utils:argfile.bzl", "at_argfile")
@@ -301,10 +302,10 @@ def create_jar_artifact_kotlincd(
 
     if not is_creating_subtarget:
         source_only_friend_abis = get_source_only_friend_path_abis(friend_paths, source_only_abi_deps)
-        kotlin_extra_params_builder = partial(
+        abi_kotlin_extra_params_builder = partial(
             _encode_kotlin_extra_params,
             kotlin_toolchain = kotlin_toolchain,
-            kotlin_compiler_plugins = kotlin_compiler_plugins,
+            kotlin_compiler_plugins = abi_affecting_plugins(kotlin_compiler_plugins),
             extra_kotlinc_arguments = extra_kotlinc_arguments,
             bootclasspath_entries = bootclasspath_entries,
             bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
@@ -338,7 +339,7 @@ def create_jar_artifact_kotlincd(
             encode_abi_command = command_builder,
             define_action = define_kotlincd_action,
             uses_content_based_paths = True,
-            kotlin_extra_params_builder = kotlin_extra_params_builder,
+            kotlin_extra_params_builder = abi_kotlin_extra_params_builder,
             source_only_abi_compiling_deps = so_abi_deps,
             compiler_category = "kotlincd_jar",
             full_library_compiler_depth = full_library_compiler_depth,
@@ -356,6 +357,7 @@ def create_jar_artifact_kotlincd(
             make_compile_outputs(
                 full_library = final_jar_output.final_jar,
                 preprocessed_library = final_jar_output.preprocessed_jar,
+                compiler_deps = compiling_deps_tset,
                 class_abi = class_abi,
                 source_only_abi = source_only_abi,
                 classpath_abi = classpath_abi,
@@ -381,6 +383,7 @@ def create_jar_artifact_kotlincd(
             make_compile_outputs(
                 full_library = final_jar_output.final_jar,
                 preprocessed_library = final_jar_output.preprocessed_jar,
+                compiler_deps = compiling_deps_tset,
                 required_for_source_only_abi = required_for_source_only_abi,
                 annotation_processor_output = output_paths.annotations,
                 abi_jar_snapshot = full_jar_snapshot,
@@ -630,6 +633,18 @@ def _is_small_compile(srcs: list[Artifact], max_srcs: int) -> bool:
             return False
     return True
 
+def _in_jit_ab_arm(qualified_name: str, percent: int) -> bool:
+    # The `kotlincd_jit:` salt keeps this split independent of `in_aot_cache_arm`. To recompute the arm offline:
+    # `Math.floorMod(("kotlincd_jit:" + "cell//path:name").hashCode(), 100) < percent`.
+    return hash("kotlincd_jit:" + qualified_name.split("[")[0]) % 100 < percent
+
+def _gets_small_action_jvm_args(qualified_name: str, srcs: list[Artifact], kotlin_toolchain: KotlinToolchainInfo) -> bool:
+    percent = kotlin_toolchain.kotlincd_small_action_ab_target_percent
+    if percent != None and _in_jit_ab_arm(qualified_name, percent):
+        max_srcs = kotlin_toolchain.kotlincd_small_action_ab_max_srcs
+        return max_srcs == None or _is_small_compile(srcs, max_srcs)
+    return _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs)
+
 # buildifier: disable=uninitialized
 # buildifier: disable=unused-variable
 def _define_kotlincd_action(
@@ -679,7 +694,8 @@ def _define_kotlincd_action(
         extra_jvm_args = kotlin_toolchain.kotlincd_jvm_args,
         extra_jvm_args_target = kotlin_toolchain.kotlincd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
-        non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs) else [],
+        non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _gets_small_action_jvm_args(qualified_name, srcs, kotlin_toolchain) else [],
+        aot = kotlin_toolchain.kotlincd_aot,
     )
 
     args = cmd_args()
