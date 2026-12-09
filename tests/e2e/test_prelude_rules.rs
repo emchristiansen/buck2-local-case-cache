@@ -247,3 +247,19 @@ async fn test_excluded_names_are_matched_literally(buck: &Buck) -> anyhow::Resul
     assert_eq!(names, ["d.js", "i.js", "keep.js"]);
     Ok(())
 }
+
+#[buck_test(inplace = false)]
+async fn test_cargo_owned_compile_env(buck: &Buck) -> anyhow::Result<()> {
+    for (target, variable) in [
+        ("bin_exe", "CARGO_BIN_EXE_probe"),
+        ("target_tmpdir", "CARGO_TARGET_TMPDIR"),
+    ] {
+        buck.build(&[&format!("root//cargo_test_env:{target}")])
+            .await
+            .expect_failure()
+            .assert_stderr_matches(&format!("compile_env must not set {variable}"));
+    }
+
+    buck.build(&["root//cargo_test_env:ordinary"]).await?;
+    Ok(())
+}
