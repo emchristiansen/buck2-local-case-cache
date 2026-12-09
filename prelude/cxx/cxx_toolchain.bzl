@@ -23,6 +23,8 @@ load(
     "CxxInternalTools",
     "CxxObjectFormat",
     "DepTrackingMode",
+    "HeaderMode",
+    "HeadersAsRawHeadersMode",
     "HipCompilerInfo",
     "IncrementalLinkingMode",
     "LinkerInfo",
@@ -30,6 +32,7 @@ load(
     "ObjcCompilerInfo",
     "ObjcxxCompilerInfo",
     "PicBehavior",
+    "RawHeadersAsHeadersMode",
     "RcCompilerInfo",
     "ShlibInterfacesMode",
     "StripFlagsInfo",
@@ -37,20 +40,20 @@ load(
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_toolchain_allow_cache_upload_args")
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
-load("@prelude//cxx:headers.bzl", "HeaderMode", "HeadersAsRawHeadersMode", "RawHeadersAsHeadersMode")
 load("@prelude//cxx:linker.bzl", "LINKERS", "is_pdb_generated")
 load("@prelude//decls:common.bzl", "buck")
-load("@prelude//linking:link_info.bzl", "ArchiveContentsType", "LibOutputStyle", "LinkOrdering", "LinkStyle")
+load("@prelude//linking:link_info.bzl", "ArchiveContentsType", "LibOutputStyle", "LinkOrdering")
 load("@prelude//linking:linkable_graph.bzl", "LinkableGraph")
-load("@prelude//linking:lto.bzl", "LtoMode", "lto_compiler_flags")
+load("@prelude//linking:lto.bzl", "lto_compiler_flags")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibraryInfo",
 )
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//target_stats:target_stats_tools.bzl", "TargetStatsToolsInfo")
 load("@prelude//utils:utils.bzl", "flatten", "value_or")
 
-def cxx_toolchain_impl(ctx):
+def cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
     c_compiler = _get_maybe_wrapped_msvc(
         ctx.attrs.c_compiler[RunInfo], ctx.attrs.c_compiler_type or ctx.attrs.compiler_type, ctx.attrs._msvc_hermetic_exec[RunInfo]
     )
@@ -312,7 +315,7 @@ def cxx_toolchain_impl(ctx):
         target_stats_tools = ctx.attrs.target_stats_tools[TargetStatsToolsInfo] if ctx.attrs.target_stats_tools else None,
     )
 
-def cxx_toolchain_extra_attributes(is_toolchain_rule):
+def cxx_toolchain_extra_attributes(is_toolchain_rule: bool) -> dict[str, Attr]:
     dep_type = attrs.exec_dep if is_toolchain_rule else attrs.dep
     return {
         "allow_dep_file_cache_upload": attrs.bool(default = False),

@@ -21,6 +21,26 @@ python3 path/to/buck2/tools/maven_to_buck/maven_to_buck.py \
     app/libs/external_deps.txt --out app/libs --package //app/libs
 ```
 
+A BOM in the list versions the libraries listed as `group:artifact`, as Gradle's `platform()`
+does:
+
+```
+androidx.compose:compose-bom:2025.01.00
+androidx.compose.material3:material3
+androidx.compose.ui:ui-tooling-preview
+```
+
+A Gradle project can pass its version catalog instead of a list:
+
+```sh
+python3 path/to/buck2/tools/maven_to_buck/maven_to_buck.py \
+    gradle/libs.versions.toml --out app/libs --package //app/libs
+```
+
+Every entry in its `[libraries]` is read, in any of the catalog's forms, with versions from
+`[versions]`; `[bundles]` and `[plugins]` are ignored. Reading a catalog needs Python 3.11 or
+newer.
+
 It resolves the compile and runtime dependencies of those libraries and writes one BUCK file per
 artifact, such as `app/libs/androidx/activity/activity-ktx/BUCK`. Depend on
 `//app/libs/androidx/activity/activity-ktx:activity-ktx`.
@@ -31,7 +51,16 @@ How it resolves:
   Gradle. The constraints AndroidX publishes (in each POM's `dependencyManagement`) count too, so
   the AndroidX libraries of one family stay on one version.
 - Test, provided and optional dependencies are left out, as are exclusions.
+- An APK, such as `androidx.test:orchestrator`, gets a `remote_file` of the APK named after the
+  artifact, for tests to install, as Gradle's `androidTestUtil` does.
 - Parent POMs, properties, imported BOMs and version ranges are followed.
+- A BOM in the list raises the versions of the libraries it manages anywhere in the graph, but
+  never lowers them. It gets no BUCK file of its own.
+- A Kotlin Multiplatform library, such as `androidx.compose.ui:ui`, resolves to the module Gradle
+  picks from its module metadata for Android: `ui-android`, or the `-jvm` module for a library
+  without an Android one. The library's BUCK file is an `alias` of that module, and every
+  dependency on the library or its `-jvm` module goes to it, so its classes are on the classpath
+  once.
 
 Options:
 

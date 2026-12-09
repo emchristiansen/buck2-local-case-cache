@@ -38,6 +38,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import java.io.File;
 import java.io.IOException;
@@ -51,6 +52,7 @@ import java.util.Collections;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.jspecify.annotations.Nullable;
@@ -110,6 +112,40 @@ public class KotlincStep implements IsolatedStep {
 
   private static final String COMPOSE_PLUGIN_PATH_FRAGMENT = "compose-compiler-plugin";
 
+  private static final String KOSABI_JVM_ABI_GEN_GRADLE_PLUGIN_PREFIX =
+      "plugin:com.facebook.k2.jvm.abi.gen.gradle:";
+
+  // Only the Kosabi Gradle plugin may set these k2-jvm-abi-gen options
+  // (registered under com.facebook.k2.jvm.abi.gen.gradle).
+  private static final ImmutableSet<String> GRADLE_ONLY_JVM_ABI_GEN_OPTIONS =
+      ImmutableSet.of(
+          "inexactTypesFile",
+          "inexactTypesSourceRoots",
+          "standInSources",
+          "standInIndex",
+          "lazyStandIns",
+          "standInClassesDir",
+          "standInJvmDefault",
+          "standInJvmDefaultPaths",
+          "stubInferredTypeCheck",
+          "unreadableImplicitTypes",
+          "unreadableDeclarations",
+          "stubbedValueClasses",
+          "draft",
+          "unknownReturnValueStatus",
+          "stubsgenDir",
+          "stubsClassDir",
+          "stubsgenSkipJavaImports");
+  private static final Pattern GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION =
+      Pattern.compile(
+          "(?:"
+              + Pattern.quote(KOSABI_JVM_ABI_GEN_GRADLE_PLUGIN_PREFIX)
+              + "|"
+              + Pattern.quote("plugin:com.facebook.k2.jvm.abi.gen:")
+              + "(?:"
+              + Joiner.on('|').join(GRADLE_ONLY_JVM_ABI_GEN_OPTIONS)
+              + ")(?:[=,]|$))");
+
   KotlincStep(
       BuildTargetValue invokingRule,
       Path outputDirectory,
@@ -139,6 +175,12 @@ public class KotlincStep implements IsolatedStep {
       String kosabiAbiValidationMode,
       ImmutableList<String> kosabiJvmAbiGenOptions,
       boolean disableKosabiKeptBodyStubCheck) {
+    rejectGradleOnlyJvmAbiGenOptions(
+        kosabiJvmAbiGenOptions,
+        ImmutableList.<String>builder()
+            .addAll(extraArguments)
+            .addAll(verboseModeOnlyExtraArguments)
+            .build());
     this.invokingRule = invokingRule;
     this.outputDirectory = outputDirectory;
     this.sourceFilePaths = sourceFilePaths;
@@ -167,6 +209,32 @@ public class KotlincStep implements IsolatedStep {
     this.kosabiAbiValidationMode = kosabiAbiValidationMode;
     this.kosabiJvmAbiGenOptions = kosabiJvmAbiGenOptions;
     this.disableKosabiKeptBodyStubCheck = disableKosabiKeptBodyStubCheck;
+  }
+
+  private static void rejectGradleOnlyJvmAbiGenOptions(
+      ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> kotlincArguments) {
+    for (String option : kosabiJvmAbiGenOptions) {
+      int valueStart = option.indexOf('=');
+      String name = valueStart < 0 ? option : option.substring(0, valueStart);
+      if (GRADLE_ONLY_JVM_ABI_GEN_OPTIONS.contains(name)
+          || GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION
+              .matcher("plugin:com.facebook.k2.jvm.abi.gen:" + option)
+              .find()) {
+        throw gradleOnlyJvmAbiGenOption(option);
+      }
+    }
+    for (String argument : kotlincArguments) {
+      if (GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION.matcher(argument).find()) {
+        throw gradleOnlyJvmAbiGenOption(argument);
+      }
+    }
+  }
+
+  private static IllegalStateException gradleOnlyJvmAbiGenOption(String option) {
+    return new IllegalStateException(
+        "Gradle-only Kosabi options (plugin com.facebook.k2.jvm.abi.gen.gradle) are not"
+            + " supported in Buck builds: "
+            + option);
   }
 
   @Override
@@ -654,6 +722,8 @@ public class KotlincStep implements IsolatedStep {
             Optional.ofNullable(
                 resolvedKosabiPluginOptionPath.get(
                     KosabiConfig.PROPERTY_KOSABI_APPLICABILITY_CELL_ROOT))));
+    addApplicabilityPluginOption(
+        builder, "jvm-default-mode", effectiveJvmDefaultMode(extraArguments));
     if (kotlincMode instanceof KotlincMode.Incremental) {
       // The plugin keeps its cross-file ledger next to the rest of the incremental state.
       AbsPath incrementalStateDir =
@@ -678,6 +748,69 @@ public class KotlincStep implements IsolatedStep {
           "Structured Kosabi applicability was enabled, but the plugin path is missing");
     }
     return plugin;
+  }
+
+  /**
+   * Effective {@code -jvm-default} mode for the Kosabi applicability plugin, as kotlinc resolves it
+   * from the command line this step builds: the last {@code -jvm-default} value, else the last
+   * legacy {@code -Xjvm-default} value (the current flag wins whatever the order), each in its
+   * {@code -name=value} or two-token {@code -name value} form, normalized to kotlinc's current mode
+   * names. Empty arguments are dropped as the command line drops them, and an empty value resets
+   * its flag to unset. Absent means kotlinc's default, {@code enable}; every mode but {@code
+   * no-compatibility} generates {@code $DefaultImpls}.
+   */
+  @VisibleForTesting
+  static String effectiveJvmDefaultMode(ImmutableList<String> extraArguments) {
+    ImmutableList<String> args =
+        extraArguments.stream()
+            .filter(arg -> !arg.isEmpty())
+            .collect(ImmutableList.toImmutableList());
+    String current = null;
+    String legacy = null;
+    for (int i = 0; i < args.size(); i++) {
+      String arg = args.get(i);
+      String value;
+      boolean isCurrent;
+      if (arg.equals("-jvm-default") || arg.equals("-Xjvm-default")) {
+        if (i + 1 == args.size()) {
+          break;
+        }
+        value = args.get(++i);
+        isCurrent = arg.equals("-jvm-default");
+      } else if (arg.startsWith("-jvm-default=")) {
+        value = arg.substring("-jvm-default=".length());
+        isCurrent = true;
+      } else if (arg.startsWith("-Xjvm-default=")) {
+        value = arg.substring("-Xjvm-default=".length());
+        isCurrent = false;
+      } else {
+        continue;
+      }
+      String resolved = value.isEmpty() ? null : value;
+      if (isCurrent) {
+        current = resolved;
+      } else {
+        legacy = resolved;
+      }
+    }
+    String value = current != null ? current : legacy;
+    if (value == null) {
+      return "enable";
+    }
+    switch (value) {
+      case "all":
+        return "no-compatibility";
+      case "all-compatibility":
+        return "enable";
+      case "disable":
+      case "enable":
+      case "no-compatibility":
+        return value;
+      default:
+        // kotlinc rejects any other value and fails the compile itself; resolve it to the default
+        // so the plugin option stays valid and the plugin never fails first.
+        return "enable";
+    }
   }
 
   @VisibleForTesting

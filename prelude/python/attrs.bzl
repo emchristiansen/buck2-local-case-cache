@@ -10,6 +10,7 @@ load("@prelude//cxx:attrs.bzl", "BUILD_INFO_ATTR")
 load("@prelude//cxx:link_groups_types.bzl", "LINK_GROUP_MAP_ATTR")
 load("@prelude//decls:common.bzl", "LinkableDepType", "buck")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
+load("@prelude//linking:execution_preference.bzl", "LinkExecutionPreferenceTypes")
 load("@prelude//python:python_runtime_bundle.bzl", "PythonRuntimeBundleInfo")
 load("@prelude//python:toolchain.bzl", "NativeLinkStrategy")
 load("@prelude//transitions:constraint_overrides.bzl", "constraint_overrides")
@@ -222,6 +223,15 @@ def python_executable_attrs() -> dict[str, Attr]:
             """,
             ),
             "lazy_imports_analyzer": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
+            "link_execution_preference": attrs.option(
+                attrs.enum(LinkExecutionPreferenceTypes),
+                default = None,
+                doc = """
+            Execution preference for the native executable link of the `native` link strategy,
+            including its distributed ThinLTO index and `dwp` actions. When unset, the link
+            prefers remote execution. `full_hybrid` races local and remote execution.
+        """,
+            ),
             "link_group": attrs.option(attrs.string(), default = None),
             "link_group_map": LINK_GROUP_MAP_ATTR,
             "link_group_min_binary_node_count": attrs.option(attrs.int(), default = None),
@@ -269,6 +279,10 @@ def python_executable_attrs() -> dict[str, Attr]:
             "optimize_for_action_throughput": attrs.bool(default = False),
             "package_split_dwarf_dwp": attrs.bool(default = False),
             "par_style": attrs.option(attrs.string(), default = None),
+            "prefer_local_inplace_packaging": attrs.bool(
+                default = False,
+                doc = "Prefer local execution when assembling the incremental in-place link tree.",
+            ),
             "resources": attrs.named_set(
                 attrs.one_of(attrs.dep(), attrs.source(allow_directory = True)),
                 sorted = True,
@@ -336,6 +350,7 @@ def python_executable_attrs() -> dict[str, Attr]:
             "_late_build_info_stamping": attrs.any(default = None),
             "_python_internal_tools": python_common.internal_tools_arg(),
             "_python_toolchain": toolchains_common.python(),
+            "_restamp_exe_with_full_build_info": attrs.bool(default = False),
             "_target_os_type": buck.target_os_type_arg(),
         }
     )

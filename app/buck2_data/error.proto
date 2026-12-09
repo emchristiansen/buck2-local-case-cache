@@ -93,6 +93,8 @@ enum ErrorTag {
   DAEMON_REDIRECT = 505;
   // The buck2 daemon's executable has been deleted from disk.
   BUCKD_EXE_DELETED = 506;
+  // The forkserver's state directory was deleted while the daemon was running.
+  FORKSERVER_STATE_DELETED = 524;
   DAEMON_STARTUP_FAILED = 507;
   EXIT_STATUS = 517;
   EXIT_STATUS_UNKNOWN = 519;
@@ -115,6 +117,12 @@ enum ErrorTag {
   // The daemon's working directory was replaced underneath it, so the daemon
   // needs restarting
   DAEMON_STALE_WORKING_DIR = 521;
+  // The daemon's working directory, its isolation dir unless the daemon is
+  // shared, was deleted underneath it, so the daemon needs restarting
+  ISOLATION_DIR_DELETED = 525;
+  // The daemon restarted because it was under sustained memory pressure. The
+  // commands the restart interrupted fail with this error.
+  DAEMON_RESTART_MEMORY_PRESSURE = 526;
   // Too large gRPC message.
   GRPC_RESPONSE_MESSAGE_TOO_LARGE = 6;
   // `visibility`, `within_view`.
@@ -324,6 +332,9 @@ enum ErrorTag {
   RE_USER_QUOTA = 1341;
   RE_USER_BAD_CERTS = 1342;
   RE_ACTION_LOST_WORKERS = 1343;
+  // A server does not have the digest function that the build computes digests
+  // with.
+  RE_UNSUPPORTED_DIGEST_FUNCTION = 1344;
 
   // Dice Errors
   // Value: https://fburl.com/code/5dxzaw41

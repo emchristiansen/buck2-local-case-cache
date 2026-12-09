@@ -16,6 +16,9 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.jar.JarFile
+import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.ClassVisitor
+import org.jetbrains.org.objectweb.asm.Opcodes
 
 /**
  * Answers whether a `pkg.Name` the sources import is already provided by the stubsgen classpath, so
@@ -26,11 +29,60 @@ import java.util.jar.JarFile
  * same-FQN phantom stubs), and Kotlin typealiases, which have no class file at all (e.g.
  * `kotlinx.coroutines.Runnable` -> `java.lang.Runnable`; a phantom class stub carries a descriptor
  * no consumer can link against). Both checks read from the jars directly and cache per instance;
- * jars are never modified.
+ * jars are never modified. Opening a jar reads its whole central directory, so a jar stays open
+ * across reads until it is not among the [maxOpenJars] most recently read jars, or until [close].
+ * [openJarFile] opens a jar.
  */
-class KotlinClasspathDeclarations(private val classpath: List<File>) {
+class KotlinClasspathDeclarations(
+    private val classpath: List<File>,
+    private val maxOpenJars: Int = DEFAULT_MAX_OPEN_JARS,
+    private val openJarFile: (File) -> JarFile = ::JarFile,
+) : AutoCloseable {
+  init {
+    require(maxOpenJars >= 1) { "maxOpenJars must be at least 1: $maxOpenJars" }
+  }
+
   private val jarEntriesCache = mutableMapOf<String, Set<String>>()
   private val facadeNamesCache = mutableMapOf<String, Set<String>>()
+
+  /** The open jars by path, least recently read first. */
+  private val openJars = LinkedHashMap<String, JarFile>(16, 0.75f, true)
+  private var closed = false
+
+  /**
+   * [read] applied to [jar]. A failed open is not remembered, so a later read opens the jar again;
+   * after [close], each read opens and closes the jar itself.
+   */
+  private fun <T> readJar(jar: File, read: (JarFile) -> T): T {
+    if (closed) return openJarFile(jar).use(read)
+    val jarFile =
+        openJars[jar.path]
+            ?: run {
+              if (openJars.size >= maxOpenJars) {
+                val eldest = openJars.entries.iterator()
+                runCatching { eldest.next().value.close() }
+                eldest.remove()
+              }
+              openJarFile(jar).also { openJars[jar.path] = it }
+            }
+    return read(jarFile)
+  }
+
+  /** Closes every open jar; when closing one throws, the others are still closed. */
+  override fun close() {
+    closed = true
+    val jars = openJars.values.toList()
+    openJars.clear()
+    var failure: Exception? = null
+    for (jarFile in jars) {
+      try {
+        jarFile.close()
+      } catch (e: Exception) {
+        failure?.addSuppressed(e) ?: run { failure = e }
+      }
+    }
+    failure?.let { throw it }
+  }
 
   /**
    * True when `pkgSegments.Name` is provided by the classpath: either `pkg/Name.class` exists in
@@ -52,6 +104,71 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
    */
   fun binaryNamesOf(qualifiedName: String): Set<String> =
       qualifiedNameIndex[qualifiedName].orEmpty()
+
+  /**
+   * [binaryNamesOf] for one name, looked up in the jars' entry sets instead of an index of every
+   * class on the classpath: each split of [qualifiedName] into a package and outer classes is
+   * checked as a class entry. For callers that ask about a few names, where building the index
+   * would cost more than all their lookups (it reads every class entry of every jar).
+   */
+  fun binaryNamesOfOneName(qualifiedName: String): Set<String> {
+    val segments = qualifiedName.split('.')
+    if (segments.any { it.isEmpty() }) return emptySet()
+    return (0 until segments.size)
+        .mapNotNull { packageSize ->
+          val pkgPath = segments.take(packageSize).joinToString("/")
+          val cls = segments.drop(packageSize).joinToString("$")
+          val binaryName = if (pkgPath.isEmpty()) cls else "$pkgPath/$cls"
+          binaryName.takeIf { hasClassEntry("$binaryName.class") }
+        }
+        .toSortedSet()
+  }
+
+  /**
+   * The simple names of the classes nested in the classpath class [binaryName] (`a/b/Outer`) and in
+   * its classpath superclasses and interfaces, transitively: the nested classifiers that a subclass
+   * body reaches by simple name.
+   */
+  fun inheritedNestedNamesOf(binaryName: String): Set<String> =
+      inheritedNestedNamesCache.getOrPut(binaryName) {
+        val names = mutableSetOf<String>()
+        val seen = mutableSetOf<String>()
+        val queue = ArrayDeque(listOf(binaryName))
+        while (queue.isNotEmpty()) {
+          val current = queue.removeFirst()
+          if (current == "java/lang/Object" || !seen.add(current)) continue
+          val bytes = classBytes(current) ?: continue
+          ClassReader(bytes)
+              .accept(
+                  object : ClassVisitor(Opcodes.ASM9) {
+                    override fun visit(
+                        version: Int,
+                        access: Int,
+                        name: String?,
+                        signature: String?,
+                        superName: String?,
+                        interfaces: Array<out String>?,
+                    ) {
+                      superName?.let { queue += it }
+                      interfaces?.let { queue += it }
+                    }
+
+                    // The classes directly nested in `current`, as its InnerClasses attribute
+                    // lists them (a nested class also lists its outer class: `outerName` tells).
+                    override fun visitInnerClass(
+                        name: String?,
+                        outerName: String?,
+                        innerName: String?,
+                        access: Int,
+                    ) {
+                      if (outerName == current && innerName != null) names += innerName
+                    }
+                  },
+                  ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
+              )
+        }
+        names
+      }
 
   /** True when a class entry of the classpath lies in package [pkgPath] (`a/b`) or below it. */
   fun hasPackage(pkgPath: String): Boolean = pkgPath in packageIndex
@@ -84,20 +201,36 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     index
   }
 
+  private val inheritedNestedNamesCache = mutableMapOf<String, Set<String>>()
+
+  private fun classBytes(binaryName: String): ByteArray? {
+    val entry = "$binaryName.class"
+    val jar = classpath.firstOrNull { entriesOf(it).contains(entry) } ?: return null
+    return try {
+      readJar(jar) { jarFile ->
+        jarFile.getInputStream(jarFile.getJarEntry(entry)).use { it.readBytes() }
+      }
+    } catch (e: Exception) {
+      null
+    }
+  }
+
   private fun entriesOf(jar: File): Set<String> {
     val key = jar.path
     return jarEntriesCache.getOrPut(key) {
       try {
-        JarFile(jar).use { jarFile -> jarFile.entries().asSequence().map { it.name }.toSet() }
+        readJar(jar) { jarFile -> jarFile.entries().asSequence().map { it.name }.toSet() }
       } catch (e: Exception) {
         emptySet()
       }
     }
   }
 
-  private fun hasClassEntry(pkgPath: String, name: String): Boolean {
-    val entry = "$pkgPath/$name.class"
-    return classpath.any { jar -> entriesOf(jar).contains(entry) }
+  private fun hasClassEntry(pkgPath: String, name: String): Boolean =
+      hasClassEntry("$pkgPath/$name.class")
+
+  private fun hasClassEntry(entry: String): Boolean = classpath.any { jar ->
+    entriesOf(jar).contains(entry)
   }
 
   private fun hasKotlinTopLevelName(pkgPath: String, name: String): Boolean =
@@ -134,10 +267,11 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     val key = "${jar.path}!$entry"
     return facadeNamesCache.getOrPut(key) {
       try {
-        JarFile(jar).use { jarFile ->
-          val bytes = jarFile.getInputStream(jarFile.getEntry(entry)).readBytes()
-          readMetadataD2(bytes)
-        }
+        readMetadataD2(
+            readJar(jar) { jarFile ->
+              jarFile.getInputStream(jarFile.getEntry(entry)).use { it.readBytes() }
+            },
+        )
       } catch (e: Exception) {
         emptySet()
       }
@@ -277,5 +411,10 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
         ""
       }
     }
+  }
+
+  companion object {
+    /** Well below common per-process file descriptor limits. */
+    const val DEFAULT_MAX_OPEN_JARS = 64
   }
 }

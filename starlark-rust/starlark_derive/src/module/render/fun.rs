@@ -39,21 +39,8 @@ use crate::module::typ::StarFunSource;
 use crate::module::util::ident_string;
 
 impl StarFun {
-    fn ty_custom_expr(&self) -> syn::Expr {
-        match &self.starlark_ty_custom_function {
-            Some(x) => syn::parse_quote! {
-                std::option::Option::Some(starlark::typing::Ty::custom_function(#x))
-            },
-            None => {
-                syn::parse_quote! {
-                    std::option::Option::None
-                }
-            }
-        }
-    }
-
-    fn special_builtin_function_expr(&self) -> syn::Expr {
-        match &self.special_builtin_function {
+    fn call_rule_expr(&self) -> syn::Expr {
+        match &self.starlark_call_rule {
             Some(x) => syn::parse_quote! {
                 std::option::Option::Some(#x)
             },
@@ -62,17 +49,6 @@ impl StarFun {
                     std::option::Option::None
                 }
             }
-        }
-    }
-
-    fn as_type_expr(&self) -> syn::Expr {
-        match &self.as_type {
-            Some(x) => syn::parse_quote! {
-                    std::option::Option::Some(starlark::__derive_refs::as_type::<#x>())
-            },
-            None => syn::parse_quote! {
-                std::option::Option::None
-            },
         }
     }
 
@@ -143,45 +119,29 @@ impl StarFun {
     }
 
     /// What declares the function to its module. For a global, the call that registers it
-    /// with the builder. For a method, the static that is the method's value and, as the
-    /// value of the enclosing block, the `Member` for the module's table.
-    fn builder_set(&self, module_name: &str) -> syn::Result<TokenStream> {
+    /// with the builder. For a method, the static that is the method and, as the value of the
+    /// enclosing block, the `Member` for the module's table.
+    fn builder_set(&self) -> syn::Result<TokenStream> {
         let name_str = self.name_str();
         let components = render_native_callable_components(self)?;
         let param_spec = render_signature(self)?;
 
-        let special_builtin_function = self.special_builtin_function_expr();
-
         if self.is_method() {
-            if self.as_type.is_some() {
+            if self.starlark_call_rule.is_some() {
                 return Err(syn::Error::new(
                     self.span(),
-                    "methods cannot have an `as_type` attribute",
-                ));
-            }
-            if self.starlark_ty_custom_function.is_some() {
-                return Err(syn::Error::new(
-                    self.span(),
-                    "methods cannot have a `ty_custom_function` attribute",
+                    "methods cannot have a `call_rule` attribute",
                 ));
             }
             let speculative_exec_safe = self.speculative_exec_safe;
-            let registered_as = format!("{module_name}::{name_str}");
             Ok(quote! {
-                static __STARLARK_MEMBER: starlark::environment::MethodStatic =
-                    starlark::environment::MethodStatic::new(
+                static __STARLARK_MEMBER: starlark::environment::NativeMethod =
+                    starlark::environment::NativeMethod::new(
                         #name_str,
                         #speculative_exec_safe,
                         || #components,
                         __starlark_invoke_outer,
                     );
-                starlark::__derive_refs::inventory::submit! {
-                    starlark::__derive_refs::StaticValueEntry::new(
-                        concat!(file!(), "::", #registered_as),
-                        line!(),
-                        || __STARLARK_MEMBER.value(),
-                    )
-                }
                 starlark::environment::Member::method(
                     #name_str,
                     &__STARLARK_MEMBER,
@@ -189,17 +149,14 @@ impl StarFun {
                 )
             })
         } else {
-            let as_type = self.as_type_expr();
-            let ty_custom = self.ty_custom_expr();
+            let call_rule = self.call_rule_expr();
             Ok(quote! {
                 #[allow(clippy::redundant_closure)]
                 globals_builder.set_function(
                     #name_str,
                     #components,
-                    |__heap| #param_spec,
-                    #as_type,
-                    #ty_custom,
-                    #special_builtin_function,
+                    || #param_spec,
+                    #call_rule,
                     __starlark_invoke_outer,
                 );
             })
@@ -209,13 +166,13 @@ impl StarFun {
 
 /// A block with the function's items in it. For a global it registers the function and has
 /// no value; for a method its value is the `Member`.
-pub(crate) fn render_fun(x: StarFun, module_name: &str) -> syn::Result<syn::Expr> {
+pub(crate) fn render_fun(x: StarFun) -> syn::Result<syn::Expr> {
     let (this_outer_param, this_inner_param, this_prepare, this_arg) = x.this_param_arg();
     let (eval_param, eval_arg) = x.eval_param_arg();
     let (heap_param, heap_arg) = x.heap_param_arg();
     let (binding_params, prepare, binding_args) = x.binding_params_arg()?;
 
-    let builder_set = x.builder_set(module_name)?;
+    let builder_set = x.builder_set()?;
     let is_method = x.is_method();
     let binds_through_signature = matches!(x.source, StarFunSource::Signature { .. });
     let method_signature = render_signature(&x)?;
@@ -543,11 +500,13 @@ fn render_option(expr: Option<syn::Expr>) -> syn::Expr {
     }
 }
 
+/// The type of a parameter that has no default. Spanned to the parameter's type, which is
+/// what a union that does not keep the rules of one is an error about.
 fn render_starlark_type(typ: &syn::Type) -> syn::Expr {
-    syn::parse_quote! {
+    syn::parse_quote_spanned! { typ.span() =>
         {
             fn get_type_string<'v>() -> starlark::typing::Ty {
-                <<#typ as starlark::values::UnpackValue<'v>>::Type as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
+                starlark::__derive_refs::parse_args::param_ty::<#typ, _, _>()
             }
             get_type_string()
         }
@@ -561,10 +520,11 @@ fn render_regular_native_callable_param(arg: &StarArg) -> syn::Result<syn::Expr>
     let (ty, required): (syn::Expr, syn::Expr) = match arg.default.as_ref().map(render_default) {
         None => (render_starlark_type(param_ty), render_none()),
         Some(default) => (
-            syn::parse_quote! {
+            // Spanned as `render_starlark_type` is.
+            syn::parse_quote_spanned! { param_ty.span() =>
                 {
                     fn get_type_string<'v>() -> starlark::typing::Ty {
-                        starlark::__derive_refs::parse_args::defaulted_param_ty::<#param_ty, _>(&#default)
+                        starlark::__derive_refs::parse_args::defaulted_param_ty::<#param_ty, _, _, _>(&#default)
                     }
                     get_type_string()
                 }
@@ -788,14 +748,14 @@ fn is_int_literal(default: &Expr) -> bool {
     )
 }
 
-/// The default a parameter was given, as an expression of a type that is a
-/// `starlark::values::ParamDefault`. That is what the author wrote, except for two literals
+/// The default a parameter or a field of a declared record was given, as an expression of a
+/// type that is a `starlark::values::ParamDefault`. That is what the author wrote, except for two literals
 /// that only a macro can do something for:
 ///
 /// - A string literal: a `&str` is not a Starlark value, and the macro makes the static string.
 /// - An integer literal: not every `i32` is an `int` that exists without a heap on every
 ///   target, and in a constant one that is not fails to compile.
-fn render_default(default: &Expr) -> syn::Expr {
+pub(crate) fn render_default(default: &Expr) -> syn::Expr {
     match default {
         Expr::Lit(ExprLit {
             lit: Lit::Str(_), ..

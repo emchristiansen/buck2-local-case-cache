@@ -24,12 +24,14 @@ import org.jetbrains.kotlin.cli.pipeline.jvm.JvmFir2IrPipelinePhase
 import org.jetbrains.kotlin.cli.pipeline.jvm.JvmFrontendPipelinePhase
 import org.jetbrains.kotlin.cli.pipeline.jvm.JvmWriteOutputsPhase
 import org.jetbrains.kotlin.codegen.ClassBuilderFactories
+import org.jetbrains.kotlin.codegen.optimization.OptimizationMethodVisitor
 import org.jetbrains.kotlin.codegen.state.GenerationState
 import org.jetbrains.kotlin.com.intellij.openapi.Disposable
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JVMConfigurationKeys
+import org.jetbrains.kotlin.config.messageCollector
 import org.jetbrains.kotlin.diagnostics.impl.BaseDiagnosticsCollector
 import org.jetbrains.kotlin.fir.backend.Fir2IrComponents
 import org.jetbrains.kotlin.fir.backend.Fir2IrPluginContext
@@ -41,6 +43,8 @@ import org.jetbrains.kotlin.fir.pipeline.AllModulesFrontendOutput
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.util.SymbolTable
 import org.jetbrains.kotlin.modules.TargetId
+import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
 
 // Kotlin 2.4 removed the legacy K2 CLI pipeline (`cli.jvm.compiler.legacy.pipeline`). These keep
 // its
@@ -111,8 +115,11 @@ fun generateCodeFromIrCompat(
         irInput.components,
         irInput.irActualizedResult?.actualizedExpectDeclarations?.extractFirDeclarations(),
     ),
+    // Runs on the lowered module, before code generation.
+    beforeCodegen: (JvmIrCodegenFactory.CodegenInput) -> Unit = {},
 ): GenerationState {
-  replaceErrorTypesForMetadata(irInput.irModuleFragment)
+  val draft = irInput.configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false)
+  replaceErrorTypesForMetadata(irInput.irModuleFragment, draft)
   val generationState = GenerationState(
       environment.projectEnvironment.project,
       irInput.irModuleFragment.descriptor,
@@ -130,11 +137,24 @@ fun generateCodeFromIrCompat(
           irInput.symbolTable,
           irInput.components.irProviders,
           debuggerExtensions = null,
-          backendExtension,
+          if (draft) {
+            @Suppress("OPT_IN_USAGE_ERROR")
+            DraftErrorTypeBackendExtension(backendExtension, irInput.configuration.messageCollector)
+          } else {
+            backendExtension
+          },
           irInput.pluginContext,
       )
   val codegenFactory = JvmIrCodegenFactory(irInput.configuration)
-  codegenFactory.invokeCodegen(codegenFactory.invokeLowerings(generationState, backendInput))
+  val codegenInput = codegenFactory.invokeLowerings(generationState, backendInput)
+  if (draft) {
+    replaceErrorClassTypesForCodegen(
+        irInput.irModuleFragment,
+        irInput.pluginContext.irBuiltIns.anyType,
+    )
+  }
+  beforeCodegen(codegenInput)
+  codegenFactory.invokeCodegen(codegenInput)
   if (irInput.configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY] != null) {
     JvmWriteOutputsPhase.writeOutputsIfNeeded(
         environment.projectEnvironment.project,
@@ -145,4 +165,28 @@ fun generateCodeFromIrCompat(
     )
   }
   return generationState
+}
+
+/**
+ * [node] as the class writer writes it (`OptimizationClassBuilder`): with the optimizations of
+ * `OptimizationMethodVisitor`. For a method that is not the `$$forInline` version of a suspend
+ * function.
+ */
+fun optimizeLikeWrittenMethodCompat(node: MethodNode, state: GenerationState): MethodNode {
+  val exceptions = node.exceptions?.toTypedArray()
+  val written =
+      MethodNode(Opcodes.API_VERSION, node.access, node.name, node.desc, node.signature, exceptions)
+  node.accept(
+      OptimizationMethodVisitor(
+          written,
+          false,
+          state,
+          node.access,
+          node.name,
+          node.desc,
+          node.signature,
+          exceptions,
+      ),
+  )
+  return written
 }

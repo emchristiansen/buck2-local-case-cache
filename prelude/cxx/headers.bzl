@@ -8,11 +8,21 @@
 
 load("@prelude//:paths.bzl", "paths")
 load("@prelude//cxx:compile_types.bzl", "HeadersDepFiles")
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerType")
+load(
+    "@prelude//cxx:cxx_toolchain_types.bzl",
+    "CxxToolchainInfo",
+    "HeaderMode",
+    "HeadersAsRawHeadersMode",
+    "LinkerType",
+)
 load("@prelude//cxx:hmap.bzl", "write_hmap")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:lazy.bzl", "lazy")
 load("@prelude//utils:utils.bzl", "value_or")
+
+_HEADER_PREFIX_MAP_SOURCE_ROOT = read_string("cxx", "header_prefix_map_source_root", "false", root_cell = True) == "true"
+_NATIVE_HMAP = read_string("buck2", "native_hmap", "false", root_cell = True) == "true"
 
 # Defines the varying bits of implementation affecting on how the end user
 # should include the headers.
@@ -34,38 +44,6 @@ load("@prelude//utils:utils.bzl", "value_or")
 # 2) header from the dict should be included as NAMESPACE/DICT_KEY:
 # #include "namespace/wfh/baz.h"
 CxxHeadersNaming = enum("apple", "regular")
-
-# Modes supporting implementing the `raw_headers` parameter of C++ rules using
-# symlink trees and/or header maps through `headers`.
-RawHeadersAsHeadersMode = enum(
-    "enabled",
-    "disabled",
-)
-
-# Modes supporting implementing the `headers` parameter of C++ rules using raw
-# headers instead of e.g. symlink trees.
-HeadersAsRawHeadersMode = enum(
-    # Require that all headers be implemented as raw headers, failing if this
-    # is not possible.
-    "required",
-    # Attempt to implement headers via raw headers, falling to header maps or
-    # symlink tress when raw headers cannot be used (e.g. rule contains a
-    # generated header or remaps a header to an incompatible location in the
-    # header namespace).
-    "preferred",
-    "disabled",
-)
-
-HeaderMode = enum(
-    # Creates the header map that references the headers directly in the source
-    # tree.
-    "header_map_only",
-    # Creates the tree of symbolic links of headers.
-    "symlink_tree_only",
-    # Creates the tree of symbolic links of headers and creates the header map
-    # that references the symbolic links to the headers.
-    "symlink_tree_with_header_map",
-)
 
 HeaderStyle = enum(
     "local",
@@ -150,7 +128,7 @@ def cxx_attr_headers_list(_ctx: AnalysisContext, headers: typing.Any, headers_la
     return _get_attr_headers(headers, headers_layout.namespace, headers_layout.naming)
 
 def cxx_attr_exported_headers(ctx: AnalysisContext, headers_layout: CxxHeadersLayout) -> list[CHeader]:
-    return cxx_attr_headers_list(ctx, ctx.attrs.exported_headers, headers_layout)
+    return cxx_attr_headers_list(ctx, getattr(ctx.attrs, "exported_headers", []), headers_layout)
 
 def cxx_attr_headers(ctx: AnalysisContext, headers_layout: CxxHeadersLayout) -> list[CHeader]:
     return cxx_attr_headers_list(ctx, ctx.attrs.headers, headers_layout)
@@ -469,7 +447,7 @@ def _get_prefix_map_replacement(
 
     package = header_dir.owner.package
     source_root = None
-    if read_root_config("cxx", "header_prefix_map_source_root", "false") == "true":
+    if _HEADER_PREFIX_MAP_SOURCE_ROOT:
         source_root = _common_source_root({k: (v.short_path if v.is_source else None) for k, v in srcs.items()}, package)
     if source_root != None:
         # Rendered from a header's source artifact, so that it includes the
@@ -546,7 +524,7 @@ def _mk_hmap(
         has_content_based_path = uses_content_based_paths,
     )
 
-    if read_root_config("buck2", "native_hmap", "false") == "true":
+    if _NATIVE_HMAP:
         native_hmap = write_hmap(actions, output, headers)
         if native_hmap != None:
             return native_hmap

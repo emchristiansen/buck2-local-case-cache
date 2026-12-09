@@ -117,7 +117,7 @@ version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -394,7 +394,7 @@ checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -438,7 +438,7 @@ checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -475,7 +475,7 @@ dependencies = [
  "manyhow",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -491,7 +491,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "quote-use",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -753,7 +753,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -865,7 +865,7 @@ dependencies = [
  "fbinit",
  "libc",
  "mimalloc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "superconsole",
  "tikv-jemallocator",
  "tokio",
@@ -918,6 +918,7 @@ dependencies = [
  "starlark",
  "starlark_map",
  "strong_hash",
+ "tokio",
  "tracing",
 ]
 
@@ -1124,7 +1125,7 @@ dependencies = [
  "convert_case 0.12.0",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1219,6 +1220,7 @@ dependencies = [
  "buck2_data",
  "buck2_error",
  "buck2_events",
+ "buck2_fs",
  "buck2_hash",
  "buck2_interpreter_for_build",
  "buck2_util",
@@ -1444,8 +1446,8 @@ dependencies = [
  "libc",
  "lsp-server",
  "memmap2",
- "nix 0.31.3",
- "object 0.40.0",
+ "nix 0.32.0",
+ "object 0.41.0",
  "pretty_assertions",
  "prost",
  "prost-types",
@@ -1840,6 +1842,7 @@ dependencies = [
  "bytes",
  "compact_str",
  "ctor",
+ "dashmap 6.2.1",
  "derivative",
  "derive_more 2.1.1",
  "dice",
@@ -1847,6 +1850,7 @@ dependencies = [
  "digest 0.11.3",
  "dirs",
  "dupe",
+ "embed",
  "fbinit",
  "futures 0.3.34",
  "globset",
@@ -1856,7 +1860,7 @@ dependencies = [
  "indoc",
  "itertools 0.15.0",
  "jiff",
- "nix 0.31.3",
+ "nix 0.32.0",
  "num_enum",
  "pagable",
  "parking_lot 0.13.0",
@@ -1977,6 +1981,7 @@ dependencies = [
  "derivative",
  "derive_more 2.1.1",
  "dupe",
+ "embed",
  "equivalent",
  "futures 0.3.34",
  "hex",
@@ -2044,7 +2049,7 @@ dependencies = [
  "fbinit",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rand 0.10.3",
  "serde_json",
  "tokio",
@@ -2079,6 +2084,7 @@ name = "buck2_directory"
 version = "0.1.0"
 dependencies = [
  "allocative",
+ "arc-swap",
  "assert_matches",
  "buck2_core",
  "buck2_error",
@@ -2140,6 +2146,7 @@ dependencies = [
  "dice",
  "dice_futures",
  "dupe",
+ "embed",
  "futures 0.3.34",
  "mini_vec",
  "pagable",
@@ -2171,13 +2178,13 @@ dependencies = [
  "derive_more 2.1.1",
  "dice_error",
  "dupe",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "hex",
  "http",
  "hyper",
  "hyper-util",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pagable",
  "prost",
  "prost-types",
@@ -2205,7 +2212,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2223,7 +2230,7 @@ name = "buck2_errorformat"
 version = "0.1.0"
 dependencies = [
  "buck2_error",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "nom 8.0.0",
  "tracing",
 ]
@@ -2246,7 +2253,7 @@ dependencies = [
  "buck2_wrapper_common",
  "dupe",
  "futures 0.3.34",
- "nix 0.31.3",
+ "nix 0.32.0",
  "parking_lot 0.13.0",
  "prost",
  "serde_json",
@@ -2501,7 +2508,7 @@ dependencies = [
  "dupe",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pin-project",
  "sysinfo",
  "take_mut",
@@ -2567,6 +2574,7 @@ dependencies = [
  "futures 0.3.34",
  "hex",
  "notify",
+ "pagable",
  "regex",
  "serde",
  "tempfile",
@@ -2596,7 +2604,7 @@ dependencies = [
  "dupe",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rand 0.10.3",
  "tempfile",
  "tokio",
@@ -2633,11 +2641,12 @@ dependencies = [
  "derive_more 2.1.1",
  "dunce",
  "dupe",
+ "embed",
  "libc",
  "lock_free_hashtable",
  "memchr",
  "mini_vec",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pagable",
  "ref-cast",
  "serde",
@@ -2779,7 +2788,7 @@ dependencies = [
  "dice_futures",
  "dupe",
  "either",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures 0.3.34",
  "itertools 0.15.0",
  "pagable",
@@ -2822,7 +2831,7 @@ dependencies = [
  "dice_futures",
  "dupe",
  "either",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures 0.3.34",
  "glob",
  "hashbrown 0.17.1",
@@ -3037,7 +3046,7 @@ dependencies = [
  "display_container",
  "dupe",
  "enum-iterator",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures 0.3.34",
  "indoc",
  "itertools 0.15.0",
@@ -3056,7 +3065,7 @@ dependencies = [
  "itertools 0.15.0",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "textwrap",
 ]
 
@@ -3135,7 +3144,7 @@ dependencies = [
  "derive_more 2.1.1",
  "dupe",
  "futures 0.3.34",
- "nix 0.31.3",
+ "nix 0.32.0",
  "ref-cast",
  "tokio",
  "tokio-util 0.7.20",
@@ -3353,7 +3362,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3393,7 +3402,7 @@ dependencies = [
  "buck2_wrapper_common",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rand 0.10.3",
  "serde_json",
  "tokio",
@@ -3545,8 +3554,10 @@ dependencies = [
  "buck2_env",
  "buck2_error",
  "buck2_wrapper_common",
+ "derivative",
  "dice_futures",
  "dupe",
+ "embed",
  "libc",
  "mini_vec",
  "pagable",
@@ -3606,7 +3617,7 @@ dependencies = [
  "dirs",
  "dupe",
  "futures 0.3.34",
- "nix 0.31.3",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "sysinfo",
@@ -3869,7 +3880,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4245,7 +4256,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "strict",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4513,6 +4524,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_fields"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "derive_more"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4576,6 +4596,7 @@ dependencies = [
  "dice_error",
  "dice_futures",
  "dupe",
+ "embed",
  "futures 0.3.34",
  "indoc",
  "itertools 0.15.0",
@@ -4769,7 +4790,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4836,7 +4857,7 @@ version = "0.9.1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5015,6 +5036,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "embed"
+version = "0.1.0"
+dependencies = [
+ "allocative",
+ "compact_str",
+ "dupe",
+ "embed_derive",
+ "mini_map",
+ "mini_vec",
+ "pagable",
+ "serde",
+ "strong_hash",
+]
+
+[[package]]
+name = "embed_derive"
+version = "0.1.0"
+dependencies = [
+ "derive_fields",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "embedded-io"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5095,7 +5141,7 @@ checksum = "7127272f64b3e098f7d81f350d672081b879bff896d219c42370dc858b1af9ff"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5236,9 +5282,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.20.2"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -5402,7 +5448,7 @@ checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5518,7 +5564,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5598,7 +5644,7 @@ checksum = "28f0daa179069133df60523e0f59d0a6bd2d3db9ccae01b630896d269c4a802e"
 dependencies = [
  "attribute-derive",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5712,9 +5758,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "globset"
-version = "0.4.21"
+version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f98b0d85522dc0a824cfebbc9594ff4a9b289c568bea0370319dfbdf20ccdd2d"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -6543,9 +6589,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiff"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -6560,23 +6606,23 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9067a0b23e5be3147d56b2dcf652b18e6b1364caca93fb157653b6fbcab23a9"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
 dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -6759,7 +6805,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -6866,7 +6912,7 @@ checksum = "77060ebe535362c3da75682cd17b0431017b6e7c5661e714fc69a7ad017d1301"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -7032,7 +7078,7 @@ dependencies = [
  "manyhow-macros",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -7315,6 +7361,19 @@ name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -7885,9 +7944,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.40.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -7998,7 +8057,7 @@ dependencies = [
  "dashmap 6.2.1",
  "dupe",
  "either",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "indexmap",
  "inventory",
  "num-bigint 0.5.1",
@@ -8027,7 +8086,7 @@ version = "0.4.2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -8748,7 +8807,7 @@ dependencies = [
  "proc-macro-utils",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -8990,7 +9049,7 @@ checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -9028,11 +9087,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-compression",
+ "blake3",
  "buck2_re_configuration",
  "buck2_util",
  "dupe",
  "futures 0.3.34",
  "h2",
+ "hex",
  "http",
  "http-body",
  "http-body-util",
@@ -9044,6 +9105,8 @@ dependencies = [
  "rand 0.10.3",
  "re_grpc_proto",
  "regex",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9256,7 +9319,7 @@ dependencies = [
  "quote",
  "regex",
  "ruff_python_trivia",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -9600,7 +9663,7 @@ checksum = "6b45a652b0c95353d3206b7f5355f4c034ba08400ddfd0dcb7c1f788c244185a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -9658,7 +9721,7 @@ checksum = "69dd77f86ec10e72e314f4ddf7c44c8d349e73cdff1aad524ba9668603fb0549"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -9834,7 +9897,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -9869,7 +9932,7 @@ checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10242,7 +10305,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "bumpalo",
- "cmp_any",
  "dashmap 6.2.1",
  "debugserver-types",
  "derivative",
@@ -10309,7 +10371,7 @@ dependencies = [
  "dupe",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10452,8 +10514,9 @@ dependencies = [
 name = "strong_hash_derive"
 version = "0.1.0"
 dependencies = [
+ "derive_fields",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10461,6 +10524,7 @@ name = "strong_hash_tests"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "embed",
  "strong_hash",
 ]
 
@@ -10507,7 +10571,7 @@ dependencies = [
  "crossterm",
  "futures 0.3.34",
  "itertools 0.15.0",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pin-project",
  "take_mut",
  "thiserror 2.0.21",
@@ -10549,9 +10613,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.9"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10583,7 +10647,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10756,7 +10820,7 @@ dependencies = [
  "cfg-if",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10767,7 +10831,7 @@ checksum = "802d6165a14df1598b7290a8c546df402940d3cfbe82d15c0fd35de176771693"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "test-case-core",
 ]
 
@@ -10829,7 +10893,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10873,20 +10937,19 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-ctl"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a184c43b8ab2f41df2733b55556e3f5f632f4aeaa205b1bb018f574b7f5f142"
+checksum = "f5b50d3cfa5fa92c25ad5eb648d3a05163042e2289c7119b866e729aa3926bc4"
 dependencies = [
  "libc",
- "paste",
  "tikv-jemalloc-sys",
 ]
 
 [[package]]
 name = "tikv-jemalloc-sys"
-version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+checksum = "0252802f9e9ec5523cf1d5c0c961757c30782f53f96f5828c874690ec93f1a05"
 dependencies = [
  "cc",
  "libc",
@@ -10894,9 +10957,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemallocator"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+checksum = "380809168633d1a59f03cb1f0a11bffc0223cfb5ae827cb8f0e8379a62238bb0"
 dependencies = [
  "libc",
  "tikv-jemalloc-sys",
@@ -10986,7 +11049,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -11510,7 +11573,7 @@ name = "variant_name_derive"
 version = "0.1.0"
 dependencies = [
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -11670,7 +11733,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "wasm-bindgen-shared",
 ]
 
@@ -12780,7 +12843,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "synstructure 0.14.0",
 ]
 
@@ -12821,7 +12884,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "synstructure 0.14.0",
 ]
 
@@ -12877,7 +12940,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]

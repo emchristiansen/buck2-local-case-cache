@@ -23,6 +23,7 @@ import com.android.tools.r8.ProgramResourceProvider;
 import com.android.tools.r8.SyntheticInfoConsumer;
 import com.android.tools.r8.SyntheticInfoConsumerData;
 import com.android.tools.r8.graph.DexItemFactory;
+import com.android.tools.r8.origin.Origin;
 import com.android.tools.r8.utils.FileUtils;
 import com.android.tools.r8.utils.InternalOptions;
 import com.facebook.buck.android.apkmodule.APKModule;
@@ -75,7 +76,8 @@ public class D8Utils {
       Optional<Path> primaryDexClassNamesPath,
       Path androidJarPath,
       Collection<Path> classpathFiles,
-      Optional<Integer> minSdkVersion)
+      Optional<Integer> minSdkVersion,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -86,7 +88,8 @@ public class D8Utils {
         androidJarPath,
         classpathFiles,
         minSdkVersion,
-        OptionalInt.empty());
+        OptionalInt.empty(),
+        desugaredLibraryConfiguration);
   }
 
   public static D8Output runD8Command(
@@ -98,7 +101,8 @@ public class D8Utils {
       Path androidJarPath,
       Collection<Path> classpathFiles,
       Optional<Integer> minSdkVersion,
-      OptionalInt threadCount)
+      OptionalInt threadCount,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -111,7 +115,37 @@ public class D8Utils {
         minSdkVersion,
         threadCount,
         ImmutableSet.of(),
-        Optional.empty());
+        Optional.empty(),
+        Optional.empty(),
+        desugaredLibraryConfiguration);
+  }
+
+  public static D8Output runD8Command(
+      D8DiagnosticsHandler diagnosticsHandler,
+      Path outputDexFile,
+      Iterable<Path> filesToDex,
+      Set<D8Options> options,
+      Optional<Path> primaryDexClassNamesPath,
+      Path androidJarPath,
+      Collection<Path> classpathFiles,
+      Optional<Integer> minSdkVersion,
+      Optional<byte[]> extraClassProgramData,
+      Optional<String> desugaredLibraryConfiguration)
+      throws CompilationFailedException, IOException {
+    return runD8Command(
+        diagnosticsHandler,
+        outputDexFile,
+        filesToDex,
+        options,
+        primaryDexClassNamesPath,
+        androidJarPath,
+        classpathFiles,
+        minSdkVersion,
+        OptionalInt.empty(),
+        ImmutableSet.of(),
+        Optional.empty(),
+        extraClassProgramData,
+        desugaredLibraryConfiguration);
   }
 
   public static D8Output runD8CommandWithOutputClassDescriptors(
@@ -123,7 +157,8 @@ public class D8Utils {
       Path androidJarPath,
       Collection<Path> classpathFiles,
       Optional<Integer> minSdkVersion,
-      OptionalInt threadCount)
+      OptionalInt threadCount,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -136,7 +171,9 @@ public class D8Utils {
         minSdkVersion,
         threadCount,
         ImmutableSet.of(D8OutputOption.CLASS_DESCRIPTORS),
-        Optional.empty());
+        Optional.empty(),
+        Optional.empty(),
+        desugaredLibraryConfiguration);
   }
 
   public static D8Output runD8CommandWithSelectedClasses(
@@ -147,7 +184,33 @@ public class D8Utils {
       Path selectedClassNames,
       Path androidJarPath,
       Collection<Path> classpathFiles,
-      Optional<Integer> minSdkVersion)
+      Optional<Integer> minSdkVersion,
+      Optional<String> desugaredLibraryConfiguration)
+      throws CompilationFailedException, IOException {
+    return runD8CommandWithSelectedClasses(
+        diagnosticsHandler,
+        outputDexFile,
+        filesToDex,
+        options,
+        selectedClassNames,
+        androidJarPath,
+        classpathFiles,
+        minSdkVersion,
+        Optional.empty(),
+        desugaredLibraryConfiguration);
+  }
+
+  public static D8Output runD8CommandWithSelectedClasses(
+      D8DiagnosticsHandler diagnosticsHandler,
+      Path outputDexFile,
+      Iterable<Path> filesToDex,
+      Set<D8Options> options,
+      Path selectedClassNames,
+      Path androidJarPath,
+      Collection<Path> classpathFiles,
+      Optional<Integer> minSdkVersion,
+      Optional<byte[]> extraClassProgramData,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -160,7 +223,9 @@ public class D8Utils {
         minSdkVersion,
         OptionalInt.empty(),
         ImmutableSet.of(),
-        Optional.of(new HashSet<>(Files.readAllLines(selectedClassNames))));
+        Optional.of(new HashSet<>(Files.readAllLines(selectedClassNames))),
+        extraClassProgramData,
+        desugaredLibraryConfiguration);
   }
 
   private static D8Output runD8Command(
@@ -174,7 +239,9 @@ public class D8Utils {
       Optional<Integer> minSdkVersion,
       OptionalInt threadCount,
       Set<D8OutputOption> outputOptions,
-      Optional<Set<String>> selectedClasses)
+      Optional<Set<String>> selectedClasses,
+      Optional<byte[]> extraClassProgramData,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     Set<Path> inputs = new HashSet<>();
     for (Path toDex : filesToDex) {
@@ -286,6 +353,7 @@ public class D8Utils {
     } else {
       builder.addProgramFiles(inputs);
     }
+    extraClassProgramData.ifPresent(bytes -> builder.addClassProgramData(bytes, Origin.unknown()));
 
     OutputClassDescriptorConsumer outputClassDescriptorConsumer = null;
     if (options.contains(D8Options.FILE_PER_CLASS)) {
@@ -320,6 +388,7 @@ public class D8Utils {
     }
 
     minSdkVersion.ifPresent(builder::setMinApiLevel);
+    desugaredLibraryConfiguration.ifPresent(builder::addDesugaredLibraryConfiguration);
     if (minSdkVersion.orElse(0) <= 21) {
       // addMainDexListFiles is not supported for minSdkVersion > 21
       primaryDexClassNamesPath.ifPresent(builder::addMainDexListFiles);

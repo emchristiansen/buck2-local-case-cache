@@ -50,9 +50,10 @@ impl syn::parse::Parse for Implements {
         if name != "implements" {
             return Err(syn::Error::new_spanned(
                 name,
-                "unknown attribute; in a `#[starlark_value]` block `#[starlark(implements = P)]` \
-                 marks a membership of the predicate type `P` and `#[starlark(constructor)]` \
-                 the type's constructor",
+                "unknown attribute; in a `#[starlark_value]` block `#[starlark(method)]` marks a \
+                 method, `#[starlark(attribute)]` an attribute, `#[starlark(constructor)]` the \
+                 type's constructor and `#[starlark(implements = P)]` a membership of the \
+                 predicate type `P`",
             ));
         }
         input.parse::<syn::Token![=]>()?;
@@ -112,6 +113,19 @@ pub(crate) fn take_memberships(items: &mut Vec<syn::ImplItem>) -> syn::Result<Ve
         Some(error) => Err(error),
         None => Ok(memberships),
     }
+}
+
+/// The type's `PREDICATES`, if the block has memberships: the predicate types of them.
+pub(crate) fn predicates_const(memberships: &[Membership]) -> Option<syn::ImplItem> {
+    if memberships.is_empty() {
+        return None;
+    }
+    let predicates = memberships.iter().map(|m| &m.predicate);
+    Some(syn::parse_quote! {
+        const PREDICATES: &'static [starlark::values::predicate::Predicate] = &[
+            #( <#predicates as starlark::values::predicate::StarlarkPredicate>::PREDICATE ),*
+        ];
+    })
 }
 
 /// The `Memberships` impl of the type of a block: one `Membership` for each of the block's

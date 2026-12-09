@@ -108,6 +108,7 @@ use buck2_file_watcher::dep_files::create_dep_file_cache;
 use buck2_file_watcher::file_watcher::FileWatcher;
 use buck2_file_watcher::ignores::FileWatcherIgnores;
 use buck2_fs::cwd::WorkingDirectory;
+use buck2_fs::cwd::WorkingDirectoryState;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
@@ -592,34 +593,7 @@ impl TenantState {
         let fs = paths.project_root().clone();
         let cells = &legacy_cells.cell_resolver;
 
-        let default_digest_algorithm =
-            buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
-
-        let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
-            if is_open_source() {
-                DigestAlgorithmFamily::Sha256
-            } else {
-                DigestAlgorithmFamily::Sha1
-            }
-        });
-
-        let digest_algorithms = init_ctx
-            .daemon_startup_config
-            .startup_options
-            .digest_algorithms
-            .as_ref()
-            .map(|algos| {
-                algos
-                    .split(',')
-                    .map(DigestAlgorithmFamily::from_str)
-                    .collect::<Result<_, _>>()
-            })
-            .transpose()
-            .buck_error_context("Invalid digest_algorithms")?
-            .unwrap_or_else(|| vec![default_digest_algorithm])
-            .into_iter()
-            .map(convert_algorithm_kind)
-            .collect::<Result<Vec<_>, _>>()?;
+        let digest_algorithms = digest_algorithms(&init_ctx.daemon_startup_config)?;
 
         let preferred_source_algorithm = init_ctx
             .daemon_startup_config
@@ -913,6 +887,7 @@ impl TenantState {
             .await?;
 
         let dep_file_cache = create_dep_file_cache();
+        eviction_gate.add_dep_files(&dep_file_cache);
 
         let file_watcher = if init_ctx.in_process
             && root_config
@@ -1191,6 +1166,8 @@ struct TenantStateRegistry {
     eviction_reasons: StdMutex<BuckMutMap<TenantKey, String>>,
     /// Under daemon sharing a command must name a registered tenant generation.
     unidaemon: bool,
+    #[allocative(skip)]
+    runtime: Handle,
 }
 
 /// A tenant generation in the registry whose state has not been initialized by the caller yet.
@@ -1309,7 +1286,11 @@ impl TenantStateRegistry {
             .cloned()
     }
 
-    async fn new(initial_tenant: Arc<TenantState>, unidaemon: bool) -> buck2_error::Result<Self> {
+    async fn new(
+        initial_tenant: Arc<TenantState>,
+        unidaemon: bool,
+        runtime: Handle,
+    ) -> buck2_error::Result<Self> {
         let spec = TenantSpec::from_tenant_paths(&initial_tenant.repo.paths);
         let disk_ownership = initial_tenant.disk_ownership.clone();
         let entry = Arc::new(TenantStateSlot::new(
@@ -1338,6 +1319,7 @@ impl TenantStateRegistry {
             evictions: StdMutex::new(BuckMutMap::default()),
             eviction_reasons: StdMutex::new(BuckMutMap::default()),
             unidaemon,
+            runtime,
         })
     }
 
@@ -1477,16 +1459,11 @@ impl TenantStateRegistry {
                 let disk_ownership = entry.disk_ownership.clone();
                 let cancellation = entry.cancellation.clone();
                 let identity = entry.identity.dupe();
-                let (initialize, _) =
-                    entry
-                        .cancellation
-                        .spawn(&Handle::current(), move |context| {
-                            context
-                                .critical_section(move || {
-                                    create(disk_ownership, cancellation, identity)
-                                })
-                                .boxed()
-                        });
+                let (initialize, _) = entry.cancellation.spawn(&self.runtime, move |context| {
+                    context
+                        .critical_section(move || create(disk_ownership, cancellation, identity))
+                        .boxed()
+                });
                 let state = initialize.await.map_err(|error| {
                     buck2_error!(
                         ErrorTag::Input,
@@ -2577,6 +2554,16 @@ impl DaemonState {
                 .build();
 
             tracing::info!("Creating memory tracker...");
+            // The daemon's own resource-control events, those of no command, go to Scribe under
+            // one trace id for the daemon's life.
+            let daemon_heartbeat_dispatcher = match &scribe_sink {
+                Some(sink) => EventDispatcher::new(
+                    TraceId::new(),
+                    daemon_id.dupe(),
+                    sink.dupe().to_event_sync(),
+                ),
+                None => EventDispatcher::null(),
+            };
             let memory_tracker = memory_tracker::create_memory_tracker(
                 cgroup_tree,
                 &init_ctx
@@ -2584,6 +2571,7 @@ impl DaemonState {
                     .startup_options
                     .resource_control,
                 &daemon_id,
+                daemon_heartbeat_dispatcher,
             )
             .await?;
 
@@ -2617,6 +2605,7 @@ impl DaemonState {
                 Some(invocation_paths.re_logs_dir()?),
                 invocation_paths.daemon_working_dir()?,
                 init_ctx.daemon_startup_config.startup_options.paranoid,
+                digest_algorithms(&init_ctx.daemon_startup_config)?,
             ));
             let shared_stash = unidaemon
                 .then(|| -> buck2_error::Result<_> {
@@ -2681,7 +2670,9 @@ impl DaemonState {
                 .daemon_buck_settings()
                 .package_visibility
                 .default_intersection();
-            let tenants = TenantStateRegistry::new(tenant, unidaemon).await?;
+            let tenants =
+                TenantStateRegistry::new(tenant, unidaemon, tenant_state_factory.runtime.clone())
+                    .await?;
             let data = Arc::new(DaemonStateData {
                 tenants,
                 tenant_state_factory,
@@ -2806,18 +2797,24 @@ impl DaemonState {
     }
 
     pub fn validate_cwd(&self) -> buck2_error::Result<()> {
-        let res = self.working_directory.is_stale().and_then(|stale| {
-            if stale {
-                Err(buck2_error!(
+        let res = self
+            .working_directory
+            .state()
+            .and_then(|state| match state {
+                WorkingDirectoryState::Current => Ok(()),
+                WorkingDirectoryState::Replaced => Err(buck2_error!(
                     buck2_error::ErrorTag::DaemonStaleWorkingDir,
                     "Buck appears to be running in a stale working directory. \
                      This will likely lead to failed or slow builds. \
                      To remediate, restart Buck2."
-                ))
-            } else {
-                Ok(())
-            }
-        });
+                )),
+                WorkingDirectoryState::Deleted => Err(buck2_error!(
+                    buck2_error::ErrorTag::IsolationDirDeleted,
+                    "Buck's working directory `{}` was deleted while the daemon was running. \
+                     To remediate, restart Buck2.",
+                    self.working_directory.path()
+                )),
+            });
 
         tag_result!(
             "stale_cwd",
@@ -2884,6 +2881,40 @@ impl DaemonState {
 
         Ok(())
     }
+}
+
+/// The algorithms the daemon digests content with, which its startup configuration decides:
+/// every tenant of a daemon digests the same way.
+fn digest_algorithms(
+    startup_config: &DaemonStartupConfig,
+) -> buck2_error::Result<Vec<DigestAlgorithm>> {
+    let default_digest_algorithm =
+        buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
+
+    let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
+        if is_open_source() {
+            DigestAlgorithmFamily::Sha256
+        } else {
+            DigestAlgorithmFamily::Sha1
+        }
+    });
+
+    startup_config
+        .startup_options
+        .digest_algorithms
+        .as_ref()
+        .map(|algos| {
+            algos
+                .split(',')
+                .map(DigestAlgorithmFamily::from_str)
+                .collect::<Result<_, _>>()
+        })
+        .transpose()
+        .buck_error_context("Invalid digest_algorithms")?
+        .unwrap_or_else(|| vec![default_digest_algorithm])
+        .into_iter()
+        .map(convert_algorithm_kind)
+        .collect()
 }
 
 fn convert_algorithm_kind(kind: DigestAlgorithmFamily) -> buck2_error::Result<DigestAlgorithm> {

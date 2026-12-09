@@ -46,12 +46,20 @@ KotlinToolchainInfo = provider(
         "kotlinc": provider_field(typing.Any, default = None),
         "kotlinc_protocol": provider_field(typing.Any, default = None),
         "kotlincd": provider_field(typing.Any, default = None),
+        # A `JvmAotConfig`: one-shot kotlincd JVMs start from its launcher runtime, with its Java AOT cache.
+        # None: classpath launch.
+        "kotlincd_aot": provider_field(typing.Any, default = None),
         "kotlincd_debug_port": provider_field(typing.Any, default = None),
         "kotlincd_debug_target": provider_field(typing.Any, default = None),
         "kotlincd_jvm_args": provider_field(typing.Any, default = None),
         "kotlincd_jvm_args_target": provider_field(typing.Any, default = None),
         "kotlincd_main_class": provider_field(typing.Any, default = None),
         "kotlincd_remote_worker": provider_field(typing.Any, default = None),
+        # Temporary A/B experiment: targets in the `kotlincd_small_action_ab_target_percent` arm get
+        # `kotlincd_small_action_jvm_args` on compiles of at most `kotlincd_small_action_ab_max_srcs` sources, or on
+        # every compile when that is `None`.
+        "kotlincd_small_action_ab_max_srcs": provider_field(int | None, default = None),
+        "kotlincd_small_action_ab_target_percent": provider_field(int | None, default = None),
         # JVM arguments for kotlincd runs outside persistent workers (remote execution) of compiles with at most
         # `kotlincd_small_action_max_srcs` sources: such a JVM lives a few seconds and spends most of its CPU in the JIT.
         "kotlincd_small_action_jvm_args": provider_field(list[str], default = []),

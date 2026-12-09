@@ -16,15 +16,30 @@ import org.jetbrains.kotlin.compiler.plugin.CliOptionProcessingException
 import org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor
 import org.jetbrains.kotlin.config.CompilerConfiguration
 
+/**
+ * Core Buck-first command-line options for `k2-jvm-abi-gen` (`com.facebook.k2.jvm.abi.gen`).
+ *
+ * Gradle-only options live in [K2JvmAbiGradleCommandLineProcessor]
+ * (`com.facebook.k2.jvm.abi.gen.gradle`) and are rejected by Buck2.
+ */
 @OptIn(org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi::class)
 @SuppressWarnings("PackageLocationMismatch")
 class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
   companion object {
     const val COMPILER_PLUGIN_ID: String = "com.facebook.k2.jvm.abi.gen"
 
+    /**
+     * The version of the multiplatform and stdlib ABI fixes, which the `outputDir` option's value
+     * description carries for plugins to probe: a jar without it writes ABIs of multiplatform
+     * modules and the stdlib that differ from the full compile's. v1: the W4 series (multiplatform
+     * fragments, `expect`/`actual` in kept inline bodies, `@JvmPackageName` donors, the compiler's
+     * file order, the compiler's `.kotlin_module` package parts).
+     */
+    const val KOSABI_KMP_ABI_VERSION = "kosabi-kmp-abi-v1"
+
     val OUTPUT_PATH_OPTION: CliOption = CliOption(
         "outputDir",
-        "<path>",
+        "<path> ($KOSABI_KMP_ABI_VERSION)",
         "Output path for generated files. This can be either a directory or a jar file.",
         true,
     )
@@ -102,6 +117,25 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val COMPOSABLE_INLINE_BODIES_OPTION: CliOption = CliOption(
+        "composableInlineBodies",
+        "<boolean>",
+        "Keep the bodies of inline @Composable functions, lowered by the compilation's own " +
+            "Compose compiler extension (Kotlin 2.4.21 with Compose ABI emulation only). " +
+            "Default is false: such bodies fail the source-only ABI.",
+        false,
+    )
+
+    val SERIALIZATION_LOWERING_OPTION: CliOption = CliOption(
+        "serializationLowering",
+        "<boolean>",
+        "Run the kotlinx.serialization plugin's IR lowering, which adds the synthetic " +
+            "deserialization constructor, `write\$Self` and cached serializers that a " +
+            "`@Serializable` subclass in another module calls. Default is false: the ABI has " +
+            "only the declarations of the plugin's frontend.",
+        false,
+    )
+
     val PRESERVE_DECLARATION_ORDER_OPTION: CliOption = CliOption(
         "preserveDeclarationOrder",
         "<boolean>",
@@ -138,6 +172,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         SHALLOW_CLASS_USAGE_OPTION,
         SKIP_NON_ABI_BODIES_OPTION,
         KEPT_BODY_STUB_CHECK_OPTION,
+        COMPOSABLE_INLINE_BODIES_OPTION,
+        SERIALIZATION_LOWERING_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
     )
@@ -170,6 +206,10 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES, value != "false")
       KEPT_BODY_STUB_CHECK_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, value != "false")
+      COMPOSABLE_INLINE_BODIES_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES, value == "true")
+      SERIALIZATION_LOWERING_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.SERIALIZATION_LOWERING, value == "true")
       PRESERVE_DECLARATION_ORDER_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.PRESERVE_DECLARATION_ORDER, value != "false")
       UNCOMPUTED_APPLIER_SEVERITY_OPTION -> {
