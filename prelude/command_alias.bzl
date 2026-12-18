@@ -203,7 +203,7 @@ fi
     # Calculate the base path and process arguments with the resolved path.
     trampoline_args.add(
         """
-BASE=$(cd -P -- "$(dirname "$SCRIPT_PATH")" >/dev/null && pwd -P)
+BASE=$(CDPATH= cd -P -- "$(dirname "$SCRIPT_PATH")" >/dev/null && pwd -P)
 # A source path climbs past buck-out to the project root.
 # Collapse that prefix before the kernel follows a redirected buck-out.
 # Keep shorter climbs (other build outputs) relative to the physical script.
@@ -211,7 +211,7 @@ _buck_source_prefix=BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX/
 _buck_source_base=$_buck_source_prefix
 locate_source_root() {
     local logical project record dir=$BASE prefix=$_buck_source_prefix
-    logical=$(cd -L -- "$(dirname "$SCRIPT_PATH")" >/dev/null && pwd -L)
+    logical=$(CDPATH= cd -L -- "$(dirname "$SCRIPT_PATH")" >/dev/null && pwd -L)
     project=${logical%/buck-out/*}
     # Callers may already have resolved the link.
     # Muninn and Blackboard record the owning checkout beside the output tree.
