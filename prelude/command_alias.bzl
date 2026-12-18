@@ -203,14 +203,42 @@ fi
     # Calculate the base path and process arguments with the resolved path.
     trampoline_args.add(
         """
-BASE=$(cd -- "$(dirname "$SCRIPT_PATH")" >/dev/null 2>&1 ; pwd -P)
+BASE=$(cd -P -- "$(dirname "$SCRIPT_PATH")" >/dev/null && pwd -P)
+# A source path climbs past buck-out to the project root.
+# Collapse that prefix before the kernel follows a redirected buck-out.
+# Keep shorter climbs (other build outputs) relative to the physical script.
+_buck_source_prefix=BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX/
+_buck_source_base=$_buck_source_prefix
+locate_source_root() {
+    local logical project record dir=$BASE prefix=$_buck_source_prefix
+    logical=$(cd -L -- "$(dirname "$SCRIPT_PATH")" >/dev/null && pwd -L)
+    project=${logical%/buck-out/*}
+    # Callers may already have resolved the link.
+    # Muninn and Blackboard record the owning checkout beside the output tree.
+    if [[ ! -L "$project/buck-out" && "$BASE" == */buck-out/* ]]; then
+        record="${BASE%/buck-out/*}/workspace-path"
+        if [[ -f "$record" && -r "$record" ]]; then project=$(<"$record"); fi
+    fi
+    [[ "$project" == /* && -L "$project/buck-out" ]] || return 0
+    while [[ -n "$dir" ]]; do
+        prefix+=../
+        if [[ "$dir" -ef "$project/buck-out" ]]; then
+            _buck_source_prefix=$prefix
+            _buck_source_base="$project/"
+            return 0
+        fi
+        dir=${dir%/*}
+    done
+}
+locate_source_root
 R_ARGS=()
 for arg in "${ARGS[@]}"; do
     # Normalize Windows-style backslash path separators to forward slashes for
     # artifact paths (identified by the prefix placeholder). This handles the case
     # where Buck2 runs on Windows but this trampoline executes on Linux via RE.
     if [[ "$arg" == *BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX* ]]; then arg="${arg//\\\\//}"; fi
-    R_ARGS+=("${arg//BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX/$BASE}")
+    arg=${arg//"$_buck_source_prefix"/"$_buck_source_base"}
+    R_ARGS+=("${arg//BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX/"$BASE"}")
 done
 """,
     )
@@ -218,7 +246,8 @@ done
     for k, v in env.items():
         # TODO(akozhevnikov): maybe check environment variable is not conflicting with pre-existing one
         trampoline_args.add(cmd_args("export ", k, "=", cmd_args(v, quote = "shell"), delimiter = ""))
-        trampoline_args.add(cmd_args("export ", k, '="${', k, '//BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX/$BASE}"', delimiter = ""))
+        trampoline_args.add(cmd_args("export ", k, '="${', k, '//"$_buck_source_prefix"/"$_buck_source_base"}"', delimiter = ""))
+        trampoline_args.add(cmd_args("export ", k, '="${', k, '//BUCK_COMMAND_ALIAS_ABSOLUTE_PREFIX/"$BASE"}"', delimiter = ""))
 
     trampoline_args.add('exec "${R_ARGS[@]}" "$@"')
 
