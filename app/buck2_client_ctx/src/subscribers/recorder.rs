@@ -252,6 +252,7 @@ pub struct InvocationRecorder {
     re_avg_upload_speed: NetworkSpeedAverage,
     peak_process_memory_bytes: Option<u64>,
     has_new_buckconfigs: bool,
+    external_config_selection: Option<buck2_data::ExternalConfigSelection>,
     peak_used_disk_space_bytes: Option<u64>,
     peak_normalized_system_load1: Option<f64>,
     peak_normalized_system_load5: Option<f64>,
@@ -440,6 +441,7 @@ impl InvocationRecorder {
             re_avg_upload_speed: NetworkSpeedAverage::default(),
             peak_process_memory_bytes: None,
             has_new_buckconfigs: false,
+            external_config_selection: None,
             peak_used_disk_space_bytes: None,
             peak_normalized_system_load1: None,
             peak_normalized_system_load5: None,
@@ -1162,6 +1164,7 @@ impl InvocationRecorder {
                 .and_then(duration_as_millis),
             system_total_memory_bytes: self.system_info.system_total_memory_bytes,
             container_memory_limit_bytes: self.system_info.container_memory_limit_bytes,
+            container_memory_hard_limit_bytes: self.system_info.container_memory_hard_limit_bytes,
             fog_template: self.system_info.fog_template.clone(),
             fog_volume_type: buck2_data::FogVolumeType::from_template(
                 self.system_info.fog_template.as_deref(),
@@ -1241,6 +1244,11 @@ impl InvocationRecorder {
                 std::mem::take(&mut self.target_rule_type_names).into_iter(),
             ),
             new_configs_used: Some(self.has_new_buckconfigs),
+            reuse_current_config_requested: self
+                .external_config_selection
+                .as_ref()
+                .map(|s| s.reuse_requested),
+            external_config_reused: self.external_config_selection.as_ref().map(|s| s.reused),
             re_max_download_speed: self
                 .re_max_download_speeds
                 .iter()
@@ -1573,6 +1581,7 @@ impl InvocationRecorder {
         event: &BuckEvent,
     ) -> buck2_error::Result<()> {
         self.metadata.extend(command.metadata.clone());
+        self.external_config_selection = command.external_config_selection;
         self.time_to_command_critical_section =
             Some(duration_since(event.timestamp(), self.start_time));
         Ok(())
@@ -2930,6 +2939,26 @@ mod tests {
 
         let record = record_after_system_info(buck2_data::SystemInfo::default()).await;
         assert_eq!(record.fog_template, None);
+    }
+
+    #[tokio::test]
+    async fn test_container_memory_limits_are_copied_from_system_info() {
+        let record = record_after_system_info(buck2_data::SystemInfo {
+            container_memory_limit_bytes: Some(32 << 30),
+            container_memory_hard_limit_bytes: Some(80 << 30),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(record.container_memory_limit_bytes, Some(32 << 30));
+        assert_eq!(record.container_memory_hard_limit_bytes, Some(80 << 30));
+
+        // A launcher that publishes only the request leaves the hard limit absent.
+        let record = record_after_system_info(buck2_data::SystemInfo {
+            container_memory_limit_bytes: Some(32 << 30),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(record.container_memory_hard_limit_bytes, None);
     }
 
     #[tokio::test]

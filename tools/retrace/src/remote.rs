@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use crate::config;
 use crate::types::Outcome;
 
 /// A command as a record of commands knows it.
@@ -96,13 +97,20 @@ pub struct Query {
 }
 
 impl Query {
-    /// The asker's own commands of the last week.
+    /// The asker's own commands of the last week: as many as the list asks for where the
+    /// settings do not say.
     pub fn mine() -> Self {
         Self {
             text: String::new(),
             days: 7,
-            limit: 100,
+            limit: config::BUILTIN_LISTED,
         }
+    }
+
+    /// The same, for `limit` commands at most.
+    pub fn at_most(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// Everyone's commands of the last week that `text` is found in.
@@ -158,12 +166,17 @@ thread_local! {
     pub(crate) static LOOKED_FOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether [`allow`] was called: whether this process may reach outside itself.
+pub(crate) fn allowed() -> bool {
+    ALLOWED.load(Ordering::Relaxed)
+}
+
 /// The record of commands to ask: `None` unless this build has one and [`allow`] was called.
 /// Where there is one, looking for it reads directories: once for a list, not once a frame.
 pub fn source() -> Option<Source> {
     #[cfg(test)]
     LOOKED_FOR.with(|looked| looked.set(looked.get() + 1));
-    if !ALLOWED.load(Ordering::Relaxed) {
+    if !allowed() {
         return None;
     }
     record()
@@ -172,7 +185,7 @@ pub fn source() -> Option<Source> {
 // The file is not part of the open-source tree, so the lines that name it are not either.
 // @oss-disable: #[cfg(fbcode_build)]
 // @oss-disable: #[path = "facebook/builds.rs"]
-// @oss-disable: mod builds;
+// @oss-disable: pub(crate) mod builds;
 
 #[cfg(fbcode_build)]
 fn record() -> Option<Source> {
@@ -213,5 +226,18 @@ mod tests {
         assert!(source().is_none());
         assert_eq!(Query::everyone("x").days, Query::mine().days);
         assert!(Query::mine().text.is_empty());
+    }
+
+    #[test]
+    fn a_question_is_for_a_thousand_commands_or_for_as_many_as_it_is_told() {
+        assert_eq!(Query::mine().limit, 1000);
+        assert_eq!(Query::everyone("x").limit, 1000);
+        let few = Query::everyone("x").at_most(250);
+        assert_eq!(few.limit, 250);
+        assert_eq!(
+            (few.text.as_str(), few.days),
+            ("x", 7),
+            "the rest of it is as it was"
+        );
     }
 }

@@ -121,6 +121,12 @@ pub fn collect(daemon: &DaemonId) -> IntentionallyStdHashMap<String, String> {
     if let Some(limit) = buck2_util::system_stats::container_memory_limit_bytes() {
         map.insert("container_memory_limit_bytes".to_owned(), limit.to_string());
     }
+    if let Some(limit) = buck2_util::system_stats::container_memory_hard_limit_bytes() {
+        map.insert(
+            "container_memory_hard_limit_bytes".to_owned(),
+            limit.to_string(),
+        );
+    }
 
     if let Ok(ci_identifiers) = ci_identifiers() {
         for (ci_name, ci_value) in ci_identifiers {
@@ -309,6 +315,11 @@ fn execution_environment_from(
     if set("SANDCASTLE") {
         return "sandcastle";
     }
+    // An OnDemand container runs in a Tupperware task and inherits its variables, so the file
+    // the OnDemand worker writes is read before them.
+    if file("/etc/ondemand-whoami") {
+        return "ondemand";
+    }
     // FaaS runs a Dev Docker container inside a WaaS tasklet; the launcher propagates both.
     if set("FAAS_JOB_ID") || set("WAAS_TASKLET_ID") {
         return "faas_container";
@@ -321,10 +332,7 @@ fn execution_environment_from(
         "windows" => return "windows",
         _ => {}
     }
-    // The files every OnDemand host and every devserver describe themselves in.
-    if file("/etc/ondemand-whoami") {
-        return "ondemand";
-    }
+    // The file every devserver describes itself in.
     if file("/etc/devserver.whoami") || hostname.starts_with("dev") {
         return "devserver";
     }
@@ -563,6 +571,16 @@ mod execution_environment_tests {
                 &[],
                 &["/etc/ondemand-whoami"],
                 "od123.od.fbinfra.net"
+            ),
+            "ondemand"
+        );
+        // An OnDemand container inherits its Tupperware task's variables.
+        assert_eq!(
+            classify(
+                "linux",
+                &["TW_TASK_ID", "TW_JOB_NAME"],
+                &["/etc/ondemand-whoami"],
+                "1653.od.fbinfra.net"
             ),
             "ondemand"
         );

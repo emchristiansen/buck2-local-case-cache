@@ -54,8 +54,6 @@ JvmAotConfig = record(
     cache = field(JvmAotCacheInfo | None, None),
     # `-XX:AOTMode`: `on` fails a JVM that cannot map the cache, `auto` runs without it.
     mode = field(str, "on"),
-    # Percent of targets whose actions map the cache, split by `in_aot_cache_arm`. None: all.
-    target_percent = field(int | None, None),
     training = field(JvmAotTraining | None, None),
 )
 
@@ -84,21 +82,37 @@ def aot_jvm_args(cache: JvmAotCacheInfo | None, mode: str = "on", training_outpu
         return args + ["-XX:AOTMode={}".format(mode), cmd_args(cache.cache, format = "-XX:AOTCache={}")]
     return args
 
-def in_aot_cache_arm(qualified_name: str, percent: int | None) -> bool:
-    """
-    Whether actions of the target `qualified_name` (`cell//path:name`, with or without a `[subtarget]`) get the AOT
-    cache when only `percent` percent of targets do, for an A/B comparison within the same builds. All of a target's
-    actions are in the same arm, and the split is stable across builds and hosts.
+# JVM arguments shared by Ksp2Runner actions and `:ksp2_aot_test` so the AOT cache is trained,
+# verified, and mapped with identical flags (KSP2 runs deep Kotlin Analysis API recursion).
+KSP2_RUNNER_JVM_ARGS = ["-XX:-MaxFDLimit", "-Xss2m"]
 
-    A target is in the cache arm when `hash(name) % 100 < percent`. Starlark's `hash` of a string is Java's
-    `String.hashCode`, a signed 32-bit value, and Starlark's `%` takes the sign of the divisor, so the bucket is
-    always in [0, 100). To recompute the arm offline, use the same floored modulo: `Math.floorMod(name.hashCode(),
-    100)` in Java or `h % 100` in Python. Java's `%` keeps the dividend's sign and puts every target with a negative
-    hash in the cache arm.
+KSP2_RUNNER_MAIN_CLASS = "com.facebook.buck.jvm.kotlin.ksp.runner.Ksp2Runner"
+
+def jvm_tool_command(
+    launcher_runtime: JvmLauncherRuntimeInfo,
+    tool_jar: Artifact,
+    main_class: str,
+    jvm_args: list = [],
+    aot_cache: JvmAotCacheInfo | None = None,
+    aot_mode: str = "on",
+    training_output: str | None = None,
+) -> (cmd_args, dict[str, typing.Any]):
     """
-    if percent == None:
-        return True
-    return hash(qualified_name.split("[")[0]) % 100 < percent
+    Command and environment to run `main_class` from `tool_jar` through `launcher_runtime`, with
+    `aot_cache` if given (or recording a new cache to `training_output`). The jar is passed via
+    `BUCK_CLASSPATH` so the JVM's own classpath stays empty and an AOT cache trained in one
+    action maps in any other.
+    """
+    command = cmd_args(
+        launcher_runtime.java,
+        jvm_args,
+        aot_jvm_args(aot_cache, aot_mode, training_output),
+        "-m",
+        launcher_runtime.main_module,
+        main_class,
+        hidden = tool_jar,
+    )
+    return command, {"BUCK_CLASSPATH": tool_jar}
 
 def _jvm_launcher_runtime_impl(ctx: AnalysisContext) -> list[Provider]:
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]

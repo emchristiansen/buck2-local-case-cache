@@ -185,6 +185,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Environment errors
         ErrorTag::NoValidCerts => rank!(environment),
         ErrorTag::CertExpired => rank!(environment),
+        ErrorTag::CertUnknownIssuer => rank!(environment),
         ErrorTag::ServerSigterm => rank!(environment),
         ErrorTag::IoMaterializerFileBusy => rank!(environment),
         ErrorTag::IoEdenDaemonRestarted => rank!(environment),
@@ -214,6 +215,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Http 4xx errors could be either systemic problems or caused by user input.
         // Treat them as environment errors for alerting and SLIs, but input errors so that they aren't ignored by CI.
         ErrorTag::HttpClient => rank!(environment).exit_code(ExitCode::UserError),
+        // The host cannot reach the server: its network, DNS, proxy or trusted certificates.
+        ErrorTag::HttpConnection => rank!(environment),
         // Mostly caused by network related operation being too slow/timeout.
         ErrorTag::IoEdenNetworkCurlTimedout => rank!(environment),
         ErrorTag::IoWindowsSharingViolation => rank!(environment),
@@ -223,6 +226,10 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::IoWindowsNoSystemResources => rank!(environment),
         ErrorTag::RePermissionDenied => rank!(environment),
         ErrorTag::ReUserBadCerts => rank!(environment),
+        // Typically the RE scheduler rejecting an action it has no workers or quota for.
+        ErrorTag::ReInvalidArgument => rank!(environment),
+        // Typically an RE service has no hosts to route to, or it reset the connection.
+        ErrorTag::ReUnavailable => rank!(environment),
         ErrorTag::EPerm => rank!(environment),
         ErrorTag::IoPermissionDenied => rank!(environment),
         ErrorTag::IoStorageFull => rank!(environment).root_cause(),
@@ -284,7 +291,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ReUnknownTcode => rank!(tier0),
         ErrorTag::ReCancelled => rank!(tier0),
         ErrorTag::ReUnknown => rank!(tier0),
-        ErrorTag::ReInvalidArgument => rank!(tier0),
         // This must outrank ReNotFound, which is otherwise always an infra error.
         ErrorTag::DeclaredArtifactNotFound => rank!(input),
         ErrorTag::ReNotFound => rank!(tier0),
@@ -293,7 +299,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ReOutOfRange => rank!(tier0),
         ErrorTag::ReUnimplemented => rank!(tier0),
         ErrorTag::ReInternal => rank!(tier0),
-        ErrorTag::ReUnavailable => rank!(tier0),
         ErrorTag::ReDataLoss => rank!(tier0),
         ErrorTag::ReUnauthenticated => rank!(tier0),
         ErrorTag::ReCasArtifactWrongNumberOfInputs => rank!(tier0),
@@ -478,6 +483,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // about that didn't work
         ErrorTag::InterruptedByDaemonShutdown => rank!(input),
         ErrorTag::DaemonInactivityTimeout => rank!(input),
+        // The action or test ran `buck2` where the daemon running it is out of reach.
+        ErrorTag::DaemonUnreachableFromNestedClient => rank!(input),
         ErrorTag::DaemonIsBusy => rank!(input).exit_code(ExitCode::DaemonIsBusy),
         ErrorTag::DaemonPreempted => rank!(input).exit_code(ExitCode::DaemonPreempted),
         ErrorTag::ConfigureAttr => rank!(input),

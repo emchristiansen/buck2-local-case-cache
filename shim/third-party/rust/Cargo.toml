@@ -25,8 +25,8 @@ test = false
 
 [dependencies]
 annotate-snippets = "0.12.17"
-anstyle-parse = "1.0.0"
-anyhow = "1.0.104"
+anstyle-parse = "1.0.1"
+anyhow = "1.0.105"
 anymap3 = "1.1.0"
 arc-swap = { version = "1.9.4", features = ["weak"] }
 argfile = "1.0.0"
@@ -47,14 +47,14 @@ bitflags = { version = "2.13.2", features = ["serde", "std"], default-features =
 blake3 = { version = "1.8", features = ["mmap", "rayon", "traits-preview"] }
 bstr = { version = "1.13.1", features = ["serde", "std", "unicode"] }
 buck-resources = "1"
-bumpalo = { version = "3.20.3", features = ["allocator_api", "collections"] }
+bumpalo = { version = "3.20.4", features = ["allocator_api", "collections"] }
 bytemuck = { version = "1.25", features = ["const_zeroed", "derive", "min_const_generics", "must_cast", "nightly_portable_simd", "nightly_stdsimd"] }
-byteorder = "1.5"
-bytes = { version = "1.12.1", features = ["serde"] }
+byteorder = "1.5.1"
+bytes = { version = "1.12.2", features = ["serde"] }
 bytesize = "2.7.0"
 chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
-clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 common-path = "1.0.0"
 compact_str = { version = "0.10.0", features = ["serde"] }
 console = "0.16.4"
@@ -87,17 +87,17 @@ fbinit = "0.2"
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 fnv = "1.0"
 form_urlencoded = "1.2.1"
-fs4 = { version = "1.1.0", features = ["sync"] }
+fs4 = { version = "1.1.1", features = ["sync"] }
 futures = { version = "0.3.34", features = ["async-await", "compat"] }
 futures-intrusive = "0.5.0"
 fxhash = "0.2.1"
 glob = "0.3.4"
 globset = { version = "0.4.22", features = ["serde1"] }
 h2 = "0.4.20"
-hashbrown = "0.17.1"
+hashbrown = "0.17.2"
 hex = { version = "0.4.3", features = ["alloc"] }
 hostname = "0.4.2"
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 httparse = "1.7.1"
@@ -121,15 +121,15 @@ internment = { version = "0.8.6", features = ["arc", "serde"] }
 inventory = "0.3.25"
 ipnetwork = { version = "0.21.1", features = ["serde"] }
 is_proc_translated = "0.1.1"
-itertools = "0.15.0"
+itertools = "0.16.0"
 jemallocator = { package = "tikv-jemallocator", version = "0.8.0" }
 jiff = { version = "1.0.2", features = ["serde", "tzdb-bundle-always"] }
-libc = "0.2.186"
+libc = "0.2.191"
 libfuzzer-sys = "0.4.13"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }
-linkme = "0.3.37"
+linkme = "0.3.38"
 log = { version = "0.4.35", features = ["kv_unstable", "kv_unstable_std"] }
-logos = "0.16.1"
+logos = "0.16.2"
 lru = { version = "0.19.0", default-features = false }
 lsp-server = "0.10.0"
 lsp-types = "0.97"
@@ -157,13 +157,13 @@ paste = "1.0.14"
 pathdiff = "0.2"
 perf-event = "0.4"
 perf-event-open-sys = "7.1.0"
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 plist = "1.10.3"
-postcard = { version = "1.0.8", features = ["use-crc", "use-std"] }
+postcard = { version = "1.2.0", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
-prost = { version = "0.14.4", default-features = false }
-prost-build = { version = "0.14.4", features = ["cleanup-markdown"] }
+prost = { version = "0.14.6", default-features = false }
+prost-build = { version = "0.14.6", features = ["cleanup-markdown"] }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"
 psutil = "5.4.0"
@@ -175,22 +175,22 @@ quote = "1.0.47"
 rand = "0.10.3"
 rand_chacha = "0.10"
 rand_distr = "0.6"
-rand_xoshiro = "0.8.1"
-rayon = "1.11.0"
+rand_xoshiro = "0.8.2"
+rayon = "1.12.0"
 ref-cast = "1.0.27"
-regex = "1.13.1"
+regex = "1.13.2"
 relative-path = { version = "2.0.3", features = ["serde"] }
 ring = "0.17.14"
-ruff_formatter = "0.0.23"
-ruff_python_ast = "0.0.23"
-ruff_python_formatter = "0.0.23"
-ruff_python_parser = { version = "0.0.23", features = ["stacker"] }
-ruff_python_trivia = "0.0.23"
-ruff_source_file = "0.0.23"
-ruff_text_size = "0.0.23"
+ruff_formatter = "0.0.24"
+ruff_python_ast = "0.0.24"
+ruff_python_formatter = "0.0.24"
+ruff_python_parser = { version = "0.0.24", features = ["stacker"] }
+ruff_python_trivia = "0.0.24"
+ruff_source_file = "0.0.24"
+ruff_text_size = "0.0.24"
 rusqlite = { version = "0.40.0", features = ["backup", "blob", "bundled", "column_decltype", "fallible_uint", "functions", "limits", "modern_sqlite", "serde_json", "session", "vtab"] }
 rustc-hash = "2.1.3"
-rustls = { version = "0.23.46", features = ["ring"] }
+rustls = { version = "0.23.48", features = ["ring"] }
 rustls-native-certs = "0.8.3"
 rustls-pemfile = "2.2.0"
 rustls-pki-types = { version = "1.15.1", features = ["alloc", "std"] }
@@ -198,7 +198,7 @@ rustyline = { version = "19.0.0", features = ["derive"] }
 scopeguard = "1.2.0"
 sequence_trie = { version = "0.3.6", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_path_to_error = "0.1.20"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
@@ -215,7 +215,7 @@ static_assertions = "1.1.0"
 strsim = "0.11.1"
 strum = { version = "0.28.0", features = ["derive"] }
 syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-sync_wrapper = "1.0.2"
+sync_wrapper = "1.0.3"
 synstructure = "0.14.0"
 sys-info = "0.9.1"
 sysinfo = "0.40.1"
@@ -244,7 +244,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-layer = "0.3.3"
 tower-lsp-server = "0.22.1"
 tower-service = "0.3.3"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 tracing-core = { version = "0.1.33", features = ["valuable"] }
 tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
 triomphe = { version = "0.1.17", features = ["arc-swap"] }
@@ -252,10 +252,10 @@ twox-hash = "2.1.5"
 typed-arena = "2"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
-uuid = { version = "1.29.1", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
+uuid = { version = "1.29.3", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
 vec1 = { version = "1.12.1", features = ["serde"] }
 vt100 = "0.18.1"
-walkdir = "2.3"
+walkdir = "3.1.0"
 watchman_client = "0.9"
 which = "8.0.6"
 whoami = "2.1.3"
@@ -263,7 +263,7 @@ winapi = { version = "0.3", features = ["everything", "std"] }
 x509-parser = "0.18.1"
 xattr = "1.7.0"
 zip = { version = "9.4.1", features = ["aes-crypto", "bzip2", "deflate", "time"], default-features = false }
-zstd = { version = "0.14.3", features = ["experimental", "zstdmt"] }
+zstd = { version = "0.14.5", features = ["experimental", "zstdmt"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Rpc", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_TpmBaseServices", "Win32_UI_Shell"] }

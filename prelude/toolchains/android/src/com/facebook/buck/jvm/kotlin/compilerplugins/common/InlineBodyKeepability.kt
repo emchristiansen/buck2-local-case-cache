@@ -48,6 +48,7 @@ import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirResolvedDeclarationStatus
 import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
 import org.jetbrains.kotlin.fir.declarations.FirValueParameter
+import org.jetbrains.kotlin.fir.declarations.primaryConstructorIfAny
 import org.jetbrains.kotlin.fir.declarations.utils.effectiveVisibility
 import org.jetbrains.kotlin.fir.declarations.utils.isConst
 import org.jetbrains.kotlin.fir.declarations.utils.isExpect
@@ -371,6 +372,76 @@ class InlineBodyKeepability(
   private val rejectDetails = HashMap<FirFunction, String>()
   private val inProgress = HashSet<FirFunction>()
   private val numberingReplays = HashMap<FirFunction, NumberingReplay>()
+  private val containerIndexes = IdentityHashMap<Any, ContainerNameIndex>()
+  private val numberingChainsCache = IdentityHashMap<FirElement, List<List<InlineCallee>>>()
+  private val localClassShapesCache = IdentityHashMap<FirElement, Boolean>()
+
+  private class ContainerNameIndex(
+      val declarations: List<FirDeclaration>,
+      val byExactName: HashMap<Name, MutableList<FirDeclaration>>?,
+      val byCaseInsensitiveName: HashMap<String, MutableList<FirDeclaration>>?,
+  )
+
+  private fun caseInsensitiveKey(s: String): String {
+    val chars = CharArray(s.length)
+    for (i in s.indices) {
+      chars[i] = s[i].uppercaseChar().lowercaseChar()
+    }
+    return String(chars)
+  }
+
+  private fun cachedHasLocalClassShapes(element: FirElement): Boolean =
+      localClassShapesCache.getOrPut(element) { hasLocalClassShapes(element) }
+
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun containerIndex(function: FirFunction): ContainerNameIndex? {
+    val classId = function.symbol.callableId?.classId
+    val container: Any =
+        (if (classId != null) regularClass(classId)
+        else session.firProvider.getFirCallableContainerFile(function.symbol)) ?: return null
+    return containerIndexes.getOrPut(container) {
+      val declarations =
+          when (container) {
+            is FirRegularClass -> container.declarations
+            is FirFile -> container.declarations
+            else -> emptyList()
+          }
+      if (declarations.size <= 16) {
+        return@getOrPut ContainerNameIndex(declarations, null, null)
+      }
+      val byExact = HashMap<Name, MutableList<FirDeclaration>>()
+      val byCi = HashMap<String, MutableList<FirDeclaration>>()
+      for (declaration in declarations) {
+        val declName =
+            when (declaration) {
+              is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name
+              is FirProperty -> declaration.name
+              is FirRegularClass -> declaration.name
+              else -> null
+            } ?: continue
+        if (declaration !is FirRegularClass) {
+          byExact.getOrPut(declName) { ArrayList(2) }.add(declaration)
+        }
+        byCi.getOrPut(caseInsensitiveKey(declName.asString())) { ArrayList(2) }.add(declaration)
+      }
+      ContainerNameIndex(declarations, byExact, byCi)
+    }
+  }
+
+  private fun candidatesByCaseInsensitiveName(
+      function: FirFunction,
+      name: Name,
+  ): List<FirDeclaration>? {
+    val index = containerIndex(function) ?: return null
+    val byCi = index.byCaseInsensitiveName ?: return index.declarations
+    return byCi[caseInsensitiveKey(name.asString())]
+  }
+
+  private fun candidatesByExactName(function: FirFunction, name: Name): List<FirDeclaration>? {
+    val index = containerIndex(function) ?: return null
+    val byExact = index.byExactName ?: return index.declarations
+    return byExact[name]
+  }
 
   /** The functions the applicability check reports as inline functions. */
   fun isCandidate(function: FirFunction): Boolean {
@@ -526,7 +597,8 @@ class InlineBodyKeepability(
     val name = (function.symbol as? FirNamedFunctionSymbol)?.name ?: return null
     if (!hasOwnLocalClasses(function) && !hasNumberedInlinedLambdas(function)) return null
     val inClass = function.symbol.callableId?.classId != null
-    for (declaration in containerDeclarations(function)) {
+    val candidates = candidatesByCaseInsensitiveName(function, name) ?: return null
+    for (declaration in candidates) {
       if (declaration === function) return null
       val declarationName =
           when (declaration) {
@@ -539,7 +611,8 @@ class InlineBodyKeepability(
       if (declaration is FirRegularClass) {
         if (
             declaration.declarations.any {
-              (it is FirConstructor || it is FirAnonymousInitializer) && hasLocalClassShapes(it)
+              (it is FirConstructor || it is FirAnonymousInitializer) &&
+                  cachedHasLocalClassShapes(it)
             }
         ) {
           return "not lowerable: the constructors or `init` blocks of the nested class " +
@@ -547,7 +620,7 @@ class InlineBodyKeepability(
         }
         continue
       }
-      if (!hasLocalClassShapes(declaration)) continue
+      if (!cachedHasLocalClassShapes(declaration)) continue
       if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
         continue
       }
@@ -585,18 +658,20 @@ class InlineBodyKeepability(
    */
   fun transitiveNumberingDonors(function: FirFunction): NumberingDonorScan {
     val name = (function.symbol as? FirNamedFunctionSymbol)?.name ?: return NumberingDonorScan.None
+    val candidates = candidatesByExactName(function, name)
+    if (candidates.isNullOrEmpty() || candidates[0] === function) return NumberingDonorScan.None
     val consumerNeedsNumbering =
         hasOwnLocalClasses(function) || collectNumberingChains(function.body).isNotEmpty()
     val donors = mutableListOf<TransitiveDonor>()
-    for (declaration in containerDeclarations(function)) {
+    for (declaration in candidates) {
       if (declaration === function) break
-      val sameName =
+      val declName =
           when (declaration) {
-            is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name == name
-            is FirProperty -> declaration.name == name
-            else -> false
+            is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name
+            is FirProperty -> declaration.name
+            else -> null
           }
-      if (!sameName) continue
+      if (declName != name) continue
       if (declaration is FirFunction && declaration.isInline && isKeepable(declaration)) continue
       if (declaration is FirFunction) {
         // An earlier declaration with local-class shapes of its own consumes this name's numbers
@@ -604,7 +679,7 @@ class InlineBodyKeepability(
         // rejects the combination when the consumer has classes of its own; without them the
         // consumer defers here instead of numbering silently from 1.
         val chains = collectNumberingChains(declaration.body)
-        if (!hasLocalClassShapes(declaration) && chains.isEmpty()) continue
+        if (!cachedHasLocalClassShapes(declaration) && chains.isEmpty()) continue
         // Numbers that the ABI replays (see [numberingReplayRejectReason]) need no donor: lowering
         // it real as well would take them twice.
         if (chains.isEmpty() && numberingReplayRejectReason(declaration, function) == null) continue
@@ -642,7 +717,9 @@ class InlineBodyKeepability(
       // consumes no numbers. Same-container properties are always local, so their bodies or
       // markers are visible here.
       if (
-          declaration is FirProperty && hasLocalClassShapes(declaration) && consumerNeedsNumbering
+          declaration is FirProperty &&
+              cachedHasLocalClassShapes(declaration) &&
+              consumerNeedsNumbering
       ) {
         return NumberingDonorScan.Unmappable(
             "not lowerable: an earlier `$name` is not a function, so its inlined content " +
@@ -716,18 +793,20 @@ class InlineBodyKeepability(
    */
   private fun collectNumberingChains(body: FirElement?): List<List<InlineCallee>> {
     if (body == null) return emptyList()
-    val roots = mutableListOf<InlineCallee>()
-    body.accept(
-        object : FirVisitorVoid() {
-          override fun visitElement(element: FirElement) {
-            roots += inlineCallees(element)
-            element.acceptChildren(this)
-          }
-        },
-    )
-    return roots
-        .flatMap { followNumberingChain(it, emptyList(), HashSet<FirCallableSymbol<*>>()) }
-        .distinct()
+    return numberingChainsCache.getOrPut(body) {
+      val roots = mutableListOf<InlineCallee>()
+      body.accept(
+          object : FirVisitorVoid() {
+            override fun visitElement(element: FirElement) {
+              roots += inlineCallees(element)
+              element.acceptChildren(this)
+            }
+          },
+      )
+      roots
+          .flatMap { followNumberingChain(it, emptyList(), HashSet<FirCallableSymbol<*>>()) }
+          .distinct()
+    }
   }
 
   private fun followNumberingChain(
@@ -738,7 +817,7 @@ class InlineBodyKeepability(
     if (callee.symbol in visited) return emptyList()
     val next = chain + callee
     if (callee.body == null) return listOf(next)
-    if (hasLocalClassShapes(callee.body)) return listOf(next)
+    if (cachedHasLocalClassShapes(callee.body)) return listOf(next)
     val found = mutableListOf<List<InlineCallee>>()
     callee.body.accept(
         object : FirVisitorVoid() {
@@ -1273,16 +1352,18 @@ class InlineBodyKeepability(
     val numbers = if (found) "its accessor methods" else "the lifted names of its lambdas"
     val name = (function.symbol as? FirNamedFunctionSymbol)?.name
     if (name != null) {
-      for (declaration in containerDeclarations(function)) {
+      val candidates = candidatesByExactName(function, name).orEmpty()
+      for (declaration in candidates) {
         if (declaration === function) break
-        val sameName =
+        val declName =
             when (declaration) {
-              is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name == name
-              is FirProperty -> declaration.name == name
-              else -> false
+              is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name
+              is FirProperty -> declaration.name
+              else -> null
             }
-        if (!sameName) continue
-        if (!hasLocalClassShapes(declaration) && !hasLocalFunctionShapes(declaration)) continue
+        if (declName != name) continue
+        if (!cachedHasLocalClassShapes(declaration) && !hasLocalFunctionShapes(declaration))
+            continue
         if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
           continue
         }
@@ -1711,7 +1792,16 @@ class InlineBodyKeepability(
           reason?.let(::reject)
           return
         }
-        is FirAnonymousObject -> return reject("it declares an anonymous object")
+        is FirAnonymousObject -> {
+          if (hasDelegateField(element)) {
+            return reject("it declares an anonymous object with supertype delegation")
+          }
+          if (!named) scan.localClasses++
+          element.primaryConstructorIfAny(session)?.fir?.delegatedConstructor?.argumentList?.let {
+            visit(it, named)
+          }
+          return
+        }
         is FirCallableReferenceAccess -> return reject("it has a callable reference")
         is FirRegularClass -> return reject("it declares a local class")
         is FirProperty -> {
@@ -1742,6 +1832,12 @@ class InlineBodyKeepability(
     function.body?.let { visit(it, named = false) }
     return scan
   }
+
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun hasDelegateField(obj: FirAnonymousObject): Boolean =
+      obj.declarations.any {
+        it is FirField && it.origin == FirDeclarationOrigin.Synthetic.DelegateField
+      }
 
   /**
    * Why the lifted-function number of [lambda], which is not inlined, cannot be predicted, or null
@@ -1973,9 +2069,10 @@ class InlineBodyKeepability(
             is FirTypeAlias -> null
             is FirProperty ->
                 if (
-                    listOfNotNull(declaration.initializer, declaration.delegate).any {
-                      hasEnumWhenShapes(it)
-                    }
+                    declaration.emptiedBodyHadEnumWhens == true ||
+                        listOfNotNull(declaration.initializer, declaration.delegate).any {
+                          hasEnumWhenShapes(it)
+                        }
                 ) {
                   unkept(declaration)
                 } else {
@@ -2000,7 +2097,10 @@ class InlineBodyKeepability(
             is FirAnonymousInitializer -> listOf(declaration)
             else -> emptyList()
           }
-      if (initializers.any { hasEnumWhenShapes(it) }) {
+      if (
+          (declaration is FirProperty && declaration.emptiedBodyHadEnumWhens == true) ||
+              initializers.any { hasEnumWhenShapes(it) }
+      ) {
         return "not lowerable: when over enum; `${companion!!.name}.${displayName(declaration)}`, " +
             "whose initializer the backend moves into this class, shares its `\$WhenMappings` class"
       }

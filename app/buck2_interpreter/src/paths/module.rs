@@ -53,10 +53,13 @@ impl Equivalent<OwnedStarlarkModulePath> for StarlarkModulePath<'_> {
 }
 
 impl<'a> StarlarkModulePath<'a> {
-    pub fn unpack_load_file(&self) -> Option<&'a ImportPath> {
-        match self {
-            Self::LoadFile(p) => Some(p),
-            _ => None,
+    /// The module that a `load()` of `path` names: data for a `.json` or `.toml` file, and
+    /// Starlark for any other file.
+    pub fn for_import(path: &'a ImportPath) -> Self {
+        match path.path().path().extension() {
+            Some("json") => Self::JsonFile(path),
+            Some("toml") => Self::TomlFile(path),
+            _ => Self::LoadFile(path),
         }
     }
 
@@ -106,6 +109,11 @@ impl StrongHash for OwnedStarlarkModulePath {
 }
 
 impl OwnedStarlarkModulePath {
+    /// See [`StarlarkModulePath::for_import`].
+    pub fn for_import(path: ImportPath) -> Self {
+        StarlarkModulePath::for_import(&path).to_owned()
+    }
+
     pub fn new(path: StarlarkModulePath<'_>) -> Self {
         match path {
             StarlarkModulePath::LoadFile(p) => Self::LoadFile(p.clone()),
