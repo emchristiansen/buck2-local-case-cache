@@ -60,6 +60,11 @@ KotlinToolchainInfo = provider(
         # every compile when that is `None`.
         "kotlincd_small_action_ab_max_srcs": provider_field(int | None, default = None),
         "kotlincd_small_action_ab_target_percent": provider_field(int | None, default = None),
+        # Source archive basenames (e.g. small generated `.src.zip` files) that do not disqualify a compile from
+        # `kotlincd_small_action_jvm_args`. Each allowlisted archive still counts as one source toward
+        # `kotlincd_small_action_max_srcs` regardless of how many files it holds; other `.srcjar`/`.zip`/`.jar`
+        # inputs keep the full JIT.
+        "kotlincd_small_action_allowed_src_archives": provider_field(list[str], default = []),
         # JVM arguments for kotlincd runs outside persistent workers (remote execution) of compiles with at most
         # `kotlincd_small_action_max_srcs` sources: such a JVM lives a few seconds and spends most of its CPU in the JIT.
         "kotlincd_small_action_jvm_args": provider_field(list[str], default = []),
@@ -70,7 +75,30 @@ KotlinToolchainInfo = provider(
         # Whether kotlincd replaces read-only outputs before an incremental round: Buck2 leaves a failed
         # run's outputs read-only under `buck2.readonly_outputs`.
         "reclaim_read_only_outputs": provider_field(bool, default = False),
+        "rokoko_compiler_bin": provider_field(typing.Any, default = None),
+        "rokoko_compiler_driver": provider_field(typing.Any, default = None),
+        "rokoko_compiler_mode": provider_field(str, default = "off"),
+        "rokoko_compiler_shadow_stderr_summary": provider_field(bool, default = False),
+        "rokoko_compiler_shadow_timeout_ms": provider_field(int, default = 30000),
+        "rokoko_compiler_supported_compiler_plugins": provider_field(list[str], default = []),
+        "rokoko_compiler_target_percent": provider_field(int, default = 0),
+        "rokoko_compiler_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_compiler_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_bin": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_ksp2_aot_cache": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_ksp2_launcher_runtime": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_ksp2_runner": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_mode": provider_field(str, default = "off"),
+        "rokoko_kosabi_runner": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_supported_compiler_plugins": provider_field(list[str], default = []),
+        "rokoko_kosabi_target_percent": provider_field(int, default = 0),
+        "rokoko_kosabi_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_kosabi_targets": provider_field(list[str], default = []),
         "rokoko_stubgen_so": provider_field(typing.Any, default = None),
+        # Optional sampled library KSP options (`processor -> (per_mille, options)`): given only to
+        # targets whose deterministic label hash falls in `[0, per_mille)` mod 1000. Kept separate
+        # from `library_ksp_options` so manual options still reach out-of-sample targets.
+        "sampled_library_ksp_options": provider_field(dict[str, (int, list[str])], default = {}),
         "semanticdb_kotlinc": provider_field(typing.Any, default = None),
         "semanticdb_sourceroot": provider_field(typing.Any, default = None),
         # KSP processor name (`KSP:<provider class>`) -> `option=value` pairs given to KSP only in the

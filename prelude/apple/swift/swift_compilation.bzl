@@ -722,6 +722,13 @@ def compile_swift(
         # The modulemap and headers excluding the Swift header
         clang_debug_artifacts.append(exported_objc_modulemap_pp_info.modulemap_artifact)
 
+    if swift_module_map_artifact and toolchain.provide_swift_debug_info:
+        # The Swift module map names the Clang modules the module was compiled
+        # against, which a debugger needs on disk to evaluate expressions in
+        # it. Not in the Swift debug info, whose artifacts the linker adds to
+        # the Swift AST section.
+        clang_debug_artifacts.append(swift_module_map_artifact)
+
     # Pass up the swiftmodule paths for this module and its exported_deps
     return SwiftCompileResult(
         swift_compilation = SwiftCompilationOutput(
@@ -1763,7 +1770,7 @@ def get_swift_pcm_uncompile_info(
         return SwiftPCMUncompiledInfo(
             clang_importer_args = clang_importer_args,
             exported_clang_importer_args = exported_clang_importer_args,
-            exported_deps = _exported_deps(ctx),
+            exported_deps = get_swift_exported_deps(ctx),
             is_transient = not ctx.attrs.modular or not exported_pre,
             modulemap_artifact = exported_pre.modulemap_artifact if exported_pre else None,
             name = get_module_name(ctx),
@@ -1810,7 +1817,7 @@ def get_swift_dependency_info(
     is_macro: bool,
     swift_ast_dump_artifacts: list[Artifact] = [],
 ) -> SwiftDependencyInfo:
-    exported_deps = _exported_deps(ctx)
+    exported_deps = get_swift_exported_deps(ctx)
 
     if output_module:
         compiled_info = SwiftCompiledModuleInfo(
@@ -2001,11 +2008,12 @@ def _create_objc_swift_interface(ctx: AnalysisContext, shared_flags: cmd_args, m
         ],
     )
 
-def _exported_deps(ctx) -> list[Dependency]:
+def get_swift_exported_deps(ctx: AnalysisContext) -> list[Dependency]:
+    """Return direct deps whose headers the target re-exports to dependents."""
+    exported_deps = getattr(ctx.attrs, "exported_deps", [])
     if ctx.attrs.reexport_all_header_dependencies:
-        return getattr(ctx.attrs, "exported_deps", []) + ctx.attrs.deps
-    else:
-        return getattr(ctx.attrs, "exported_deps", [])
+        return exported_deps + ctx.attrs.deps
+    return exported_deps
 
 def _should_compile_with_evolution(ctx) -> bool:
     if ctx.attrs.enable_library_evolution != None:

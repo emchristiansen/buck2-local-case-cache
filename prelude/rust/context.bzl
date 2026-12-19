@@ -7,7 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo", "LinkerType")
 load(
     "@prelude//cxx:linker.bzl",
     "get_default_shared_library_name",
@@ -214,6 +214,11 @@ def _linker(ctx: AnalysisContext, linker_info: LinkerInfo, binary: bool = False)
             # the Rust toolchain have it's own `binary_linker_flags` instead of
             # implicitly using the one from the C++ toolchain.
             linker_info.binary_linker_flags if binary else [],
+        )
+    if linker_info.type == LinkerType("windows"):
+        linker = cmd_args(
+            ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo].link_stable_symbols,
+            linker,
         )
     return cmd_script(
         actions = ctx.actions,

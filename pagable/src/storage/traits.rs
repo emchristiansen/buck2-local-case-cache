@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -119,6 +120,10 @@ pub struct ArcSerCache {
     /// with it on every arc. `take_covered` moves entries to `waiting` before it scans
     /// them, so a scan of everything waiting never holds up a worker.
     unbound: Box<[IsolatedCacheLine<Mutex<Vec<UnboundArc>>>]>,
+    /// How many arcs `unbound` holds, so that `take_covered` locks its lists only if
+    /// they hold any. A worker counts an arc as it pushes it, so whoever sees an item
+    /// handed back also sees the arcs that the item's row points to counted.
+    unbound_len: AtomicUsize,
     /// The list of `unbound` that the next worker pushes to.
     next_unbound: AtomicUsize,
     waiting: Mutex<Vec<UnboundArc>>,
@@ -159,6 +164,7 @@ impl ArcSerCache {
             unbound: (0..UNBOUND_LISTS)
                 .map(|_| IsolatedCacheLine(Mutex::new(Vec::new())))
                 .collect(),
+            unbound_len: AtomicUsize::new(0),
             next_unbound: AtomicUsize::new(0),
             waiting: Mutex::new(Vec::new()),
             shared: Mutex::new(SharedTasks::default()),
@@ -171,8 +177,12 @@ impl ArcSerCache {
     /// the caller to bind with [`PagableStorage::associate_arc_with_data_key`].
     pub fn take_covered(&self, frontier: &CommitFrontier) -> Vec<(Box<dyn ArcEraseDyn>, DataKey)> {
         let mut waiting = self.waiting.lock();
-        for unbound in &self.unbound {
-            waiting.append(&mut unbound.0.lock());
+        if self.unbound_len.load(Ordering::Relaxed) > 0 {
+            for unbound in &self.unbound {
+                let mut unbound = unbound.0.lock();
+                self.unbound_len.fetch_sub(unbound.len(), Ordering::Relaxed);
+                waiting.append(&mut unbound);
+            }
         }
         waiting
             .extract_if(.., |(_, _, ticket)| frontier.covers(ticket))
@@ -247,7 +257,9 @@ impl ArcSerCache {
     /// rows are being discarded.
     pub fn discard_unbound(&self) {
         for unbound in &self.unbound {
-            unbound.0.lock().clear();
+            let mut unbound = unbound.0.lock();
+            self.unbound_len.fetch_sub(unbound.len(), Ordering::Relaxed);
+            unbound.clear();
         }
         self.waiting.lock().clear();
     }
@@ -269,19 +281,74 @@ impl ArcSerCache {
 
     /// Consumes the cache and returns its slots in chunks of at most `chunk_size`, so that the
     /// caller can drop them on several threads.
-    pub fn into_slot_chunks(self, chunk_size: usize) -> Vec<Vec<Arc<ArcSerSlot>>> {
+    pub fn into_slot_chunks(self, chunk_size: usize) -> Vec<SlotChunk> {
         let mut slots = self
             .by_type
             .into_iter()
             // Every view of the cache borrows it, so no other holder of a map is left.
-            .filter_map(|(_, by_identity)| Arc::into_inner(by_identity))
-            .flatten()
-            .map(|(_, slot)| slot);
+            .filter_map(|(type_id, by_identity)| Some((type_id, Arc::into_inner(by_identity)?)))
+            .flat_map(|(type_id, by_identity)| {
+                let slots = by_identity.into_iter();
+                slots.map(move |(identity, slot)| (type_id, identity, slot))
+            });
         std::iter::from_fn(|| {
-            let chunk: Vec<_> = slots.by_ref().take(chunk_size).collect();
-            (!chunk.is_empty()).then_some(chunk)
+            let mut chunk = SlotChunk::default();
+            for (type_id, identity, slot) in slots.by_ref().take(chunk_size) {
+                match chunk.by_type.last_mut() {
+                    Some((last, of_type)) if *last == type_id => of_type.push((identity, slot)),
+                    _ => chunk.by_type.push((type_id, vec![(identity, slot)])),
+                }
+            }
+            (!chunk.by_type.is_empty()).then_some(chunk)
         })
         .collect()
+    }
+}
+
+/// Some of the slots of an [`ArcSerCache`], for a thread to drop.
+#[derive(Default)]
+pub struct SlotChunk {
+    /// The slots by the type of their arcs, each with the identity it is the slot of.
+    by_type: Vec<(TypeId, Vec<(usize, Arc<ArcSerSlot>)>)>,
+}
+
+impl SlotChunk {
+    pub fn len(&self) -> usize {
+        self.by_type.iter().map(|(_, slots)| slots.len()).sum()
+    }
+
+    /// Drops the slots, but for those of the arcs whose rows `frontier` covers and that took
+    /// at least `min_rows` rows to write: an arc's own row and the rows of the arcs below it,
+    /// where an arc that several point to counts for each of them.
+    ///
+    /// What is left of the chunks of a cache makes a cache again, and a page-out that starts
+    /// from that one does not write those arcs again. For the page-out after one that was
+    /// cancelled, which reaches what that one wrote: most of the arcs are small, and most of
+    /// the rows are below a few large ones.
+    ///
+    /// An arc that is kept stays allocated, also once nothing else holds it, until the cache
+    /// it goes to is dropped.
+    pub fn retain_covered_with_rows(&mut self, frontier: &CommitFrontier, min_rows: u32) {
+        for (_, slots) in &mut self.by_type {
+            slots.retain(|(_, slot)| {
+                slot.rows.load(Ordering::Relaxed) >= min_rows
+                    && matches!(slot.result.get(), Some(Some((_, ticket))) if frontier.covers(ticket))
+            });
+        }
+    }
+}
+
+impl FromIterator<SlotChunk> for ArcSerCache {
+    fn from_iter<I: IntoIterator<Item = SlotChunk>>(chunks: I) -> Self {
+        let cache = ArcSerCache::new();
+        let by_type = chunks.into_iter().flat_map(|chunk| chunk.by_type);
+        for (type_id, slots) in by_type.filter(|(_, slots)| !slots.is_empty()) {
+            let by_identity = cache.by_identity(type_id);
+            for (identity, slot) in slots {
+                by_identity.insert(identity, slot);
+            }
+        }
+        cache
     }
 }
 
@@ -319,6 +386,13 @@ impl<'a> ArcSerCacheLocal<'a> {
                 [shared.next_unbound.fetch_add(1, Ordering::Relaxed) % UNBOUND_LISTS]
                 .0,
         }
+    }
+
+    /// Queues a written arc to be bound to its key.
+    fn push_unbound(&self, arc: UnboundArc) {
+        let mut unbound = self.unbound.lock();
+        unbound.push(arc);
+        self.shared.unbound_len.fetch_add(1, Ordering::Relaxed);
     }
 
     fn get_or_insert(&mut self, arc: &dyn ArcEraseDyn) -> Arc<ArcSerSlot> {
@@ -715,6 +789,12 @@ pub trait PagableStorage: Send + Sync + 'static {
         Ok(())
     }
 
+    /// [`flush`](Self::flush) that gives up after `timeout`: the rows not committed by then
+    /// stay buffered, or are being written. For a caller that would rather drop them
+    /// ([`discard_unwritten`](Self::discard_unwritten)) than wait for all of them. Backends
+    /// that write through have nothing buffered.
+    fn flush_within(&self, _timeout: Duration) {}
+
     /// Release memory held by the storage backend (e.g. SQLite page cache).
     fn release_memory(&self) {}
 
@@ -870,6 +950,8 @@ struct Node {
     arcs: Vec<Option<DataKey>>,
     /// Covers the rows of the arcs written so far.
     ticket: WriteTicket,
+    /// What it took to write the arcs written so far (see [`ArcSerSlot::rows`]).
+    arc_rows: u32,
 }
 
 enum NodeKind {
@@ -918,12 +1000,13 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Takes the result of the node's arc number `arc`.
-    fn deliver(&self, arc: usize, result: Option<(DataKey, WriteTicket)>) {
+    /// Takes the result of the node's arc number `arc`, which took `rows` rows to write.
+    fn deliver(&self, arc: usize, result: Option<(DataKey, WriteTicket)>, rows: u32) {
         let mut node = self.node.lock();
         let node = node
             .as_mut()
             .expect("finished only once every arc has a result");
+        node.arc_rows = node.arc_rows.saturating_add(rows);
         if let Some((key, ticket)) = result {
             node.arcs[arc] = Some(key);
             node.ticket = node.ticket.join(ticket);
@@ -959,6 +1042,7 @@ fn await_arcs(kind: NodeKind, data: Vec<u8>, slots: &[Arc<ArcSerSlot>], tasks: &
             data,
             arcs: vec![None; slots.len()],
             ticket: WriteTicket::DURABLE,
+            arc_rows: 0,
         })),
     });
     for (arc, slot) in slots.iter().enumerate() {
@@ -976,7 +1060,7 @@ fn await_arcs(kind: NodeKind, data: Vec<u8>, slots: &[Arc<ArcSerSlot>], tasks: &
                 }
             }
         };
-        waiting.deliver(arc, result);
+        waiting.deliver(arc, result, slot.rows.load(Ordering::Relaxed));
     }
     if waiting.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
         tasks.push(Task::Finish(waiting));
@@ -991,8 +1075,9 @@ fn complete(slot: &ArcSerSlot, result: Option<(DataKey, WriteTicket)>, tasks: &m
         let _ = slot.result.set(result);
         waiters.take()
     };
+    let rows = slot.rows.load(Ordering::Relaxed);
     for (waiting, arc) in waiters.into_iter().flat_map(|waiters| *waiters) {
-        waiting.deliver(arc, result);
+        waiting.deliver(arc, result, rows);
         if waiting.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             tasks.push(Task::Finish(waiting));
         }
@@ -1071,6 +1156,7 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                     data,
                     arcs,
                     ticket,
+                    arc_rows,
                 } = waiting.node.lock().take().expect("finished once");
                 let item = match &kind {
                     NodeKind::Arc { item, .. } | NodeKind::Item(item) => item,
@@ -1092,8 +1178,11 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                             // Binding an arc that keeps no key does nothing, and most arcs
                             // keep none.
                             if arc.keeps_data_key() {
-                                cache.unbound.lock().push((arc, key, ticket));
+                                cache.push_unbound((arc, key, ticket));
                             }
+                            // Before the result: whoever finds the result reads this.
+                            slot.rows
+                                .store(arc_rows.saturating_add(1), Ordering::Relaxed);
                         }
                         complete(&slot, written, tasks);
                     }
@@ -1140,6 +1229,10 @@ pub struct ArcSerSlot {
     /// arcs this is. Boxed: a page-out has tens of millions of slots, and few have a node
     /// waiting at a time.
     waiters: Mutex<Option<Box<Vec<(Arc<Waiting>, usize)>>>>,
+    /// How many rows it takes to write the arc where none of them is stored: its own, and
+    /// those of the arcs below it, an arc that several point to counted for each of them.
+    /// Zero until the arc is written, and for an arc whose row was there already.
+    rows: AtomicU32,
     /// Keeps the allocation, and so the identity this slot is keyed by, from being reused by
     /// another arc while the cache lives. `None` for a slot that is not in the cache.
     _keep: Option<Box<dyn WeakEraseDyn>>,
@@ -1151,6 +1244,7 @@ impl ArcSerSlot {
             claimed: AtomicBool::new(false),
             result: OnceCell::new(),
             waiters: Mutex::new(None),
+            rows: AtomicU32::new(0),
             _keep: keep,
         }
     }

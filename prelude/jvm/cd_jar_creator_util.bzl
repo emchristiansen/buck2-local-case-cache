@@ -20,7 +20,11 @@ load(
     "create_abi",
 )
 load("@prelude//java:java_toolchain.bzl", "AbiGenerationMode", "JavaToolchainInfo", "unsafe_memory_access_jvm_args")
-load("@prelude//java/plugins:java_annotation_processor.bzl", "AnnotationProcessorProperties")  # @unused Used as type
+load(
+    "@prelude//java/plugins:java_annotation_processor.bzl",
+    "AnnotationProcessorProperties",  # @unused Used as type
+    "source_only_abi_annotation_processor_properties",
+)
 load(
     "@prelude//java/plugins:java_plugin.bzl",
     "PluginParams",  # @unused Used as type
@@ -31,7 +35,6 @@ load(
     "JvmAotConfig",  # @unused Used as type
     "JvmLauncherRuntimeInfo",  # @unused Used as type
     "aot_jvm_args",
-    "in_aot_cache_arm",
 )
 load("@prelude//utils:expect.bzl", "expect")
 
@@ -210,6 +213,9 @@ def get_source_only_abi_compiling_deps(
                 fail("source_only_abi_deps must produce a JavaLibraryInfo but '{}' does not, please remove it".format(d.label))
             if info.library_output:
                 source_only_abi_deps_filter[info.library_output.abi] = True
+            elif info.compiling_deps:
+                for exported in info.compiling_deps.traverse():
+                    source_only_abi_deps_filter[exported.abi] = True
 
         def filter_compiling_deps(dep):
             return dep.abi in source_only_abi_deps_filter or dep.required_for_source_only_abi
@@ -243,6 +249,9 @@ def encode_ap_params(annotation_processor_properties: AnnotationProcessorPropert
     # buck1 oddly only inspects annotation processors, not plugins for
     # abi/source-only abi related things, even though the plugin rules
     # support the flags. we apply it to both.
+    # We should also filter out non-abi-affecting APs for source-abi, but buck1 doesn't and so we have lots that depend on not filtering them there.
+    if target_type == TargetType("source_only_abi"):
+        annotation_processor_properties = source_only_abi_annotation_processor_properties(annotation_processor_properties)
     encoded_ap_params = None
     if annotation_processor_properties.annotation_processors:
         parameters = annotation_processor_properties.annotation_processor_params
@@ -256,9 +265,6 @@ def encode_ap_params(annotation_processor_properties: AnnotationProcessorPropert
             pluginProperties = [],
         )
         for ap in annotation_processor_properties.annotation_processors:
-            # We should also filter out non-abi-affecting APs for source-abi, but buck1 doesn't and so we have lots that depend on not filtering them there.
-            if target_type == TargetType("source_only_abi") and not ap.affects_abi:
-                continue
             if ap.deps or ap.processors:
                 encoded_ap_params.pluginProperties.append(
                     struct(
@@ -420,6 +426,107 @@ def compiler_daemon_jdk_access_jvm_args(launcher_runtime: JvmLauncherRuntimeInfo
         "--add-opens=jdk.compiler/com.sun.tools.javac.util={}".format(jdk_compiler_readers),
     ]
 
+def _is_small_compile(
+    srcs: list[Artifact],
+    max_srcs: int,
+    allowed_src_archives: list[str],
+) -> bool:
+    if max_srcs <= 0 or len(srcs) > max_srcs:
+        return False
+    for src in srcs:
+        # A source archive can hold any number of files unless the toolchain marks it small.
+        if src.extension in (".srcjar", ".zip", ".jar") and src.basename not in allowed_src_archives:
+            return False
+    return True
+
+def _in_jit_ab_arm(qualified_name: str, percent: int, salt: str) -> bool:
+    # Salt keeps javacd and kotlincd splits independent of each other.
+    # To recompute offline: `Math.floorMod((salt + "cell//path:name").hashCode(), 100) < percent`.
+    return hash(salt + qualified_name.split("[")[0]) % 100 < percent
+
+def select_small_action_jvm_args(
+    qualified_name: str,
+    srcs: list[Artifact],
+    small_action_jvm_args: list[str],
+    max_srcs: int | None,
+    allowed_src_archives: list[str],
+    ab_target_percent: int | None,
+    ab_max_srcs: int | None,
+    ab_salt: str,
+) -> list[str]:
+    if not small_action_jvm_args:
+        return []
+    if ab_target_percent != None and _in_jit_ab_arm(qualified_name, ab_target_percent, ab_salt):
+        selected = ab_max_srcs == None or _is_small_compile(srcs, ab_max_srcs, allowed_src_archives)
+    else:
+        selected = max_srcs == None or _is_small_compile(srcs, max_srcs, allowed_src_archives)
+    return small_action_jvm_args if selected else []
+
+def _is_gc_selector(arg: str) -> bool:
+    return (arg.startswith("-XX:+Use") or arg.startswith("-XX:-Use")) and arg.endswith("GC")
+
+def _is_gc_thread_arg(arg: str) -> bool:
+    return arg.startswith("-XX:ParallelGCThreads=") or arg.startswith("-XX:ConcGCThreads=")
+
+def _is_heap_size_arg(arg: str) -> bool:
+    return (
+        arg.startswith("-Xms")
+        or arg.startswith("-Xmx")
+        or arg.startswith("-XX:InitialHeapSize=")
+        or arg.startswith("-XX:MinHeapSize=")
+        or arg.startswith("-XX:MaxHeapSize=")
+    )
+
+def _is_heap_free_ratio_arg(arg: str) -> bool:
+    return arg.startswith("-XX:MinHeapFreeRatio=") or arg.startswith("-XX:MaxHeapFreeRatio=")
+
+def _is_stack_size_arg(arg: str) -> bool:
+    return arg.startswith("-Xss") or arg.startswith("-XX:ThreadStackSize=")
+
+def _xx_value_flag_name(arg: str) -> str | None:
+    if arg.startswith("-XX:") and "=" in arg:
+        return arg.split("=", 1)[0]
+    return None
+
+def _filter_conflicting_one_shot_jvm_args(
+    one_shot_jvm_args: list[str],
+    jvm_args: list[str],
+) -> list[str]:
+    if not one_shot_jvm_args or not jvm_args:
+        return one_shot_jvm_args
+    has_gc_selector = False
+    has_heap_size = False
+    has_heap_free_ratio = False
+    has_stack_size = False
+    explicit_xx_flags = {}
+    for arg in jvm_args:
+        if _is_gc_selector(arg):
+            has_gc_selector = True
+        if _is_heap_size_arg(arg):
+            has_heap_size = True
+        if _is_heap_free_ratio_arg(arg):
+            has_heap_free_ratio = True
+        if _is_stack_size_arg(arg):
+            has_stack_size = True
+        xx_name = _xx_value_flag_name(arg)
+        if xx_name != None:
+            explicit_xx_flags[xx_name] = True
+    filtered = []
+    for arg in one_shot_jvm_args:
+        if has_gc_selector and (_is_gc_selector(arg) or _is_gc_thread_arg(arg)):
+            continue
+        if has_heap_size and arg.startswith("-XX:InitialHeapSize="):
+            continue
+        if has_heap_free_ratio and _is_heap_free_ratio_arg(arg):
+            continue
+        if has_stack_size and _is_stack_size_arg(arg):
+            continue
+        xx_name = _xx_value_flag_name(arg)
+        if xx_name != None and xx_name in explicit_xx_flags:
+            continue
+        filtered.append(arg)
+    return filtered
+
 def prepare_cd_exe(
     qualified_name: str,
     java: RunInfo,
@@ -440,10 +547,6 @@ def prepare_cd_exe(
     training = aot != None and aot.training != None and qualified_name == qualified_name_with_subtarget(aot.training.target)
     if aot and aot.training and not training:
         # In a training build, other actions map no cache: the configured one may not match the runtime any more.
-        aot = None
-    elif aot and aot.cache and not in_aot_cache_arm(qualified_name, aot.target_percent):
-        # The control arm of an A/B split keeps the classpath launch, so its actions are those of a build without
-        # the cache.
         aot = None
     aot_args = aot_jvm_args(aot.cache, aot.mode, aot.training.output if training else None) if aot else None
 
@@ -493,13 +596,14 @@ def prepare_cd_exe(
     jvm_args += compiler_daemon_jdk_access_jvm_args(aot.launcher_runtime if aot else None)
 
     # `non_worker_jvm_args` apply only to the one-shot JVM below (remote execution, or no worker), never to a
-    # persistent worker, whose long-lived JVM profits from the full JIT.
+    # persistent worker, whose long-lived JVM profits from the full JIT, nor to an AOT cache training run.
+    one_shot_jvm_args = [] if training else _filter_conflicting_one_shot_jvm_args(non_worker_jvm_args, jvm_args)
     if aot:
         # The compiler is loaded from `BUCK_CLASSPATH` by the bootstrapper, so the application classpath stays
         # empty and an AOT cache trained by one action can be mapped by another on any host.
-        non_worker_args = cmd_args([aot.launcher_runtime.java, jvm_args, non_worker_jvm_args, aot_args, "-m", aot.launcher_runtime.main_module, main_class])
+        non_worker_args = cmd_args([aot.launcher_runtime.java, jvm_args, one_shot_jvm_args, aot_args, "-m", aot.launcher_runtime.main_module, main_class])
     else:
-        non_worker_args = cmd_args([java, jvm_args, non_worker_jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
+        non_worker_args = cmd_args([java, jvm_args, one_shot_jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
 
     # The training action runs locally, outside workers, to write the cache where the training build expects it.
     local_only = local_only or training
@@ -666,6 +770,7 @@ def generate_abi_jars(
     additional_compiler_depth: JavaCompilerDepth | None = None,
     kotlin_extra_params_builder: typing.Callable | None = None,
     source_only_abi_compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None = None,
+    source_only_abi_override: typing.Any = None,
 ) -> tuple:
     class_abi = None
     source_abi = None
@@ -724,54 +829,63 @@ def generate_abi_jars(
                 )
 
         if abi_generation_mode == AbiGenerationMode("source_only") or not is_building_android_binary:
-            source_only_abi_identifier = declare_prefixed_name("source_only_abi", actions_identifier)
-            source_only_abi_target_type = TargetType("source_only_abi")
-            source_only_abi_qualified_name = get_qualified_name(label, source_only_abi_target_type)
-            source_only_abi_output_paths = define_output_paths(actions, source_only_abi_identifier, label, uses_content_based_paths, declare_annotations = False)
-            source_only_abi_classpath_jars_tag = actions.artifact_tag()
-            source_only_abi_dir = declare_prefixed_output(actions, source_only_abi_identifier, "dir", uses_content_based_paths, dir = True)
-            if source_only_abi_compiling_deps == None:
-                source_only_abi_compiling_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
-
-            if kotlin_extra_params_builder:
-                source_only_abi_kotlin_extra_params = kotlin_extra_params_builder()
-                source_only_abi_encode_abi_command = encode_abi_command(
-                    kotlin_extra_params = source_only_abi_kotlin_extra_params, provide_classpath_snapshot = False
-                )
+            if source_only_abi_override != None:
+                source_only_abi = source_only_abi_override.abi_jar
+                if abi_generation_mode == AbiGenerationMode("source_only"):
+                    classpath_abi = source_only_abi_override.abi_jar
+                    classpath_abi_dir = source_only_abi_override.abi_as_dir
+                    classpath_compiler_depth = source_only_abi_override.compiler_depth
             else:
-                source_only_abi_encode_abi_command = encode_abi_command
-
-            source_only_abi_command = source_only_abi_encode_abi_command(
-                build_mode = BuildMode("ABI"),
-                target_type = source_only_abi_target_type,
-                output_paths = source_only_abi_output_paths,
-                classpath_jars_tag = source_only_abi_classpath_jars_tag,
-                source_only_abi_compiling_deps = source_only_abi_compiling_deps,
-                track_class_usage = track_class_usage,
-            )
-            define_action(
-                "source_only_abi_",
-                source_only_abi_identifier,
-                source_only_abi_command,
-                source_only_abi_qualified_name,
-                source_only_abi_output_paths,
-                source_only_abi_classpath_jars_tag,
-                source_only_abi_dir,
-                source_only_abi_target_type,
-            )
-            source_only_abi = source_only_abi_output_paths.jar
-
-            if abi_generation_mode == AbiGenerationMode("source_only"):
-                classpath_abi = source_only_abi
-                classpath_abi_dir = source_only_abi_dir
-                classpath_compiler_depth = compiler_depth_for_action(
-                    label,
-                    "source_only_abi_" + compiler_category,
-                    source_only_abi_compiling_deps,
-                    identifier = source_only_abi_identifier,
-                    source_only = True,
-                    additional_depth = additional_compiler_depth,
+                source_only_abi_identifier = declare_prefixed_name("source_only_abi", actions_identifier)
+                source_only_abi_target_type = TargetType("source_only_abi")
+                source_only_abi_qualified_name = get_qualified_name(label, source_only_abi_target_type)
+                source_only_abi_output_paths = define_output_paths(
+                    actions, source_only_abi_identifier, label, uses_content_based_paths, declare_annotations = False
                 )
+                source_only_abi_classpath_jars_tag = actions.artifact_tag()
+                source_only_abi_dir = declare_prefixed_output(actions, source_only_abi_identifier, "dir", uses_content_based_paths, dir = True)
+                if source_only_abi_compiling_deps == None:
+                    source_only_abi_compiling_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+
+                if kotlin_extra_params_builder:
+                    source_only_abi_kotlin_extra_params = kotlin_extra_params_builder()
+                    source_only_abi_encode_abi_command = encode_abi_command(
+                        kotlin_extra_params = source_only_abi_kotlin_extra_params, provide_classpath_snapshot = False
+                    )
+                else:
+                    source_only_abi_encode_abi_command = encode_abi_command
+
+                source_only_abi_command = source_only_abi_encode_abi_command(
+                    build_mode = BuildMode("ABI"),
+                    target_type = source_only_abi_target_type,
+                    output_paths = source_only_abi_output_paths,
+                    classpath_jars_tag = source_only_abi_classpath_jars_tag,
+                    source_only_abi_compiling_deps = source_only_abi_compiling_deps,
+                    track_class_usage = track_class_usage,
+                )
+                define_action(
+                    "source_only_abi_",
+                    source_only_abi_identifier,
+                    source_only_abi_command,
+                    source_only_abi_qualified_name,
+                    source_only_abi_output_paths,
+                    source_only_abi_classpath_jars_tag,
+                    source_only_abi_dir,
+                    source_only_abi_target_type,
+                )
+                source_only_abi = source_only_abi_output_paths.jar
+
+                if abi_generation_mode == AbiGenerationMode("source_only"):
+                    classpath_abi = source_only_abi
+                    classpath_abi_dir = source_only_abi_dir
+                    classpath_compiler_depth = compiler_depth_for_action(
+                        label,
+                        "source_only_abi_" + compiler_category,
+                        source_only_abi_compiling_deps,
+                        identifier = source_only_abi_identifier,
+                        source_only = True,
+                        additional_depth = additional_compiler_depth,
+                    )
 
         if abi_generation_mode == AbiGenerationMode("none"):
             classpath_abi = final_jar

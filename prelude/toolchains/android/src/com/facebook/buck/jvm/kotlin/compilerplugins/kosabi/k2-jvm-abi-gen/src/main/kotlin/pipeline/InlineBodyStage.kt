@@ -454,11 +454,12 @@ internal class InlineBodyStage : AbiGenStage {
           check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
           kept += callee
         }
-        for (callee in inlineCalleesOf(function)) {
-          if (callee !in standInFiles) continue
-          // The caller is keepable only when its same-module inline callees are.
-          check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
-          kept += callee
+        if (standInFiles.isNotEmpty()) {
+          for (callee in inlineCalleesOf(function, standInFiles)) {
+            // The caller is keepable only when its same-module inline callees are.
+            check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
+            kept += callee
+          }
         }
       }
       for ((function, markers) in rule.optInArgumentMarkersOf) {
@@ -507,13 +508,18 @@ internal class InlineBodyStage : AbiGenStage {
         return if (next === function) it else "$it, in `${functionDisplayName(next)}`"
       }
       pending += rule.privateInlineCalleesOf(next)
-      pending += inlineCalleesOf(next).filter { it in standInFiles }
+      if (standInFiles.isNotEmpty()) {
+        pending += inlineCalleesOf(next, standInFiles)
+      }
     }
     return null
   }
 
-  /** The inline functions and inline property accessors that [function] calls. */
-  private fun inlineCalleesOf(function: FirFunction): List<FirFunction> {
+  /** The stand-in inline functions and property accessors that [function] calls. */
+  private fun inlineCalleesOf(
+      function: FirFunction,
+      standInFiles: Map<FirFunction, String>,
+  ): List<FirFunction> {
     val callees = mutableListOf<FirFunction>()
     function.acceptChildren(
         object : FirVisitorVoid() {
@@ -523,11 +529,14 @@ internal class InlineBodyStage : AbiGenStage {
                   val callee =
                       (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
               ) {
-                is FirNamedFunctionSymbol -> callees += callee.unwrapFakeOverrides().fir
+                is FirNamedFunctionSymbol -> {
+                  val fir = callee.unwrapFakeOverrides().fir
+                  if (fir in standInFiles) callees += fir
+                }
                 is FirPropertySymbol ->
                     callee.unwrapFakeOverrides().fir.let { property ->
-                      property.getter?.let { callees += it }
-                      property.setter?.let { callees += it }
+                      property.getter?.let { if (it in standInFiles) callees += it }
+                      property.setter?.let { if (it in standInFiles) callees += it }
                     }
                 else -> {}
               }
@@ -679,18 +688,20 @@ internal class InlineBodyStage : AbiGenStage {
               )
             }
           }
-          moduleFragment.acceptChildren(
-              object : IrElementVisitorVoidCompat() {
-                override fun visitElement(element: IrElement) {
-                  element.acceptChildren(this, null)
-                }
+          if (keptFirFunctions.isNotEmpty() || numberingDonors.isNotEmpty()) {
+            moduleFragment.acceptChildren(
+                object : IrElementVisitorVoidCompat() {
+                  override fun visitElement(element: IrElement) {
+                    element.acceptChildren(this, null)
+                  }
 
-                override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                  restore(declaration, pluginContext, messageCollector)
-                }
-              },
-              null,
-          )
+                  override fun visitSimpleFunction(declaration: IrSimpleFunction) {
+                    restore(declaration, pluginContext, messageCollector)
+                  }
+                },
+                null,
+            )
+          }
           buildLocalClassFakeOverrides(restoredIrFunctions, moduleFragment, pluginContext)
           resolveFakeOverrideSymbols(restoredIrFunctions)
           // Module-scope bodies can carry calls whose callee is an unbound fake override
@@ -701,22 +712,25 @@ internal class InlineBodyStage : AbiGenStage {
           val funStack = ArrayDeque<IrSimpleFunction>()
           moduleFragment.acceptChildren(
               object : IrElementVisitorVoidCompat() {
+                override fun visitSimpleFunction(declaration: IrSimpleFunction) {
+                  if (declaration.body == null && !declaration.hasCompatDefaultValue()) {
+                    return
+                  }
+                  funStack.addLast(declaration)
+                  declaration.acceptChildren(this, null)
+                  funStack.removeLast()
+                }
+
                 override fun visitElement(element: IrElement) {
-                  if (element is IrSimpleFunction) funStack.addLast(element)
-                  if (element is IrCall) {
-                    try {
-                      element.symbol.owner
-                    } catch (_: IllegalStateException) {
-                      funStack
-                          .lastOrNull()
-                          ?.let { firFunctionOf(it)?.body }
-                          ?.let { firBody ->
-                            bindCallee(element, firBody, pluginContext)
-                          }
-                    }
+                  if (element is IrCall && funStack.isNotEmpty() && !element.symbol.isBound) {
+                    funStack
+                        .lastOrNull()
+                        ?.let { firFunctionOf(it)?.body }
+                        ?.let { firBody ->
+                          bindCallee(element, firBody, pluginContext)
+                        }
                   }
                   element.acceptChildren(this, null)
-                  if (element is IrSimpleFunction) funStack.removeLast()
                 }
               },
               null,
@@ -2775,16 +2789,21 @@ inline fun <T> reflectiveOrNull(block: () -> T): T? =
       null
     }
 
+internal class KeptInlineBodyDependencies(
+    val privateFileMembers: Set<IrDeclaration>,
+    val copyCallsWithOmittedArguments: Set<IrSimpleFunction>,
+)
+
 /**
- * The private top-level functions and properties that [keptBodies] (with their parameter defaults)
- * call or read. The backend reaches them through synthetic `access$` accessors that it generates in
- * the file facade, and it moves only the declarations still in their file into the facade, so the
- * IR stripper keeps these, with stub bodies; a private class member needs no such exemption.
+ * Declarations the backend needs to lower kept inline bodies and their parameter defaults. Keep
+ * reached private file members for synthetic accessors, and restore data-class copy defaults only
+ * where an omitted argument requires the backend to emit a default bridge.
  */
-internal fun privateFileMembersReachedFrom(
+internal fun dependenciesOfKeptInlineBodies(
     keptBodies: Collection<IrSimpleFunction>,
-): Set<IrDeclaration> {
+): KeptInlineBodyDependencies {
   val reached: MutableSet<IrDeclaration> = Collections.newSetFromMap(IdentityHashMap())
+  val copyCalls: MutableSet<IrSimpleFunction> = Collections.newSetFromMap(IdentityHashMap())
   fun add(declaration: IrDeclaration?) {
     if (
         declaration is IrDeclarationWithVisibility &&
@@ -2799,12 +2818,23 @@ internal fun privateFileMembersReachedFrom(
         override fun visitElement(element: IrElement) {
           // An unbound owner (a fake override, which 2.4 binds lazily) is never a top-level one.
           when (element) {
-            is IrCall ->
-                runCatching {
-                      element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
-                    }
+            is IrCall -> {
+              val callee = runCatching { element.symbol.owner }.getOrNull()
+              if (callee != null) {
+                runCatching { callee.correspondingPropertySymbol?.owner ?: callee }
                     .getOrNull()
                     ?.let(::add)
+                if (
+                    callee.origin == IrDeclarationOrigin.GENERATED_DATA_CLASS_MEMBER &&
+                        callee.name.asString() == "copy" &&
+                        callee.compatValueParameters.indices.any {
+                          element.getValueArgumentCompat(it) == null
+                        }
+                ) {
+                  copyCalls += callee
+                }
+              }
+            }
             is IrFieldAccessExpression ->
                 runCatching {
                       element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
@@ -2819,5 +2849,5 @@ internal fun privateFileMembersReachedFrom(
     function.body?.accept(visitor, null)
     function.compatValueParameters.forEach { it.defaultValue?.accept(visitor, null) }
   }
-  return reached
+  return KeptInlineBodyDependencies(reached, copyCalls)
 }

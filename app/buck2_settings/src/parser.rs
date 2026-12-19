@@ -53,9 +53,12 @@ pub enum SettingOrigin {
     /// The repository's `.bucksettings.toml`.
     #[display("repository settings file `{_0}`")]
     Repository(AbsPathBuf),
-    /// A `.bucksettings.local.toml`.
-    #[display("local settings file `{_0}`")]
-    Local(AbsPathBuf),
+    /// The user's home `.bucksettings.local.toml`.
+    #[display("home local settings file `{_0}`")]
+    HomeLocal(AbsPathBuf),
+    /// The repository's `.bucksettings.local.toml`.
+    #[display("repository local settings file `{_0}`")]
+    RepoLocal(AbsPathBuf),
     /// The wrapper's rollout cache.
     #[display("rollout cache `{_0}`")]
     Rollout(AbsPathBuf),
@@ -72,7 +75,8 @@ impl SettingOrigin {
         match self {
             Self::Repository(_) => SettingSource::Base,
             Self::Rollout(_) => SettingSource::Rollout,
-            Self::Local(_) => SettingSource::Override(OverrideSource::LocalSettings),
+            Self::HomeLocal(_) => SettingSource::Override(OverrideSource::HomeLocalSettings),
+            Self::RepoLocal(_) => SettingSource::Override(OverrideSource::RepoLocalSettings),
             Self::CommandLine => SettingSource::Override(OverrideSource::CommandLine),
             // Never merged as a layer, so never checked against a policy.
             Self::Buckconfig(_) => SettingSource::Base,
@@ -184,6 +188,32 @@ impl SettingsLayer {
     fn setting_flag(table: toml::Table) -> Self {
         Self::new(SettingOrigin::CommandLine, table)
     }
+
+    /// Validates that every declared setting in this layer is allowed by its override policy.
+    fn validate(&self, sections: &[SectionMetadata]) -> buck2_error::Result<()> {
+        for (section_name, value) in &self.table {
+            let toml::Value::Table(section_table) = value else {
+                continue;
+            };
+            for key_name in section_table.keys() {
+                let key = SettingKeyRef {
+                    section: section_name,
+                    name: key_name,
+                };
+                let Some(metadata) = find_setting_metadata(sections, key) else {
+                    continue;
+                };
+                if !metadata.allows_source(self.provenance.setting_source()) {
+                    return Err(SettingsError::InvalidOverride {
+                        key: format!("{section_name}.{key_name}"),
+                        origin: Arc::clone(&self.provenance),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A node in `MergedSettings`. Either a section or a setting value with provenance.
@@ -232,51 +262,6 @@ impl MergedSettings {
             .into_iter()
             .map(|(key, value)| (key, value.into_value()))
             .collect()
-    }
-
-    fn validate_inner<'a>(
-        &'a self,
-        sections: &[SectionMetadata],
-        path: &mut Vec<&'a str>,
-    ) -> buck2_error::Result<()> {
-        for (name, value) in &self.0 {
-            path.push(name);
-            match value {
-                SourcedValue::Section(section) => {
-                    section.validate_inner(sections, path)?;
-                }
-                SourcedValue::Leaf { provenance, .. } => {
-                    let (name, section) = path.split_last().expect("a setting always has a name");
-                    if section.is_empty() {
-                        path.pop();
-                        continue;
-                    }
-                    let section = section.join(".");
-                    let key = SettingKeyRef {
-                        section: &section,
-                        name,
-                    };
-                    let Some(metadata) = find_setting_metadata(sections, key) else {
-                        path.pop();
-                        continue;
-                    };
-                    if !metadata.allows_source(provenance.setting_source()) {
-                        return Err(SettingsError::InvalidOverride {
-                            key: path.join("."),
-                            origin: Arc::clone(provenance),
-                        }
-                        .into());
-                    }
-                }
-            }
-            path.pop();
-        }
-        Ok(())
-    }
-
-    /// Validates override sources for final merged values, ignoring overridden values.
-    fn validate(&self, sections: &[SectionMetadata]) -> buck2_error::Result<()> {
-        self.validate_inner(sections, &mut Vec::new())
     }
 
     /// The origin of every `section.key` leaf.
@@ -330,31 +315,31 @@ fn parse_layers(
     let mut local_layers = Vec::new();
     let mut local_reports = Vec::new();
     for source in DEFAULT_SETTINGS_SOURCES {
-        let (path, is_base) = match source {
+        let (path, origin, is_base) = match source {
+            SettingsPathSource::RepoRootFile(name) if *name == DOT_BUCKSETTINGS => {
+                let path = repo_root.join(name);
+                let origin = SettingOrigin::Repository(path.clone());
+                (path, origin, true)
+            }
             SettingsPathSource::RepoRootFile(name) => {
                 let path = repo_root.join(name);
-                (path, *name == DOT_BUCKSETTINGS)
+                let origin = SettingOrigin::RepoLocal(path.clone());
+                (path, origin, false)
             }
             SettingsPathSource::HomeFile(name) => {
                 let Some(home_dir) = home_dir else {
                     continue;
                 };
-                (home_dir.join(name), false)
+                let path = home_dir.join(name);
+                let origin = SettingOrigin::HomeLocal(path.clone());
+                (path, origin, false)
             }
         };
         let table = parse_table(&path)?;
-        let (origin, layers, reports) = if is_base {
-            (
-                SettingOrigin::Repository(path),
-                &mut base_layers,
-                &mut base_reports,
-            )
+        let (layers, reports) = if is_base {
+            (&mut base_layers, &mut base_reports)
         } else {
-            (
-                SettingOrigin::Local(path),
-                &mut local_layers,
-                &mut local_reports,
-            )
+            (&mut local_layers, &mut local_reports)
         };
         reports.push(SettingsLayerReport {
             origin: origin.clone(),
@@ -563,14 +548,24 @@ fn merge_layers(layers: Vec<SettingsLayer>) -> MergedSettings {
     merged
 }
 
+fn resolve_with_sections<T: DeserializeOwned>(
+    layers: Vec<SettingsLayer>,
+    sections: &[SectionMetadata],
+) -> buck2_error::Result<(T, BTreeMap<(String, String), Arc<SettingOrigin>>)> {
+    for layer in &layers {
+        layer.validate(sections)?;
+    }
+    let merged = merge_layers(layers);
+    let origins = merged.origins();
+    let data: T = merged.deserialize()?;
+    Ok((data, origins))
+}
+
 fn resolve_layers(
     layers: Vec<SettingsLayer>,
     reports: Vec<SettingsLayerReport>,
 ) -> buck2_error::Result<ResolvedSettings> {
-    let merged = merge_layers(layers);
-    merged.validate(ALL_SECTION_METADATA)?;
-    let origins = merged.origins();
-    let data: BuckSettingsData = merged.deserialize()?;
+    let (data, origins) = resolve_with_sections::<BuckSettingsData>(layers, ALL_SECTION_METADATA)?;
     Ok(ResolvedSettings {
         settings: data.into(),
         layers: reports,
@@ -730,11 +725,19 @@ mod tests {
     const TEST_SETTINGS_METADATA: &[SettingKeyMetadata] = &[
         SettingKeyMetadata::for_test(
             "test_flag",
-            &[OverrideSource::CommandLine, OverrideSource::LocalSettings],
+            &[
+                OverrideSource::CommandLine,
+                OverrideSource::HomeLocalSettings,
+                OverrideSource::RepoLocalSettings,
+            ],
         ),
         SettingKeyMetadata::for_test(
             "test_value",
-            &[OverrideSource::CommandLine, OverrideSource::LocalSettings],
+            &[
+                OverrideSource::CommandLine,
+                OverrideSource::HomeLocalSettings,
+                OverrideSource::RepoLocalSettings,
+            ],
         ),
     ];
 
@@ -742,15 +745,15 @@ mod tests {
         layers: Vec<SettingsLayer>,
         metadata: &'static [SettingKeyMetadata],
     ) -> buck2_error::Result<T> {
-        let merged = merge_layers(layers);
-        merged.validate(&[SectionMetadata {
+        let sections = [SectionMetadata {
             section_name: "test_section",
             section_version: 0,
             scope: SectionScope::Daemon,
             doc: "",
             settings: metadata,
-        }])?;
-        merged.deserialize()
+        }];
+        let (data, _origins) = resolve_with_sections(layers, &sections)?;
+        Ok(data)
     }
 
     fn resolve_from_files_and_args(
@@ -1485,11 +1488,12 @@ mod tests {
                 }
             );
         }
-        assert!(
-            reports.iter().any(|report| {
-                matches!(report.origin, SettingOrigin::Local(_)) && report.applied
-            })
-        );
+        assert!(reports.iter().any(|report| {
+            matches!(report.origin, SettingOrigin::HomeLocal(_)) && report.applied
+        }));
+        assert!(reports.iter().any(|report| {
+            matches!(report.origin, SettingOrigin::RepoLocal(_)) && report.applied
+        }));
         assert_eq!(layers[0].provenance.as_ref(), &repository);
         assert_eq!(layers[0].provenance.setting_source(), SettingSource::Base);
         assert_eq!(
@@ -1502,7 +1506,7 @@ mod tests {
         );
         assert_eq!(
             layers[2].provenance.as_ref(),
-            &SettingOrigin::Local(
+            &SettingOrigin::HomeLocal(
                 home.path()
                     .root()
                     .as_abs_path()
@@ -1511,7 +1515,7 @@ mod tests {
         );
         assert_eq!(
             layers[3].provenance.as_ref(),
-            &SettingOrigin::Local(
+            &SettingOrigin::RepoLocal(
                 repo.path()
                     .root()
                     .as_abs_path()
@@ -1546,14 +1550,14 @@ mod tests {
                     name: "test_value",
                 })
                 .map(SettingOrigin::setting_source),
-            Some(SettingSource::Override(OverrideSource::LocalSettings))
+            Some(SettingSource::Override(OverrideSource::HomeLocalSettings))
         );
         assert_eq!(
             merged.provenance(SettingKeyRef {
                 section: "test_section",
                 name: "test_value",
             }),
-            Some(&SettingOrigin::Local(
+            Some(&SettingOrigin::HomeLocal(
                 home.path()
                     .root()
                     .as_abs_path()
@@ -1566,28 +1570,123 @@ mod tests {
     // Internal-only policy: open source builds skip the override check.
     #[cfg(fbcode_build)]
     #[test]
-    fn test_rejects_disallowed_local_settings_override() {
+    fn test_rejects_disallowed_home_and_repo_local_settings_overrides() {
         let local = ProjectRootTemp::new().unwrap();
         let path = local
             .path()
             .root()
             .as_abs_path()
             .join(".bucksettings.local.toml");
-        let error = resolve_with_metadata::<TestBuckSettingsData>(
+
+        let home_error = resolve_with_metadata::<TestBuckSettingsData>(
             vec![SettingsLayer::new(
-                SettingOrigin::Local(path.clone()),
+                SettingOrigin::HomeLocal(path.clone()),
                 table("[test_section]\ntest_flag = true"),
             )],
             &[TEST_FLAG_METADATA],
         )
         .unwrap_err();
         assert_eq!(
-            error.to_string(),
+            home_error.to_string(),
             format!(
-                "Buck setting `test_section.test_flag` cannot be overridden from local settings file `{}`",
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
                 path.display()
             )
         );
+
+        let repo_error = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::RepoLocal(path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            &[TEST_FLAG_METADATA],
+        )
+        .unwrap_err();
+        assert_eq!(
+            repo_error.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from repository local settings file `{}`",
+                path.display()
+            )
+        );
+    }
+
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
+    #[test]
+    fn test_home_local_and_repo_local_policies_are_independent() -> buck2_error::Result<()> {
+        const HOME_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
+            "test_flag",
+            &[OverrideSource::HomeLocalSettings],
+        )];
+        const REPO_LOCAL_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
+            "test_flag",
+            &[OverrideSource::RepoLocalSettings],
+        )];
+
+        let home = ProjectRootTemp::new()?;
+        let home_path = home
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+        let repo = ProjectRootTemp::new()?;
+        let repo_path = repo
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+
+        let from_home = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::HomeLocal(home_path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            HOME_ONLY,
+        )?;
+        assert_eq!(from_home.test_section.unwrap().test_flag, Some(true));
+
+        let repo_rejected = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::RepoLocal(repo_path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            HOME_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            repo_rejected.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from repository local settings file `{}`",
+                repo_path.display()
+            )
+        );
+
+        let from_repo = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::RepoLocal(repo_path),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            REPO_LOCAL_ONLY,
+        )?;
+        assert_eq!(from_repo.test_section.unwrap().test_flag, Some(true));
+
+        let home_rejected = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::HomeLocal(home_path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            REPO_LOCAL_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            home_rejected.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                home_path.display()
+            )
+        );
+        Ok(())
     }
 
     // Internal-only policy: open source builds skip the override check.
@@ -1633,7 +1732,7 @@ mod tests {
         let resolved = resolve_with_metadata::<TestBuckSettingsData>(
             vec![
                 SettingsLayer::new(
-                    SettingOrigin::Local(
+                    SettingOrigin::HomeLocal(
                         local
                             .path()
                             .root()
@@ -1673,27 +1772,66 @@ mod tests {
         Ok(())
     }
 
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
     #[test]
-    fn test_overridden_disallowed_source_is_ignored() -> buck2_error::Result<()> {
-        let local = ProjectRootTemp::new()?;
-        let shadowed = resolve_with_metadata::<TestBuckSettingsData>(
+    fn test_overridden_disallowed_source_is_rejected() {
+        let home = ProjectRootTemp::new().unwrap();
+        let home_path = home
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+        let error = resolve_with_metadata::<TestBuckSettingsData>(
             vec![
                 SettingsLayer::new(
-                    SettingOrigin::Local(
-                        local
-                            .path()
-                            .root()
-                            .as_abs_path()
-                            .join(".bucksettings.local.toml"),
-                    ),
+                    SettingOrigin::HomeLocal(home_path.clone()),
                     table("[test_section]\ntest_flag = false"),
                 ),
                 SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
             ],
             &[TEST_FLAG_METADATA],
-        )?;
-        assert_eq!(shadowed.test_section.unwrap().test_flag, Some(true));
-        Ok(())
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                home_path.display()
+            )
+        );
+
+        const REPO_LOCAL_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
+            "test_flag",
+            &[OverrideSource::RepoLocalSettings],
+        )];
+        let repo = ProjectRootTemp::new().unwrap();
+        let repo_path = repo
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+        let error = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![
+                SettingsLayer::new(
+                    SettingOrigin::HomeLocal(home_path.clone()),
+                    table("[test_section]\ntest_flag = false"),
+                ),
+                SettingsLayer::new(
+                    SettingOrigin::RepoLocal(repo_path),
+                    table("[test_section]\ntest_flag = true"),
+                ),
+            ],
+            REPO_LOCAL_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                home_path.display()
+            )
+        );
     }
 
     #[test]
