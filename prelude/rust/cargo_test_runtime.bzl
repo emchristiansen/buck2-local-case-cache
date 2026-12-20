@@ -8,6 +8,12 @@
 
 """The single writer of a Rust test's Cargo-style runtime path environment.
 
+Set `rust.test_process_runner = true` in the root .buckconfig to use the
+toolchain's per-test runner and require it for remote tests.
+Without that opt-in, the ordinary test executor runs the binary directly.
+The optional `rust.workspace_manifest` and `rust.default_test_path` labels
+supply a manifest input and default PATH for runner tests.
+
 A target generator supplies only per-crate values, as `rust_test` attributes:
 
 - `cargo_manifest_dir`: the crate root, a project-relative path (default: the
@@ -25,7 +31,7 @@ From these, this module writes the test's runtime entries:
 | `INSTA_UPDATE`              | `no`                     | value |
 | `CARGO_BIN_EXE_<name>`      | the binary's output      | path  |
 
-A test that runs remotely also gets a worker-local `TMPDIR`, `.` (a path), and a
+A remote test using the process runner also gets a worker-local `TMPDIR`, `.` (a path), and a
 `HOME` the runner makes: one private directory per run beneath the account's
 passwd home (`<pw_dir>/.l/XXXXXXXX`), named by `--account-home-dir-env HOME` and
 removed when the run ends. That `HOME` is outside the action, on purpose: a
@@ -82,6 +88,10 @@ from the runtime variable.
 """
 
 load("@prelude//rust:rust_toolchain.bzl", "RustToolchainInfo")
+load("@prelude//utils:buckconfig.bzl", "read_bool")
+
+# Opting in also requires the runner and its declared runtime on remote tests.
+USE_TEST_PROCESS_RUNNER = read_bool("rust", "test_process_runner", default = False, root_cell = True)
 
 # A directory of programs a test may run by name, each an exact store path the
 # declared runtime manifest holds. A toolchain rule provides it; `nix_manifest` is
@@ -136,25 +146,27 @@ def cargo_test_runtime_attrs() -> dict[str, Attr]:
                 toolchain rule as `RuntimeToolsInfo`, bound to the rust
                 toolchain's declared runtime manifest. The test's PATH is then
                 exactly that directory; the directory and the manifest are
-                inputs of the test action. Without it, the prelude sets no PATH.
+                inputs of the test action.
                 It requires the libtest process runner; a test without the
                 runner that names it fails analysis. A runner test that names
-                none, and sets no PATH itself, gets `_default_runtime_tools`.
+                none, and sets no PATH itself, gets `rust.default_test_path`
+                if configured.
             """,
         ),
-        "_workspace_manifest": attrs.source(
-            default = "root//:workspace_manifest",
+        "_workspace_manifest": attrs.option(
+            attrs.source(),
+            default = read_root_config("rust", "workspace_manifest", None),
             doc = """
-                The repository's root manifest, an input of every runner test at
+                If configured, the repository's root manifest is an input of every runner test at
                 its project path, so a test that finds the workspace root by its
                 `Cargo.toml` (as METACORTEX_WORKSPACE_ROOT = "." expects) finds it
                 on a worker too. The target must give the source file itself
                 (`export_file` with `mode = "reference"`).
             """,
         ),
-        "_default_runtime_tools": attrs.dep(
-            providers = [RuntimeToolsInfo],
-            default = "toolchains//:default_test_path",
+        "_default_runtime_tools": attrs.option(
+            attrs.dep(providers = [RuntimeToolsInfo]),
+            default = read_root_config("rust", "default_test_path", None),
             doc = """
                 The tools directory a runner test gets on PATH when it names no
                 `runtime_tools` and sets no PATH in `env` or `run_env`: the
@@ -237,13 +249,13 @@ def cargo_bin_exe_compile_env(ctx: AnalysisContext) -> dict[str, cmd_args]:
         if len(outputs) != 1:
             fail("{}: cargo_bin_exes[{}] must have exactly one default output".format(ctx.label, repr(name)))
         env[CARGO_BIN_EXE_PREFIX + name] = cmd_args(outputs[0], ignore_artifacts = True)
-    if _runner_applies(ctx):
+    if test_process_runner_applies(ctx):
         env[CARGO_TARGET_TMPDIR] = cmd_args(CARGO_TARGET_TMPDIR_PATH)
     return env
 
-def _runner_applies(ctx: AnalysisContext) -> bool:
+def test_process_runner_applies(ctx: AnalysisContext) -> bool:
     """Whether `ctx` is a libtest test that runs under the toolchain's per-test runner."""
-    if not getattr(ctx.attrs, "framework", False):
+    if not USE_TEST_PROCESS_RUNNER or not getattr(ctx.attrs, "framework", False):
         return False
     toolchain = getattr(ctx.attrs, "_rust_toolchain", None)
     return toolchain != None and toolchain[RustToolchainInfo].test_process_runner != None
@@ -272,8 +284,8 @@ def _runtime_tools_dir(ctx: AnalysisContext, tools: Dependency, nix_manifest: Ar
 def cargo_test_runtime(ctx: AnalysisContext, runner_applies: bool, remote: bool, nix_manifest: Artifact | None = None, compile_srcs: Artifact | None = None) -> (dict[str, typing.Any], list[typing.Any]):
     """The test's runtime entries and the runner options naming its path entries.
 
-    `remote` says the test may run on a worker; the caller has already
-    required the runner for such a test. `compile_srcs` is the sources
+    `remote` says the runner may run on a worker.
+    `compile_srcs` is the sources
     directory the test binary was compiled from; it becomes an input of the
     test action. Fails when another writer already declares one of the entries.
     """
@@ -336,7 +348,9 @@ def cargo_test_runtime(ctx: AnalysisContext, runner_applies: bool, remote: bool,
     } | _FIXED_VALUES | bins | {name: "." for name in remote_paths}
     if tool_paths:
         env["PATH"] = _runtime_tools_dir(ctx, tools, nix_manifest)
-    runner_args = [_source_inputs(ctx, compile_srcs), cmd_args(hidden = [ctx.attrs._workspace_manifest])]
+    runner_args = [_source_inputs(ctx, compile_srcs)]
+    if ctx.attrs._workspace_manifest != None:
+        runner_args.append(cmd_args(hidden = [ctx.attrs._workspace_manifest]))
     for name in sorted(_FIXED_PATHS + bins.keys() + remote_paths + tool_paths):
         runner_args.extend([PROJECT_RELATIVE_ENV, name])
     runner_args.extend([PROJECT_RELATIVE_DIR, CARGO_TARGET_TMPDIR_PATH])
