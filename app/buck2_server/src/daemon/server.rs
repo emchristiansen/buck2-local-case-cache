@@ -121,6 +121,7 @@ use parking_lot::Mutex;
 use rand::Rng as _;
 use rand::SeedableRng;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -174,11 +175,41 @@ static SHUTDOWN_WATCHDOG_GRACE: Duration = Duration::from_secs(1);
 static DEFAULT_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(4 * 86400);
 static CLEAN_STALE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-#[derive(Clone)]
+enum CommandState {
+    Idle(tokio::time::Instant),
+    Running(usize),
+    Expired,
+}
+
+struct CommandGuard(Arc<DaemonInactivityConfig>);
+
+impl CommandGuard {
+    // A streaming RPC returns before its command completes.
+    fn hold_until_closed(self, response: Response<ResponseStream>) -> Response<ResponseStream> {
+        response.map(|stream| Box::pin(DropTogether::new(stream, self)) as ResponseStream)
+    }
+}
+
+impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.commands.lock();
+        let CommandState::Running(count) = &mut *state else {
+            unreachable!("a command guard holds the daemon open");
+        };
+        *count -= 1;
+        if *count == 0 {
+            *state = CommandState::Idle(tokio::time::Instant::now());
+            self.0.changed.notify_one();
+        }
+    }
+}
+
 struct DaemonInactivityConfig {
+    commands: Mutex<CommandState>,
+    changed: Notify,
     initial_timeout: Duration,
     standard_timeout: Duration,
-    use_standard_timeout: Arc<AtomicBool>,
+    use_standard_timeout: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -191,7 +222,7 @@ impl DaemonInactivityConfig {
     fn try_new(
         daemon_idle_timeout_s: Option<u64>,
         started_for_clean_stale: bool,
-    ) -> buck2_error::Result<Self> {
+    ) -> buck2_error::Result<Arc<Self>> {
         let mut standard_timeout = daemon_idle_timeout_s
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_INACTIVITY_TIMEOUT);
@@ -203,15 +234,33 @@ impl DaemonInactivityConfig {
             standard_timeout = Duration::from_secs(1);
         }
 
-        Ok(Self {
+        Ok(Arc::new(Self {
+            commands: Mutex::new(CommandState::Idle(tokio::time::Instant::now())),
+            changed: Notify::new(),
             initial_timeout: if started_for_clean_stale {
                 CLEAN_STALE_INACTIVITY_TIMEOUT.min(standard_timeout)
             } else {
                 standard_timeout
             },
             standard_timeout,
-            use_standard_timeout: Arc::new(AtomicBool::new(!started_for_clean_stale)),
-        })
+            use_standard_timeout: AtomicBool::new(!started_for_clean_stale),
+        }))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_command(self: &Arc<Self>) -> Result<CommandGuard, Status> {
+        let mut state = self.commands.lock();
+        match &mut *state {
+            CommandState::Expired => {
+                return Err(Status::failed_precondition("daemon is shutting down"));
+            }
+            CommandState::Running(count) => *count += 1,
+            CommandState::Idle(_) => {
+                *state = CommandState::Running(1);
+                self.changed.notify_one();
+            }
+        }
+        Ok(CommandGuard(self.clone()))
     }
 
     fn note_activity(&self, activity: DaemonActivity) {
@@ -443,9 +492,7 @@ pub(crate) struct BuckdServerData {
     #[allocative(skip)]
     cert_state: CertState,
     #[allocative(skip)]
-    inactivity_config: DaemonInactivityConfig,
-    #[allocative(skip)]
-    command_channel: UnboundedSender<()>,
+    inactivity_config: Arc<DaemonInactivityConfig>,
     #[allocative(skip)]
     log_reload_handle: Arc<dyn LogConfigurationReloadHandle>,
     #[allocative(skip)]
@@ -803,7 +850,6 @@ impl BuckdServer {
 
         let (shutdown_channel, shutdown_receiver): (UnboundedSender<tokio::time::Instant>, _) =
             mpsc::unbounded();
-        let (command_channel, command_receiver): (UnboundedSender<()>, _) = mpsc::unbounded();
 
         let final_artifact_materialization =
             FinalArtifactMaterialization::try_new_from_config_value(
@@ -895,17 +941,12 @@ impl BuckdServer {
             daemon_state: daemon_state.clone(),
             cert_state,
             inactivity_config: inactivity_config.clone(),
-            command_channel,
             log_reload_handle,
             rt,
         }));
 
-        let (shutdown, shutdown_deadline) = server_shutdown_signal(
-            command_receiver,
-            shutdown_receiver,
-            inactivity_config,
-            in_process,
-        );
+        let (shutdown, shutdown_deadline) =
+            server_shutdown_signal(shutdown_receiver, inactivity_config, in_process);
         let server = buck2_grpc::server_builder()
             .layer(InterceptorLayer::new(BuckCheckAuthTokenInterceptor {
                 auth_token,
@@ -995,7 +1036,6 @@ impl BuckdServer {
         }?;
 
         let init_request = Request::new(init_request);
-        let activity_sender = self.0.command_channel.clone();
         self.run_streaming(
             init_request,
             opts,
@@ -1007,7 +1047,7 @@ impl BuckdServer {
                     init_req
                         .client_context()
                         .expect("already checked for a valid context"),
-                    StreamingRequestHandler::new(req, activity_sender.clone()),
+                    StreamingRequestHandler::new(req),
                 )
             },
         )
@@ -1377,7 +1417,10 @@ impl BuckdServer {
         Res: Into<command_result::Result> + Send + 'static,
         PartialRes: Into<partial_result::PartialResult> + Send + 'static,
     {
-        self.note_command_activity(opts.daemon_activity());
+        let activity = self.0.inactivity_config.start_command()?;
+        self.0
+            .inactivity_config
+            .note_activity(opts.daemon_activity());
 
         let command = Box::new(StreamingCommand {
             req: req.into_inner(),
@@ -1391,12 +1434,12 @@ impl BuckdServer {
             .run_streaming_erased(command, &mut observed_command)
             .await
         {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => Ok(activity.hold_until_closed(resp)),
             Err(e) => {
                 let e = error_before_stream(self.0.cert_state.dupe(), e).await;
                 // The error is the result of a command that was observed to start.
                 observed_command.end(&error_to_command_result(e.dupe()));
-                Ok(error_to_response_stream(e))
+                Ok(activity.hold_until_closed(error_to_response_stream(e)))
             }
         }
     }
@@ -1413,6 +1456,7 @@ impl BuckdServer {
         func: F,
     ) -> Result<Response<CommandResult>, Status> {
         opts.pre_run(self)?;
+        let _activity = self.0.inactivity_config.start_command()?;
 
         let req = req.into_inner();
         let result = func(req).await;
@@ -1429,11 +1473,6 @@ impl BuckdServer {
         } else {
             Ok(())
         }
-    }
-
-    fn note_command_activity(&self, activity: DaemonActivity) {
-        self.0.inactivity_config.note_activity(activity);
-        let _ = self.0.command_channel.unbounded_send(());
     }
 }
 
@@ -2254,6 +2293,7 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableHeapDumpRequest>,
     ) -> Result<Response<UnstableHeapDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
 
         memory::write_heap_to_file(&req.destination_path)
@@ -2283,6 +2323,7 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableRecentAllocDumpRequest>,
     ) -> Result<Response<UnstableRecentAllocDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
 
         // Producing the dump and streaming it to disk are blocking; run them off
@@ -2311,6 +2352,7 @@ impl DaemonApi for BuckdServer {
         _req: Request<UnstableFlushPgoProfileRequest>,
     ) -> Result<Response<UnstableFlushPgoProfileResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
         let pgo_active = buck2_util::pgo::flush_pgo_profile();
         Ok(Response::new(UnstableFlushPgoProfileResponse {
             pgo_active,
@@ -2322,6 +2364,7 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableAllocatorStatsRequest>,
     ) -> Result<Response<UnstableAllocatorStatsResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
 
         let req = req.into_inner();
         let response = if req.purge {
@@ -2344,6 +2387,7 @@ impl DaemonApi for BuckdServer {
         _req: Request<UnstableListTenantsRequest>,
     ) -> Result<Response<UnstableListTenantsResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
         let tenants = self
             .0
             .daemon_state
@@ -2366,6 +2410,7 @@ impl DaemonApi for BuckdServer {
         req: Request<buck2_cli_proto::UnstableRegisterTenantRequest>,
     ) -> Result<Response<buck2_cli_proto::UnstableRegisterTenantResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
         let context = req
             .context
@@ -2422,6 +2467,7 @@ impl DaemonApi for BuckdServer {
         if req.expected_generation.is_none() {
             self.check_if_accepting_requests()?;
         }
+        let _activity = self.0.inactivity_config.start_command()?;
         let timeout = req.eviction_timeout_ms.map(Duration::from_millis);
         let context = req
             .context
@@ -2478,6 +2524,7 @@ impl DaemonApi for BuckdServer {
         req: Request<EvictProjectTenantsRequest>,
     ) -> Result<Response<EvictProjectTenantsResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
         let context = req
             .context
@@ -2508,6 +2555,7 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableDiceDumpRequest>,
     ) -> Result<Response<UnstableDiceDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
+        let _activity = self.0.inactivity_config.start_command()?;
 
         let inner = req.into_inner();
         let res: buck2_error::Result<_> = try {
@@ -2543,7 +2591,10 @@ impl DaemonApi for BuckdServer {
         req: Request<AllocativeRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.check_if_accepting_requests()?;
-        self.note_command_activity(DaemonActivity::Other);
+        let activity = self.0.inactivity_config.start_command()?;
+        self.0
+            .inactivity_config
+            .note_activity(DaemonActivity::Other);
 
         let res: buck2_error::Result<_> = try {
             let client_ctx = req.get_ref().client_context()?;
@@ -2586,7 +2637,7 @@ impl DaemonApi for BuckdServer {
 
         let (event_source, dispatcher, active_command, tenant) = match res {
             Ok(v) => v,
-            Err(e) => return Ok(error_to_response_stream(e)),
+            Err(e) => return Ok(activity.hold_until_closed(error_to_response_stream(e))),
         };
 
         let ActiveCommand {
@@ -2598,7 +2649,7 @@ impl DaemonApi for BuckdServer {
         let this = self.0.dupe();
         let req = req.into_inner();
         let cancellation = tenant.cancellation.clone();
-        Ok(streaming(
+        Ok(activity.hold_until_closed(streaming(
             event_source,
             state,
             ObservedCommand::default(),
@@ -2624,7 +2675,7 @@ impl DaemonApi for BuckdServer {
                 .boxed()
             },
             &self.0.rt,
-        ))
+        )))
     }
 
     type Profile2Stream = ResponseStream;
@@ -2774,6 +2825,7 @@ impl DaemonApi for BuckdServer {
     ) -> Result<Response<SetLogFilterResponse>, Status> {
         let req = req.into_inner();
 
+        let _activity = self.0.inactivity_config.start_command()?;
         if req.daemon {
             self.0
                 .log_reload_handle
@@ -2947,9 +2999,8 @@ where
 }
 
 fn server_shutdown_signal(
-    command_receiver: UnboundedReceiver<()>,
     mut shutdown_receiver: UnboundedReceiver<tokio::time::Instant>,
-    inactivity_config: DaemonInactivityConfig,
+    inactivity_config: Arc<DaemonInactivityConfig>,
     in_process: bool,
 ) -> (
     impl Future<Output = ()>,
@@ -2958,7 +3009,7 @@ fn server_shutdown_signal(
     let (shutdown_deadline_sender, shutdown_deadline_receiver) = oneshot::channel();
 
     let shutdown = async move {
-        let timeout = inactivity_timeout(command_receiver, inactivity_config);
+        let timeout = inactivity_timeout(inactivity_config);
         let shutdown = shutdown_receiver.next();
 
         futures::pin_mut!(shutdown);
@@ -2966,9 +3017,7 @@ fn server_shutdown_signal(
 
         let shutdown_deadline = match futures::future::select(timeout, shutdown).await {
             futures::future::Either::Left((idle, _)) => {
-                if let Some(idle) = idle {
-                    crate::active_commands::broadcast_shutdown(&idle);
-                }
+                crate::active_commands::broadcast_shutdown(&idle);
                 tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT
             }
             futures::future::Either::Right((shutdown_deadline, _)) => shutdown_deadline
@@ -2986,12 +3035,8 @@ fn server_shutdown_signal(
 
 /// Guarantee that a daemon which has announced its shutdown actually exits.
 ///
-/// The graceful path waits for in-flight gRPC connections to drain, and a long lived streaming
-/// command such as `buck2 lsp` holds one open for as long as its client lives - the inactivity
-/// timer is only reset when a command *starts*, so it can fire underneath one. While the daemon
-/// waits, its listener still accepts connections that are never answered, which is worse for
-/// clients than being dead: a refused connection costs them milliseconds, an unanswered one costs
-/// them their whole startup budget.
+/// Long-lived streams can hold a connection open during explicit shutdown.
+/// Bound the drain so clients do not connect to a listener that no longer answers.
 ///
 /// Runs on its own thread, so neither the drain nor a runtime that has stopped making progress
 /// can starve it.
@@ -3027,29 +3072,43 @@ fn spawn_shutdown_watchdog(in_process: bool, deadline: tokio::time::Instant) {
     .expect("Failed to spawn shutdown watchdog thread");
 }
 
-/// The shutdown to report to commands still running once no command has arrived for the
-/// inactivity timeout, or `None` once commands can no longer arrive.
-async fn inactivity_timeout(
-    mut command_receiver: UnboundedReceiver<()>,
-    inactivity_config: DaemonInactivityConfig,
-) -> Option<buck2_data::DaemonShutdown> {
+/// Command admission and idle expiry take the same lock so only one can win at the deadline.
+async fn inactivity_timeout(config: Arc<DaemonInactivityConfig>) -> buck2_data::DaemonShutdown {
+    // Startup ends when the server starts polling for shutdown.
+    let started = tokio::time::Instant::now();
     let duration = loop {
-        let duration = inactivity_config.current_timeout();
-        match timeout(duration, command_receiver.next()).await {
-            Ok(Some(())) => {}        // A command arrived; restart the timer.
-            Ok(None) => return None,  // Channel closed; exit without logging.
-            Err(_) => break duration, // Timeout expired; break with the duration that fired.
+        let remaining = {
+            let mut state = config.commands.lock();
+            match *state {
+                CommandState::Running(_) => None,
+                CommandState::Idle(since) => {
+                    let duration = config.current_timeout();
+                    let elapsed = since.max(started).elapsed();
+                    if elapsed >= duration {
+                        *state = CommandState::Expired;
+                        break duration;
+                    }
+                    Some(duration - elapsed)
+                }
+                CommandState::Expired => unreachable!("only one inactivity timer runs"),
+            }
+        };
+        match remaining {
+            Some(remaining) => {
+                let _ = timeout(remaining, config.changed.notified()).await;
+            }
+            None => config.changed.notified().await,
         }
     };
 
     let reason = format!("inactivity timeout elapsed ({duration:?})");
     eprintln!("{reason}, shutting down server");
-    Some(buck2_data::DaemonShutdown {
+    buck2_data::DaemonShutdown {
         reason,
         callers: Vec::new(),
         error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
         restart_error: None,
-    })
+    }
 }
 
 // Unix only: Windows refuses to delete an executable that is running.
@@ -3588,12 +3647,11 @@ mod tests {
         let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
-        let (_cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
         let (_shutdown_tx, shutdown_rx) = mpsc::unbounded::<tokio::time::Instant>();
         let inactivity_config = DaemonInactivityConfig::try_new(Some(2), false)
             .expect("test inactivity config should be valid");
         let (shutdown_future, shutdown_deadline) =
-            server_shutdown_signal(cmd_rx, shutdown_rx, inactivity_config, IN_PROCESS);
+            server_shutdown_signal(shutdown_rx, inactivity_config, IN_PROCESS);
         futures::pin_mut!(shutdown_future);
 
         let result = tokio::time::timeout(Duration::from_secs(1), &mut shutdown_future).await;
@@ -3611,12 +3669,11 @@ mod tests {
     async fn test_server_shutdown_default_idle_timeout() {
         tokio::time::pause();
 
-        let (_cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
         let (_shutdown_tx, shutdown_rx) = mpsc::unbounded::<tokio::time::Instant>();
         let inactivity_config = DaemonInactivityConfig::try_new(None, false)
             .expect("test inactivity config should be valid");
         let (shutdown_future, _) =
-            server_shutdown_signal(cmd_rx, shutdown_rx, inactivity_config, IN_PROCESS);
+            server_shutdown_signal(shutdown_rx, inactivity_config, IN_PROCESS);
         futures::pin_mut!(shutdown_future);
 
         let result = tokio::time::timeout(Duration::from_secs(3600), &mut shutdown_future).await;
@@ -3629,16 +3686,23 @@ mod tests {
         let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
         let (_shutdown_tx, shutdown_rx) = mpsc::unbounded::<tokio::time::Instant>();
         let inactivity_config = DaemonInactivityConfig::try_new(Some(3), false)
             .expect("test inactivity config should be valid");
         let (shutdown_future, _) =
-            server_shutdown_signal(cmd_rx, shutdown_rx, inactivity_config, IN_PROCESS);
+            server_shutdown_signal(shutdown_rx, inactivity_config.clone(), IN_PROCESS);
         futures::pin_mut!(shutdown_future);
 
-        tokio::time::advance(Duration::from_secs(2)).await;
-        cmd_tx.unbounded_send(()).unwrap();
+        let first = inactivity_config.start_command().unwrap();
+        let second = inactivity_config.start_command().unwrap();
+        drop(first);
+        // Paused time lets the second command outlive the entire idle interval.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), &mut shutdown_future)
+                .await
+                .is_err()
+        );
+        drop(second);
 
         let result = tokio::time::timeout(Duration::from_secs(2), &mut shutdown_future).await;
         assert!(result.is_err(), "timer should have been reset by command");
@@ -3648,6 +3712,7 @@ mod tests {
             result.is_ok(),
             "should shut down after idle timeout post-reset"
         );
+        assert!(inactivity_config.start_command().is_err());
     }
 
     #[test]
@@ -3680,12 +3745,11 @@ mod tests {
     async fn test_clean_stale_daemon_promotion_resets_to_standard_timeout() {
         tokio::time::pause();
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
         let (_shutdown_tx, shutdown_rx) = mpsc::unbounded::<tokio::time::Instant>();
         let inactivity_config = DaemonInactivityConfig::try_new(None, true)
             .expect("test inactivity config should be valid");
         let (shutdown_future, _) =
-            server_shutdown_signal(cmd_rx, shutdown_rx, inactivity_config.clone(), IN_PROCESS);
+            server_shutdown_signal(shutdown_rx, inactivity_config.clone(), IN_PROCESS);
         futures::pin_mut!(shutdown_future);
 
         let result = tokio::time::timeout(
@@ -3696,7 +3760,7 @@ mod tests {
         assert!(result.is_err(), "should not shut down before short timeout");
 
         inactivity_config.note_activity(DaemonActivity::Other);
-        cmd_tx.unbounded_send(()).unwrap();
+        drop(inactivity_config.start_command().unwrap());
 
         let result = tokio::time::timeout(Duration::from_secs(2), &mut shutdown_future).await;
         assert!(result.is_err(), "promotion should install standard timeout");
@@ -3706,12 +3770,12 @@ mod tests {
     async fn test_server_shutdown_preserves_deadline() {
         tokio::time::pause();
 
-        let (_cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
         let (shutdown_tx, shutdown_rx) = mpsc::unbounded();
         let inactivity_config = DaemonInactivityConfig::try_new(None, false)
             .expect("test inactivity config should be valid");
+        let _command = inactivity_config.start_command().unwrap();
         let (shutdown_future, shutdown_deadline) =
-            server_shutdown_signal(cmd_rx, shutdown_rx, inactivity_config, IN_PROCESS);
+            server_shutdown_signal(shutdown_rx, inactivity_config, IN_PROCESS);
         let expected_deadline = tokio::time::Instant::now() + Duration::from_secs(7);
 
         shutdown_tx.unbounded_send(expected_deadline).unwrap();
