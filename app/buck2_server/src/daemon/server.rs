@@ -1828,6 +1828,32 @@ fn restart_response(
     Ok(Response::new(RestartResponse {}))
 }
 
+async fn recent_alloc_dump_response(
+    inactivity: &Arc<DaemonInactivityConfig>,
+    write: impl FnOnce() -> buck2_error::Result<()> + Send + 'static,
+) -> Result<Response<UnstableRecentAllocDumpResponse>, Status> {
+    // Cancelling the RPC detaches a running blocking write.
+    // Both the writer and the response handler must finish before the daemon can idle.
+    let activity = Arc::new(inactivity.start_command()?);
+    let writer = activity.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = writer;
+        write()
+    })
+    .await
+    .map_err(|e| Status::internal(format!("recent alloc dump task failed: {e}")))?
+    .map_err(|e| {
+        // Input errors mean profiling or the recent-allocation ring is unavailable.
+        let msg = format!("failed to dump recent allocations: {e:#}");
+        if e.has_tag(buck2_error::ErrorTag::Input) {
+            Status::failed_precondition(msg)
+        } else {
+            Status::internal(msg)
+        }
+    })?;
+    Ok(Response::new(UnstableRecentAllocDumpResponse {}))
+}
+
 #[async_trait]
 impl DaemonApi for BuckdServer {
     async fn restart(
@@ -2359,28 +2385,11 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableRecentAllocDumpRequest>,
     ) -> Result<Response<UnstableRecentAllocDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
-
-        // Producing the dump and streaming it to disk are blocking; run them off
-        // the async runtime so a large dump can't stall the daemon.
-        tokio::task::spawn_blocking(move || {
+        recent_alloc_dump_response(&self.0.inactivity_config, move || {
             memory::write_recent_alloc_to_file(&req.destination_path)
         })
         .await
-        .map_err(|e| Status::internal(format!("recent alloc dump task failed: {e}")))?
-        .map_err(|e| {
-            // `Input`-tagged errors are unmet preconditions (jemalloc isn't the
-            // allocator, or profiling / the recent-alloc ring isn't enabled);
-            // anything else (mallctl or file-IO failure) is an internal error.
-            let msg = format!("failed to dump recent allocations: {e:#}");
-            if e.has_tag(buck2_error::ErrorTag::Input) {
-                Status::failed_precondition(msg)
-            } else {
-                Status::internal(msg)
-            }
-        })?;
-        Ok(Response::new(UnstableRecentAllocDumpResponse {}))
     }
 
     async fn unstable_flush_pgo_profile(
@@ -3679,6 +3688,32 @@ mod tests {
             Some(command.cancelled_message().as_str()),
             error_report(&results[0]).message.lines().next()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cancelled_alloc_dump_stays_active_until_writer_finishes() {
+        let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
+        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+        let (started, writing) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let mut rpc = Box::pin(recent_alloc_dump_response(&config, move || {
+            started.send(()).unwrap();
+            blocked.blocking_recv().unwrap();
+            Ok(())
+        }));
+        assert!(futures::poll!(&mut rpc).is_pending());
+        writing.await.unwrap();
+        assert!(futures::poll!(&mut expiry).is_pending());
+        drop(rpc);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+
+        let released = tokio::time::Instant::now();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(120), expiry)
+            .await
+            .expect("the writer must release the daemon");
+        assert_eq!(released.elapsed(), Duration::from_secs(60));
     }
 
     #[tokio::test(start_paused = true)]
