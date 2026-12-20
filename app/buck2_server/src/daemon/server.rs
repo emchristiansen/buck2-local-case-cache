@@ -263,6 +263,24 @@ impl DaemonInactivityConfig {
         Ok(CommandGuard(self.clone()))
     }
 
+    async fn start_bidirectional(
+        self: &Arc<Self>,
+        first: impl Future<Output = Result<Option<StreamingRequest>, Status>>,
+    ) -> Result<(CommandGuard, Request<StreamingRequest>), Status> {
+        // The client can take longer than the idle interval to send its context.
+        let activity = self.start_command()?;
+        match first.await? {
+            Some(
+                m @ StreamingRequest {
+                    request: Some(buck2_cli_proto::streaming_request::Request::Context(_)),
+                },
+            ) => Ok((activity, Request::new(m))),
+            _ => Err(Status::failed_precondition(
+                "no client context message was received",
+            )),
+        }
+    }
+
     fn note_activity(&self, activity: DaemonActivity) {
         if let DaemonActivity::Other = activity {
             self.use_standard_timeout.store(true, Ordering::Release);
@@ -1024,19 +1042,13 @@ impl BuckdServer {
         PartialRes: Into<partial_result::PartialResult> + Send + 'static,
     {
         let mut req = req.into_inner();
-        let init_request = match req.message().await? {
-            Some(
-                m @ StreamingRequest {
-                    request: Some(buck2_cli_proto::streaming_request::Request::Context(_)),
-                },
-            ) => Ok(m),
-            _ => Err(Status::failed_precondition(
-                "no client context message was received",
-            )),
-        }?;
-
-        let init_request = Request::new(init_request);
+        let (activity, init_request) = self
+            .0
+            .inactivity_config
+            .start_bidirectional(req.message())
+            .await?;
         self.run_streaming(
+            activity,
             init_request,
             opts,
             move |ctx, partial_result_dispatcher, init_req| {
@@ -1401,6 +1413,7 @@ impl BuckdServer {
     /// invoked function has the ability to stream events to the caller.
     async fn run_streaming<Req, Res, PartialRes, F>(
         &self,
+        activity: CommandGuard,
         req: Request<Req>,
         opts: impl StreamingCommandOptions<Req>,
         func: F,
@@ -1417,7 +1430,6 @@ impl BuckdServer {
         Res: Into<command_result::Result> + Send + 'static,
         PartialRes: Into<partial_result::PartialResult> + Send + 'static,
     {
-        let activity = self.0.inactivity_config.start_command()?;
         self.0
             .inactivity_config
             .note_activity(opts.daemon_activity());
@@ -2027,6 +2039,7 @@ impl DaemonApi for BuckdServer {
         req: Request<HydrationRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             HydrationCommandOptions,
             |context, partial_result_dispatcher, req| {
@@ -2042,6 +2055,7 @@ impl DaemonApi for BuckdServer {
         req: Request<FileStatusRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             NonPagingCommandOptions,
             |context, partial_result_dispatcher, req| {
@@ -2054,6 +2068,7 @@ impl DaemonApi for BuckdServer {
     type BuildStream = ResponseStream;
     async fn build(&self, req: Request<BuildRequest>) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2071,6 +2086,7 @@ impl DaemonApi for BuckdServer {
     type BxlStream = ResponseStream;
     async fn bxl(&self, req: Request<BxlRequest>) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2088,6 +2104,7 @@ impl DaemonApi for BuckdServer {
     type TestStream = ResponseStream;
     async fn test(&self, req: Request<TestRequest>) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2103,6 +2120,7 @@ impl DaemonApi for BuckdServer {
         req: Request<AqueryRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2123,6 +2141,7 @@ impl DaemonApi for BuckdServer {
         req: Request<UqueryRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2144,6 +2163,7 @@ impl DaemonApi for BuckdServer {
     ) -> Result<Response<ResponseStream>, Status> {
         let profile_mode = req.get_ref().profile_mode;
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             QueryCommandOptions { profile_mode },
             |ctx, partial_result_dispatcher, req| {
@@ -2164,6 +2184,7 @@ impl DaemonApi for BuckdServer {
         req: Request<TargetsRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2184,6 +2205,7 @@ impl DaemonApi for BuckdServer {
         req: Request<ConfiguredTargetsRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2204,6 +2226,7 @@ impl DaemonApi for BuckdServer {
         req: Request<TargetsRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2224,6 +2247,7 @@ impl DaemonApi for BuckdServer {
         req: Request<GenericRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2244,6 +2268,7 @@ impl DaemonApi for BuckdServer {
         req: Request<GenericRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2264,6 +2289,7 @@ impl DaemonApi for BuckdServer {
         req: Request<InstallRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2698,6 +2724,7 @@ impl DaemonApi for BuckdServer {
         }
 
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             ProfileCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2725,6 +2752,7 @@ impl DaemonApi for BuckdServer {
         req: Request<NewGenericRequestMessage>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |context, partial: PartialResultDispatcher<NoPartialResult>, req| {
@@ -2740,6 +2768,7 @@ impl DaemonApi for BuckdServer {
         req: Request<CleanStaleRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             CleanStaleCommandOptions,
             |context, partial_result_dispatcher: PartialResultDispatcher<NoPartialResult>, req| {
@@ -2855,6 +2884,7 @@ impl DaemonApi for BuckdServer {
         req: Request<TraceIoRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
+            self.0.inactivity_config.start_command()?,
             req,
             NonPagingCommandOptions,
             |context, _: PartialResultDispatcher<NoPartialResult>, req| {
@@ -3639,6 +3669,66 @@ mod tests {
             Some(command.cancelled_message().as_str()),
             error_report(&results[0]).message.lines().next()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_bidirectional_delayed_context_keeps_daemon_alive_through_response() {
+        let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
+        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+        let previous = config.start_command().unwrap();
+        let (send, receive) = oneshot::channel();
+        let mut request =
+            Box::pin(config.start_bidirectional(async { Ok(receive.await.unwrap()) }));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(previous);
+        assert!(futures::poll!(&mut expiry).is_pending());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+
+        send.send(Some(StreamingRequest {
+            request: Some(buck2_cli_proto::streaming_request::Request::Context(
+                Default::default(),
+            )),
+        }))
+        .unwrap();
+        let (guard, context) = request.await.unwrap();
+        assert!(context.get_ref().client_context().is_ok());
+        let stream: ResponseStream = Box::pin(stream::iter([Ok(MultiCommandProgress::default())]));
+        let mut response = guard.hold_until_closed(Response::new(stream)).into_inner();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+        response.next().await.unwrap().unwrap();
+        assert!(response.next().await.is_none());
+        drop(response);
+        assert_full_idle_interval(expiry).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_bidirectional_disconnect_before_context_releases_command() {
+        let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
+        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+        let (send, receive) = oneshot::channel();
+        let mut request = Box::pin(config.start_bidirectional(async { Ok(receive.await.ok()) }));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(futures::poll!(&mut expiry).is_pending());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+        drop(send);
+        assert_eq!(
+            request.await.err().unwrap().code(),
+            Code::FailedPrecondition
+        );
+        assert_full_idle_interval(expiry).await;
+    }
+
+    async fn assert_full_idle_interval(
+        mut expiry: impl Future<Output = buck2_data::DaemonShutdown> + Unpin,
+    ) {
+        assert!(futures::poll!(&mut expiry).is_pending());
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut expiry).is_ready());
     }
 
     #[tokio::test]
