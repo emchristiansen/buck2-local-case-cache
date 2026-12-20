@@ -130,8 +130,11 @@ use tonic::Code;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::body::Body;
 use tonic::service::Interceptor;
-use tonic::service::InterceptorLayer;
+use tonic::service::Routes;
+use tonic::service::interceptor::InterceptedService;
+use tower::Service;
 
 use crate::active_commands::ActiveCommand;
 use crate::active_commands::ActiveCommandStateWriter;
@@ -181,23 +184,99 @@ enum CommandState {
     Expired,
 }
 
-struct CommandGuard(Arc<DaemonInactivityConfig>);
+/// Authentication runs before admission, and admission runs before Tonic decodes the request.
+#[derive(Clone)]
+struct RpcLayer {
+    auth_token: String,
+    inactivity: Arc<DaemonInactivityConfig>,
+}
 
-impl CommandGuard {
-    fn hold_until_closed(self, response: Response<ResponseStream>) -> Response<ResponseStream> {
-        response.map(|mut stream| {
-            // Dropping the stream on disconnect also releases the guard.
-            let mut guard = Some(self);
-            Box::pin(stream::poll_fn(move |cx| {
-                let next = stream.as_mut().poll_next(cx);
-                if matches!(next, Poll::Ready(None | Some(Err(_)))) {
-                    guard.take();
-                }
-                next
-            })) as ResponseStream
-        })
+impl tower::Layer<Routes> for RpcLayer {
+    type Service = InterceptedService<RpcService, BuckCheckAuthTokenInterceptor>;
+
+    fn layer(&self, routes: Routes) -> Self::Service {
+        InterceptedService::new(
+            RpcService {
+                routes,
+                inactivity: self.inactivity.clone(),
+            },
+            BuckCheckAuthTokenInterceptor {
+                auth_token: self.auth_token.clone(),
+            },
+        )
     }
 }
+
+#[derive(Clone)]
+struct RpcService {
+    routes: Routes,
+    inactivity: Arc<DaemonInactivityConfig>,
+}
+
+impl Service<http::Request<Body>> for RpcService {
+    type Response = http::Response<Body>;
+    type Error = std::convert::Infallible;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Service::<http::Request<Body>>::poll_ready(&mut self.routes, cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let guard = match self.inactivity.start_command() {
+            Ok(guard) => guard,
+            Err(status) => return future::ready(Ok(status.into_http())).boxed(),
+        };
+        let response = self.routes.call(request);
+        async move {
+            Ok(response.await?.map(|body| {
+                Body::new(RpcBody {
+                    body,
+                    guard: Some(guard),
+                })
+            }))
+        }
+        .boxed()
+    }
+}
+
+// Cancellation drops the service future or this body, whichever owns the guard.
+struct RpcBody {
+    body: Body,
+    guard: Option<CommandGuard>,
+}
+
+impl http_body::Body for RpcBody {
+    type Data = bytes::Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Status>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        // Hyper can hold encoded data while it waits for HTTP/2 send capacity.
+        // Only trailers, EOF or an error end the RPC.
+        match &frame {
+            Poll::Pending => {}
+            Poll::Ready(Some(Ok(frame))) if !frame.is_trailers() => {}
+            _ => {
+                self.guard.take();
+            }
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct CommandGuard(Arc<DaemonInactivityConfig>);
 
 impl Drop for CommandGuard {
     fn drop(&mut self) {
@@ -274,24 +353,6 @@ impl DaemonInactivityConfig {
             }
         }
         Ok(CommandGuard(self.clone()))
-    }
-
-    async fn start_bidirectional(
-        self: &Arc<Self>,
-        first: impl Future<Output = Result<Option<StreamingRequest>, Status>>,
-    ) -> Result<(CommandGuard, Request<StreamingRequest>), Status> {
-        // The client can take longer than the idle interval to send its context.
-        let activity = self.start_command()?;
-        match first.await? {
-            Some(
-                m @ StreamingRequest {
-                    request: Some(buck2_cli_proto::streaming_request::Request::Context(_)),
-                },
-            ) => Ok((activity, Request::new(m))),
-            _ => Err(Status::failed_precondition(
-                "no client context message was received",
-            )),
-        }
     }
 
     fn note_activity(&self, activity: DaemonActivity) {
@@ -977,11 +1038,12 @@ impl BuckdServer {
         }));
 
         let (shutdown, shutdown_deadline) =
-            server_shutdown_signal(shutdown_receiver, inactivity_config, in_process);
+            server_shutdown_signal(shutdown_receiver, inactivity_config.clone(), in_process);
         let server = buck2_grpc::server_builder()
-            .layer(InterceptorLayer::new(BuckCheckAuthTokenInterceptor {
+            .layer(RpcLayer {
                 auth_token,
-            }))
+                inactivity: inactivity_config,
+            })
             .add_service(
                 DaemonApiServer::new(api_server)
                     .max_encoding_message_size(usize::MAX)
@@ -1055,13 +1117,19 @@ impl BuckdServer {
         PartialRes: Into<partial_result::PartialResult> + Send + 'static,
     {
         let mut req = req.into_inner();
-        let (activity, init_request) = self
-            .0
-            .inactivity_config
-            .start_bidirectional(req.message())
-            .await?;
+        let init_request = match req.message().await? {
+            Some(
+                m @ StreamingRequest {
+                    request: Some(buck2_cli_proto::streaming_request::Request::Context(_)),
+                },
+            ) => Request::new(m),
+            _ => {
+                return Err(Status::failed_precondition(
+                    "no client context message was received",
+                ));
+            }
+        };
         self.run_streaming(
-            activity,
             init_request,
             opts,
             move |ctx, partial_result_dispatcher, init_req| {
@@ -1426,7 +1494,6 @@ impl BuckdServer {
     /// invoked function has the ability to stream events to the caller.
     async fn run_streaming<Req, Res, PartialRes, F>(
         &self,
-        activity: CommandGuard,
         req: Request<Req>,
         opts: impl StreamingCommandOptions<Req>,
         func: F,
@@ -1459,12 +1526,12 @@ impl BuckdServer {
             .run_streaming_erased(command, &mut observed_command)
             .await
         {
-            Ok(resp) => Ok(activity.hold_until_closed(resp)),
+            Ok(resp) => Ok(resp),
             Err(e) => {
                 let e = error_before_stream(self.0.cert_state.dupe(), e).await;
                 // The error is the result of a command that was observed to start.
                 observed_command.end(&error_to_command_result(e.dupe()));
-                Ok(activity.hold_until_closed(error_to_response_stream(e)))
+                Ok(error_to_response_stream(e))
             }
         }
     }
@@ -1481,7 +1548,6 @@ impl BuckdServer {
         func: F,
     ) -> Result<Response<CommandResult>, Status> {
         opts.pre_run(self)?;
-        let _activity = self.0.inactivity_config.start_command()?;
 
         let req = req.into_inner();
         let result = func(req).await;
@@ -1827,20 +1893,6 @@ impl<Req> StreamingCommandOptions<Req> for QueryCommandOptions {
 type ResponseStream =
     Pin<Box<dyn Stream<Item = Result<MultiCommandProgress, Status>> + Send + Sync>>;
 
-fn restart_response(
-    inactivity: &Arc<DaemonInactivityConfig>,
-    req: Request<RestartRequest>,
-    report: impl FnOnce(buck2_error::Error),
-) -> Result<Response<RestartResponse>, Status> {
-    let _activity = inactivity.start_command()?;
-    report(buck2_error!(
-        ErrorTag::InterruptedByDaemonShutdown,
-        "Daemon restart requested: {}",
-        req.into_inner().reason
-    ));
-    Ok(Response::new(RestartResponse {}))
-}
-
 #[async_trait]
 impl DaemonApi for BuckdServer {
     async fn restart(
@@ -1848,14 +1900,13 @@ impl DaemonApi for BuckdServer {
         req: Request<RestartRequest>,
     ) -> Result<Response<RestartResponse>, Status> {
         self.check_if_accepting_requests()?;
-        restart_response(&self.0.inactivity_config, req, |error| {
-            let _reported = tag_error!(
-                "daemon_restart_requested",
-                error,
-                daemon_restart_requested: true,
-                task: false
-            );
-        })
+        let error = buck2_error!(
+            ErrorTag::InterruptedByDaemonShutdown,
+            "Daemon restart requested: {}",
+            req.into_inner().reason
+        );
+        let _reported = tag_error!("daemon_restart_requested", error, daemon_restart_requested: true, task: false);
+        Ok(Response::new(RestartResponse {}))
     }
 
     async fn kill(&self, req: Request<KillRequest>) -> Result<Response<CommandResult>, Status> {
@@ -2062,7 +2113,6 @@ impl DaemonApi for BuckdServer {
         req: Request<HydrationRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             HydrationCommandOptions,
             |context, partial_result_dispatcher, req| {
@@ -2078,7 +2128,6 @@ impl DaemonApi for BuckdServer {
         req: Request<FileStatusRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             NonPagingCommandOptions,
             |context, partial_result_dispatcher, req| {
@@ -2091,7 +2140,6 @@ impl DaemonApi for BuckdServer {
     type BuildStream = ResponseStream;
     async fn build(&self, req: Request<BuildRequest>) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2109,7 +2157,6 @@ impl DaemonApi for BuckdServer {
     type BxlStream = ResponseStream;
     async fn bxl(&self, req: Request<BxlRequest>) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2127,7 +2174,6 @@ impl DaemonApi for BuckdServer {
     type TestStream = ResponseStream;
     async fn test(&self, req: Request<TestRequest>) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2143,7 +2189,6 @@ impl DaemonApi for BuckdServer {
         req: Request<AqueryRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2164,7 +2209,6 @@ impl DaemonApi for BuckdServer {
         req: Request<UqueryRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2186,7 +2230,6 @@ impl DaemonApi for BuckdServer {
     ) -> Result<Response<ResponseStream>, Status> {
         let profile_mode = req.get_ref().profile_mode;
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             QueryCommandOptions { profile_mode },
             |ctx, partial_result_dispatcher, req| {
@@ -2207,7 +2250,6 @@ impl DaemonApi for BuckdServer {
         req: Request<TargetsRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2228,7 +2270,6 @@ impl DaemonApi for BuckdServer {
         req: Request<ConfiguredTargetsRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2249,7 +2290,6 @@ impl DaemonApi for BuckdServer {
         req: Request<TargetsRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2270,7 +2310,6 @@ impl DaemonApi for BuckdServer {
         req: Request<GenericRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2291,7 +2330,6 @@ impl DaemonApi for BuckdServer {
         req: Request<GenericRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2312,7 +2350,6 @@ impl DaemonApi for BuckdServer {
         req: Request<InstallRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2342,7 +2379,6 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableHeapDumpRequest>,
     ) -> Result<Response<UnstableHeapDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
 
         memory::write_heap_to_file(&req.destination_path)
@@ -2372,7 +2408,6 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableRecentAllocDumpRequest>,
     ) -> Result<Response<UnstableRecentAllocDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
 
         // Producing the dump and streaming it to disk are blocking; run them off
@@ -2401,7 +2436,6 @@ impl DaemonApi for BuckdServer {
         _req: Request<UnstableFlushPgoProfileRequest>,
     ) -> Result<Response<UnstableFlushPgoProfileResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let pgo_active = buck2_util::pgo::flush_pgo_profile();
         Ok(Response::new(UnstableFlushPgoProfileResponse {
             pgo_active,
@@ -2413,7 +2447,6 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableAllocatorStatsRequest>,
     ) -> Result<Response<UnstableAllocatorStatsResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
 
         let req = req.into_inner();
         let response = if req.purge {
@@ -2436,7 +2469,6 @@ impl DaemonApi for BuckdServer {
         _req: Request<UnstableListTenantsRequest>,
     ) -> Result<Response<UnstableListTenantsResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let tenants = self
             .0
             .daemon_state
@@ -2459,7 +2491,6 @@ impl DaemonApi for BuckdServer {
         req: Request<buck2_cli_proto::UnstableRegisterTenantRequest>,
     ) -> Result<Response<buck2_cli_proto::UnstableRegisterTenantResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
         let context = req
             .context
@@ -2516,7 +2547,6 @@ impl DaemonApi for BuckdServer {
         if req.expected_generation.is_none() {
             self.check_if_accepting_requests()?;
         }
-        let _activity = self.0.inactivity_config.start_command()?;
         let timeout = req.eviction_timeout_ms.map(Duration::from_millis);
         let context = req
             .context
@@ -2573,7 +2603,6 @@ impl DaemonApi for BuckdServer {
         req: Request<EvictProjectTenantsRequest>,
     ) -> Result<Response<EvictProjectTenantsResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
         let req = req.into_inner();
         let context = req
             .context
@@ -2604,7 +2633,6 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableDiceDumpRequest>,
     ) -> Result<Response<UnstableDiceDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
 
         let inner = req.into_inner();
         let res: buck2_error::Result<_> = try {
@@ -2640,7 +2668,6 @@ impl DaemonApi for BuckdServer {
         req: Request<AllocativeRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.check_if_accepting_requests()?;
-        let activity = self.0.inactivity_config.start_command()?;
         self.0
             .inactivity_config
             .note_activity(DaemonActivity::Other);
@@ -2686,7 +2713,7 @@ impl DaemonApi for BuckdServer {
 
         let (event_source, dispatcher, active_command, tenant) = match res {
             Ok(v) => v,
-            Err(e) => return Ok(activity.hold_until_closed(error_to_response_stream(e))),
+            Err(e) => return Ok(error_to_response_stream(e)),
         };
 
         let ActiveCommand {
@@ -2698,7 +2725,7 @@ impl DaemonApi for BuckdServer {
         let this = self.0.dupe();
         let req = req.into_inner();
         let cancellation = tenant.cancellation.clone();
-        Ok(activity.hold_until_closed(streaming(
+        Ok(streaming(
             event_source,
             state,
             ObservedCommand::default(),
@@ -2724,7 +2751,7 @@ impl DaemonApi for BuckdServer {
                 .boxed()
             },
             &self.0.rt,
-        )))
+        ))
     }
 
     type Profile2Stream = ResponseStream;
@@ -2747,7 +2774,6 @@ impl DaemonApi for BuckdServer {
         }
 
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             ProfileCommandOptions,
             |ctx, partial_result_dispatcher, req| {
@@ -2775,7 +2801,6 @@ impl DaemonApi for BuckdServer {
         req: Request<NewGenericRequestMessage>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             DefaultCommandOptions,
             |context, partial: PartialResultDispatcher<NoPartialResult>, req| {
@@ -2791,7 +2816,6 @@ impl DaemonApi for BuckdServer {
         req: Request<CleanStaleRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             CleanStaleCommandOptions,
             |context, partial_result_dispatcher: PartialResultDispatcher<NoPartialResult>, req| {
@@ -2863,7 +2887,6 @@ impl DaemonApi for BuckdServer {
         &self,
         req: Request<buck2_data::BuckEvent>,
     ) -> Result<Response<ClientEventResponse>, Status> {
-        let _activity = self.0.inactivity_config.start_command()?;
         // The event of a command that is over is dropped. A client sends one for the last
         // `Snapshot` of its command, which the daemon makes as the command ends.
         BuckEvent::try_from(Box::new(req.into_inner()))
@@ -2878,7 +2901,6 @@ impl DaemonApi for BuckdServer {
     ) -> Result<Response<SetLogFilterResponse>, Status> {
         let req = req.into_inner();
 
-        let _activity = self.0.inactivity_config.start_command()?;
         if req.daemon {
             self.0
                 .log_reload_handle
@@ -2908,7 +2930,6 @@ impl DaemonApi for BuckdServer {
         req: Request<TraceIoRequest>,
     ) -> Result<Response<ResponseStream>, Status> {
         self.run_streaming(
-            self.0.inactivity_config.start_command()?,
             req,
             NonPagingCommandOptions,
             |context, _: PartialResultDispatcher<NoPartialResult>, req| {
@@ -3695,95 +3716,146 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_restart_holds_command_during_reporting_and_resets_idle_timer() {
-        let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
-        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
-        assert!(futures::poll!(&mut expiry).is_pending());
-        // Let the deadline pass, but admit restart before the timer polls again.
-        tokio::time::advance(Duration::from_secs(120)).await;
-        let mut reported = false;
-        let request = Request::new(RestartRequest {
-            reason: "test".to_owned(),
+    // Exercise Tonic decoding and Hyper flow control with a real HTTP/2 stream.
+    #[derive(Clone)]
+    struct Echo;
+
+    impl tonic::server::NamedService for Echo {
+        const NAME: &'static str = "test.Echo";
+    }
+
+    impl Service<http::Request<Body>> for Echo {
+        type Response = http::Response<Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+            async move {
+                let echo = tower::service_fn(|request: Request<RestartRequest>| async move {
+                    Ok::<_, Status>(Response::new(request.into_inner()))
+                });
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                Ok(grpc.unary(echo, request).await)
+            }
+            .boxed()
+        }
+    }
+
+    async fn open_rpc(
+        config: &Arc<DaemonInactivityConfig>,
+        token: &str,
+    ) -> (
+        h2::client::ResponseFuture,
+        h2::SendStream<bytes::Bytes>,
+        oneshot::Sender<()>,
+    ) {
+        let (client, server) = tokio::io::duplex(8192);
+        tokio::spawn(
+            buck2_grpc::server_builder()
+                .layer(RpcLayer {
+                    auth_token: "valid".into(),
+                    inactivity: config.clone(),
+                })
+                .add_service(Echo)
+                .serve_with_incoming(stream::once(async move { Ok::<_, io::Error>(server) })),
+        );
+
+        let (mut sender, mut connection) = h2::client::Builder::new()
+            .initial_window_size(0)
+            .handshake(client)
+            .await
+            .unwrap();
+        let (resume, window) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut connection => return,
+                Ok(()) = window => connection.set_initial_window_size(65535).unwrap(),
+            }
+            drop(connection.await);
         });
-        restart_response(&config, request, |error| {
-            assert!(error.to_string().contains("Daemon restart requested: test"));
-            assert!(expiry.as_mut().now_or_never().is_none());
-            reported = true;
-        })
-        .unwrap();
-        assert!(reported);
-        assert_full_idle_interval(expiry).await;
-        assert!(
-            restart_response(&config, Request::new(RestartRequest::default()), |_| {
-                panic!("an expired daemon cannot accept a restart")
-            })
-            .is_err()
-        );
+        let request = http::Request::post("http://localhost/test.Echo/Call")
+            .header(BUCK_AUTH_TOKEN_HEADER, token)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .unwrap();
+        let (response, upload) = sender.send_request(request, false).unwrap();
+        (response, upload, resume)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_bidirectional_delayed_context_keeps_daemon_alive_through_response() {
+    async fn test_rpc_delayed_upload_and_stalled_response() {
         let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
+        let (response, mut upload, resume) = open_rpc(&config, "valid").await;
+        timeout(Duration::from_secs(60), config.changed.notified())
+            .await
+            .unwrap();
         let mut expiry = Box::pin(inactivity_timeout(config.clone()));
-        let previous = config.start_command().unwrap();
-        let (send, receive) = oneshot::channel();
-        let mut request =
-            Box::pin(config.start_bidirectional(async { Ok(receive.await.unwrap()) }));
-        assert!(futures::poll!(&mut request).is_pending());
-        drop(previous);
         assert!(futures::poll!(&mut expiry).is_pending());
         tokio::time::advance(Duration::from_secs(120)).await;
         assert!(futures::poll!(&mut expiry).is_pending());
 
-        send.send(Some(StreamingRequest {
-            request: Some(buck2_cli_proto::streaming_request::Request::Context(
-                Default::default(),
-            )),
-        }))
-        .unwrap();
-        let (guard, context) = request.await.unwrap();
-        assert!(context.get_ref().client_context().is_ok());
-        let stream: ResponseStream = Box::pin(stream::iter([Ok(MultiCommandProgress::default())]));
-        let mut response = guard.hold_until_closed(Response::new(stream)).into_inner();
+        // One uncompressed, empty protobuf message.
+        let message = bytes::Bytes::from_static(&[0; 5]);
+        upload.send_data(message.clone(), true).unwrap();
+        let mut body = response.await.unwrap().into_body();
+        assert!(futures::poll!(std::pin::pin!(body.data())).is_pending());
         tokio::time::advance(Duration::from_secs(120)).await;
         assert!(futures::poll!(&mut expiry).is_pending());
-        response.next().await.unwrap().unwrap();
-        assert!(response.next().await.is_none());
-        assert_full_idle_interval(expiry).await;
-        drop(response);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_disconnect_during_response_starts_idle_interval() {
-        let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
-        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
-        let guard = config.start_command().unwrap();
-        let stream: ResponseStream = Box::pin(stream::pending());
-        let response = guard.hold_until_closed(Response::new(stream));
-        assert!(futures::poll!(&mut expiry).is_pending());
-        tokio::time::advance(Duration::from_secs(120)).await;
-        assert!(futures::poll!(&mut expiry).is_pending());
-        drop(response);
+        resume.send(()).unwrap();
+        assert_eq!(body.data().await.unwrap().unwrap(), message);
+        assert_eq!(body.trailers().await.unwrap().unwrap()["grpc-status"], "0");
         assert_full_idle_interval(expiry).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_bidirectional_disconnect_before_context_releases_command() {
+    async fn test_rpc_reset_during_upload_or_response() {
+        for during_response in [false, true] {
+            let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
+            let (response, mut upload, _resume) = open_rpc(&config, "valid").await;
+            timeout(Duration::from_secs(60), config.changed.notified())
+                .await
+                .unwrap();
+            let _body = if during_response {
+                upload
+                    .send_data(bytes::Bytes::from_static(&[0; 5]), true)
+                    .unwrap();
+                Some(response.await.unwrap())
+            } else {
+                None
+            };
+            let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+            assert!(futures::poll!(&mut expiry).is_pending());
+            tokio::time::advance(Duration::from_secs(120)).await;
+            assert!(futures::poll!(&mut expiry).is_pending());
+            let reset_at = tokio::time::Instant::now();
+            upload.send_reset(h2::Reason::CANCEL);
+            timeout(Duration::from_secs(120), expiry).await.unwrap();
+            assert_eq!(reset_at.elapsed(), Duration::from_secs(60));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rpc_authentication_and_decode_errors() {
         let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
-        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
-        let (send, receive) = oneshot::channel();
-        let mut request = Box::pin(config.start_bidirectional(async { Ok(receive.await.ok()) }));
-        assert!(futures::poll!(&mut request).is_pending());
-        assert!(futures::poll!(&mut expiry).is_pending());
-        tokio::time::advance(Duration::from_secs(120)).await;
-        assert!(futures::poll!(&mut expiry).is_pending());
-        drop(send);
-        assert_eq!(
-            request.await.err().unwrap().code(),
-            Code::FailedPrecondition
-        );
-        assert_full_idle_interval(expiry).await;
+        let (response, _upload, _resume) = open_rpc(&config, "wrong").await;
+        assert_eq!(response.await.unwrap().headers()["grpc-status"], "16");
+        assert!(config.changed.notified().now_or_never().is_none());
+
+        let (response, mut upload, _resume) = open_rpc(&config, "valid").await;
+        timeout(Duration::from_secs(60), config.changed.notified())
+            .await
+            .unwrap();
+        upload
+            .send_data(bytes::Bytes::from_static(&[2; 5]), true)
+            .unwrap();
+        assert_ne!(response.await.unwrap().headers()["grpc-status"], "0");
+        assert!(matches!(*config.commands.lock(), CommandState::Idle(_)));
+        assert_full_idle_interval(Box::pin(inactivity_timeout(config))).await;
     }
 
     async fn assert_full_idle_interval(
