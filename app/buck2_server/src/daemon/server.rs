@@ -1814,6 +1814,20 @@ impl<Req> StreamingCommandOptions<Req> for QueryCommandOptions {
 type ResponseStream =
     Pin<Box<dyn Stream<Item = Result<MultiCommandProgress, Status>> + Send + Sync>>;
 
+fn restart_response(
+    inactivity: &Arc<DaemonInactivityConfig>,
+    req: Request<RestartRequest>,
+    report: impl FnOnce(buck2_error::Error),
+) -> Result<Response<RestartResponse>, Status> {
+    let _activity = inactivity.start_command()?;
+    report(buck2_error!(
+        ErrorTag::InterruptedByDaemonShutdown,
+        "Daemon restart requested: {}",
+        req.into_inner().reason
+    ));
+    Ok(Response::new(RestartResponse {}))
+}
+
 #[async_trait]
 impl DaemonApi for BuckdServer {
     async fn restart(
@@ -1821,18 +1835,14 @@ impl DaemonApi for BuckdServer {
         req: Request<RestartRequest>,
     ) -> Result<Response<RestartResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let error = buck2_error!(
-            ErrorTag::InterruptedByDaemonShutdown,
-            "Daemon restart requested: {}",
-            req.into_inner().reason
-        );
-        let _reported = tag_error!(
-            "daemon_restart_requested",
-            error,
-            daemon_restart_requested: true,
-            task: false
-        );
-        Ok(Response::new(RestartResponse {}))
+        restart_response(&self.0.inactivity_config, req, |error| {
+            let _reported = tag_error!(
+                "daemon_restart_requested",
+                error,
+                daemon_restart_requested: true,
+                task: false
+            );
+        })
     }
 
     async fn kill(&self, req: Request<KillRequest>) -> Result<Response<CommandResult>, Status> {
@@ -3668,6 +3678,33 @@ mod tests {
         assert_eq!(
             Some(command.cancelled_message().as_str()),
             error_report(&results[0]).message.lines().next()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_restart_holds_command_during_reporting_and_resets_idle_timer() {
+        let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
+        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+        assert!(futures::poll!(&mut expiry).is_pending());
+        // Let the deadline pass, but admit restart before the timer polls again.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let mut reported = false;
+        let request = Request::new(RestartRequest {
+            reason: "test".to_owned(),
+        });
+        restart_response(&config, request, |error| {
+            assert!(error.to_string().contains("Daemon restart requested: test"));
+            assert!(expiry.as_mut().now_or_never().is_none());
+            reported = true;
+        })
+        .unwrap();
+        assert!(reported);
+        assert_full_idle_interval(expiry).await;
+        assert!(
+            restart_response(&config, Request::new(RestartRequest::default()), |_| {
+                panic!("an expired daemon cannot accept a restart")
+            })
+            .is_err()
         );
     }
 
