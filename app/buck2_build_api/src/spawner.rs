@@ -45,8 +45,7 @@ impl<T: HasEvents> Spawner<T> for BuckSpawner {
     ) -> JoinHandle<Box<dyn Any + Send + 'static>> {
         let dispatcher = ctx.get_dispatcher().dupe();
         let task = async move { with_dispatcher_async(dispatcher, fut).await };
-        self.rt
-            .spawn(buck2_util::command_activity::CommandActivity::capture().scope(task))
+        self.rt.spawn(task)
     }
 }
 

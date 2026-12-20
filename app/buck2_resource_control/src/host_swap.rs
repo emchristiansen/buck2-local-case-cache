@@ -42,7 +42,7 @@ impl HostSwapReader {
     /// `None` if the read fails or the kernel does not report swap.
     pub(crate) async fn read(&self) -> Option<HostSwap> {
         let file = self.0.dupe();
-        buck2_util::command_activity::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             // A read at offset zero returns as much of the file as fits. In practice that is all
             // of it, and the fields about swap are near the top regardless.
             let mut buf = [0u8; 4096];

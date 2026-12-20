@@ -410,7 +410,7 @@ impl Cgroup<NoMemoryMonitoring, CgroupKindUndecided> {
     }
 
     pub async fn try_from_path(path: CgroupPathBuf) -> buck2_error::Result<Self> {
-        buck2_util::command_activity::spawn_blocking(|| Self::sync_try_from_path(path)).await?
+        tokio::task::spawn_blocking(|| Self::sync_try_from_path(path)).await?
     }
 
     /// Treat this cgroup as a leaf cgroup
@@ -473,7 +473,7 @@ impl Cgroup<NoMemoryMonitoring, CgroupKindUndecided> {
         )
         .await?;
 
-        let orphans = buck2_util::command_activity::spawn_blocking(move || {
+        let orphans = tokio::task::spawn_blocking(move || {
             let mut orphans = Vec::new();
             for pid in pids {
                 match child_procs.sync_write(pid.to_string().as_bytes()) {
@@ -644,7 +644,7 @@ impl<M: MemoryMonitoring, K: CgroupKind> Cgroup<M, K> {
     ) -> buck2_error::Result<CgroupMinimal> {
         let dir = self.dir.dupe();
         let path = self.path.clone();
-        buck2_util::command_activity::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             Self::sync_discouraged_make_child_impl(&dir, &path, &child)
         })
         .await?

@@ -240,10 +240,7 @@ impl<T: Send + 'static> Drop for DropOnOwnThread<T> {
     fn drop(&mut self) {
         let value = self.0.take();
         // A closure that gets no thread is dropped here, and the value with it.
-        if let Err(error) = thread_spawn(
-            "buck2-tenant-drop",
-            buck2_util::command_activity::CommandActivity::capture().wrap(move || drop(value)),
-        ) {
+        if let Err(error) = thread_spawn("buck2-tenant-drop", move || drop(value)) {
             tracing::warn!("Dropped tenant state without a thread for it: {error:#}");
         }
     }
@@ -1768,7 +1765,7 @@ impl TenantStateRegistry {
                 .any(|entry| entry.spec.key().isolation().as_str() == *isolation)
         })
         .map(|(_, path)| path.to_owned());
-        let cleanup = buck2_util::command_activity::spawn(async move {
+        let cleanup = tokio::spawn(async move {
             if let Some(gate) = gate {
                 tokio::fs::write(format!("{gate}.started"), b"evicting")
                     .await
@@ -1805,7 +1802,7 @@ impl TenantStateRegistry {
                 .collect::<Vec<_>>()
                 .await;
             if let (true, Some(retire)) = (retire_proxies, super::proxies::RETIRE_PROXY.get()) {
-                if let Err(error) = buck2_util::command_activity::spawn_blocking(move || {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
                     for (project_root, isolation, generation) in &proxies {
                         retire(project_root, isolation, *generation);
                     }

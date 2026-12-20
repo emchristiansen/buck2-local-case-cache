@@ -165,7 +165,7 @@ pub fn spawn_memory_reporter(
     memory_tracker: MemoryTrackerHandle,
 ) -> MemoryReporter {
     let cancel = CancellationToken::new();
-    buck2_util::command_activity::spawn(buck2_util::async_move_clone!(cancel, {
+    tokio::task::spawn(buck2_util::async_move_clone!(cancel, {
         let (resource_control_event_tx, mut resource_control_event_rx) = mpsc::unbounded_channel();
         memory_tracker
             .action_cgroups
@@ -183,7 +183,7 @@ pub fn spawn_memory_reporter(
                     // blocked while send_now can still deliver events directly
                     // to scribed.
                     let dispatcher = dispatcher.dupe();
-                    buck2_util::command_activity::spawn(async move {
+                    tokio::spawn(async move {
                         dispatcher.instant_event_send_now(event).await;
                     });
                 }

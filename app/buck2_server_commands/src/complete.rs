@@ -62,7 +62,7 @@ impl ServerCommandTemplate for CompleteServerCommand {
         // continue to run in the background. This way we give the load a chance to complete and
         // the next time the user hits tab, completions might be available. Otherwise, it would
         // never be possible to get completions for a buildfile that takes more than 500ms to load.
-        buck2_util::command_activity::spawn(with_dispatcher_async(dispatcher, async move {
+        tokio::spawn(with_dispatcher_async(dispatcher, async move {
             let parsed_target_patterns = parse_patterns_from_cli_args::<TargetPatternExtra>(
                 &mut dice.ctx(),
                 &[partial_target],

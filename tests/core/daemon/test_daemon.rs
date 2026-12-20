@@ -912,7 +912,22 @@ async fn test_recovers_promptly_after_inactivity_shutdown(buck: &Buck) -> anyhow
 }
 
 #[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
-async fn test_inactivity_timeout_waits_for_command_completion(buck: &Buck) -> anyhow::Result<()> {
+async fn test_inactivity_timeout_waits_for_build(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let mut build = Some(start_generation(buck, tmp_path, "idle")?);
+    wait_for_marker(&tmp_path.join("idle.started"), &mut build).await?;
+    let pid = server_status_pid(buck).await?;
+    // Keep the action running for three times the one-second test timeout.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    touch(&tmp_path.join("idle.release"))?;
+    build.unwrap().wait().await?;
+    assert_inactivity_shutdown(buck, pid).await
+}
+
+#[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
+async fn test_inactivity_timeout_waits_for_subscription(buck: &Buck) -> anyhow::Result<()> {
     let mut subscriber = buck.subscribe(&["--active-commands"]);
     // Wait for a response so client startup cannot count toward the one-second test timeout.
     subscriber.read_message().await?;

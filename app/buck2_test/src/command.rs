@@ -813,7 +813,7 @@ async fn test_targets(
 
     let internal_test_status_sender = test_status_sender.clone();
 
-    let test_server = buck2_util::command_activity::spawn({
+    let test_server = tokio::spawn({
         let test_status_sender = test_status_sender.clone();
         let liveliness_observer = liveliness_observer.dupe();
         with_dispatcher_async(

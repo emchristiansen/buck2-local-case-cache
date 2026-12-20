@@ -82,7 +82,7 @@ pub fn reap_on_drop_command(
 }
 
 fn reap_child(mut child: Child) {
-    crate::command_activity::spawn(async move {
+    tokio::spawn(async move {
         if let Some(child_id) = child.id() {
             // If a child process has already exited, the child.id() is None.
             // TODO(rajneeshl): Promote the info! below to warn! when the health check CLI lifetime is better managed.

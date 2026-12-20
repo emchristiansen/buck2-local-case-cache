@@ -103,9 +103,7 @@ impl FutureChildOutput {
     /// `wait` is whether the command waits for the child to exit. Its stderr is then piped.
     pub fn new(child: Child, wait: bool) -> Self {
         Self {
-            task: buck2_util::command_activity::spawn(
-                async move { child.wait_with_output().await },
-            ),
+            task: tokio::task::spawn(async move { child.wait_with_output().await }),
             wait,
         }
     }

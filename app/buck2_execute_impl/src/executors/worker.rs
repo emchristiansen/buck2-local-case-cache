@@ -1275,7 +1275,7 @@ impl WorkerRequest {
         let child_exited_observer = worker.child_exited_observer.dupe();
         // A task of its own, so that the request goes on after this call has
         // stopped waiting for it.
-        let request = buck2_util::command_activity::spawn(async move {
+        let request = tokio::spawn(async move {
             let _held = held;
             let execute = client.execute(request);
             tokio::pin!(execute);

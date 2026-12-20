@@ -2663,7 +2663,6 @@ name = "buck2_grpc"
 version = "0.1.0"
 dependencies = [
  "buck2_error",
- "buck2_util",
  "futures 0.3.34",
  "hyper",
  "hyper-util",

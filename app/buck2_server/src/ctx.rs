@@ -684,7 +684,7 @@ impl<'a> ServerCommandContext<'a> {
         if triggers_idle_page_out && self.base_context.repo().clean_scratch_on_idle {
             let materializer = self.base_context.repo().materializer.dupe();
             let dispatcher = self.base_context.events.dupe();
-            buck2_util::command_activity::spawn(async move {
+            tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 if !crate::active_commands::active_commands().is_empty() {
                     return;

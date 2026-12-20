@@ -15,7 +15,6 @@
 
 pub mod arc_str;
 pub mod async_move_clone;
-pub mod command_activity;
 pub mod commas;
 pub mod early_command_timing;
 pub mod env_vars;

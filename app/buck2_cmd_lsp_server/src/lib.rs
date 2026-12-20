@@ -821,21 +821,16 @@ async fn run_lsp_server(
 
     tokio::task::block_in_place(|| {
         thread::scope(|scope| {
-            let recv_thread = scope.spawn(
-                buck2_util::command_activity::CommandActivity::capture().wrap(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .build()
-                        .unwrap();
-                    runtime.block_on(recv_from_lsp(client_receiver, events_from_server))
-                }),
-            );
+            let recv_thread = scope.spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                runtime.block_on(recv_from_lsp(client_receiver, events_from_server))
+            });
 
-            let server_thread = scope.spawn(
-                buck2_util::command_activity::CommandActivity::capture()
-                    .wrap(with_dispatcher(dispatcher, || {
-                        move || server_with_connection(connection, buck_lsp_ctx)
-                    })),
-            );
+            let server_thread = scope.spawn(with_dispatcher(dispatcher, || {
+                move || server_with_connection(connection, buck_lsp_ctx)
+            }));
 
             let res = {
                 let runtime = tokio::runtime::Builder::new_current_thread()

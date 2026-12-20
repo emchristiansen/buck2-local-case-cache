@@ -208,7 +208,6 @@ impl Drop for Gauge<'_> {
 }
 
 struct ThreadPoolIoRequest {
-    activity: buck2_util::command_activity::CommandActivity,
     project_fs: ProjectRoot,
     io: Box<dyn IoRequest>,
     parent_id: Option<SpanId>,
@@ -246,7 +245,6 @@ impl BuckBlockingExecutorShared {
             let command_receiver = command_receiver.clone();
             thread_spawn(&format!("buck-io-{i}"), move || {
                 for ThreadPoolIoRequest {
-                    activity,
                     project_fs,
                     sender,
                     parent_id,
@@ -254,12 +252,10 @@ impl BuckBlockingExecutorShared {
                     io,
                 } in command_receiver.iter()
                 {
-                    activity.wrap(|| {
-                        let res = with_dispatcher_opt(dispatcher, || {
-                            maybe_proxy_current_span(parent_id, || io.execute(&project_fs))
-                        });
-                        let _ignored = sender.send(res);
-                    })();
+                    let res = with_dispatcher_opt(dispatcher, || {
+                        maybe_proxy_current_span(parent_id, || io.execute(&project_fs))
+                    });
+                    let _ignored = sender.send(res);
                 }
             })
             .buck_error_context("Failed to spawn io worker")?;
@@ -309,7 +305,6 @@ impl BlockingExecutor for BuckBlockingExecutor {
         // Ignore errors sending as they'll translate to an error receiving once we drop the
         // sender.
         let _ignored = self.shared.command_sender.send(ThreadPoolIoRequest {
-            activity: buck2_util::command_activity::CommandActivity::capture(),
             project_fs: self.project_fs.dupe(),
             io,
             parent_id: current_span(),
@@ -368,7 +363,7 @@ impl BlockingExecutor for DirectIoExecutor {
                 .expect("This semaphore is never closed");
             cancellations
                 .critical_section(|| {
-                    buck2_util::command_activity::spawn_blocking(move || {
+                    tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         with_dispatcher_opt(dispatcher, || io.execute(&project_fs))
                     })

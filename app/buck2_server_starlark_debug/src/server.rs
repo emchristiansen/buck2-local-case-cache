@@ -116,7 +116,7 @@ impl BuckStarlarkDebuggerServer {
     ) -> Self {
         let (to_state, state_recv) = mpsc::unbounded_channel();
         let dispatcher = get_dispatcher_opt();
-        buck2_util::command_activity::spawn(with_dispatcher_opt_async(dispatcher, async move {
+        tokio::task::spawn(with_dispatcher_opt_async(dispatcher, async move {
             let mut server = ServerState::new(to_client, project_root);
             let res = server.run(state_recv).await;
             // We always send the ::Shutdown message when the state thread finishes. It may be normal

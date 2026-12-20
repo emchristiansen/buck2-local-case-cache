@@ -35,32 +35,31 @@ pub(crate) fn spawn_version_control_collector(
     repo_root: AbsNormPathBuf,
 ) -> AbortOnDropHandle {
     let context_dispatch = dispatch.clone();
-    let handle =
-        buck2_util::command_activity::spawn(with_dispatcher_async(context_dispatch, async move {
-            let mut tasks = FuturesUnordered::<BoxFuture<VersionControlRevision>>::new();
+    let handle = tokio::spawn(with_dispatcher_async(context_dispatch, async move {
+        let mut tasks = FuturesUnordered::<BoxFuture<VersionControlRevision>>::new();
 
-            tasks.push(Box::pin(create_revision_data(
-                &repo_root,
-                RevisionDataType::CurrentRevision,
-            )));
-            tasks.push(Box::pin(create_revision_data(
-                &repo_root,
-                RevisionDataType::Status,
-            )));
+        tasks.push(Box::pin(create_revision_data(
+            &repo_root,
+            RevisionDataType::CurrentRevision,
+        )));
+        tasks.push(Box::pin(create_revision_data(
+            &repo_root,
+            RevisionDataType::Status,
+        )));
 
-            while let Some(event) = tasks.next().await {
-                if let Some(error) = &event.command_error
-                    && error != NOT_A_REPOSITORY
-                {
-                    soft_error_or_panic!(
-                        "spawn_version_control_collector_failed",
-                        buck2_error::buck2_error!(buck2_error::ErrorTag::Input, "{}", error)
-                    );
-                }
-
-                dispatch.instant_event(event);
+        while let Some(event) = tasks.next().await {
+            if let Some(error) = &event.command_error
+                && error != NOT_A_REPOSITORY
+            {
+                soft_error_or_panic!(
+                    "spawn_version_control_collector_failed",
+                    buck2_error::buck2_error!(buck2_error::ErrorTag::Input, "{}", error)
+                );
             }
-        }));
+
+            dispatch.instant_event(event);
+        }
+    }));
 
     AbortOnDropHandle { handle }
 }

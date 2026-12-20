@@ -42,7 +42,7 @@ fn crash_on_dedicated_thread(
     // from whichever async stack happens to be servicing the request.
     thread::Builder::new()
         .name("buck2-crash".to_owned())
-        .spawn(buck2_util::command_activity::CommandActivity::capture().wrap(crash))
+        .spawn(crash)
         .buck_error_context("Failed to spawn crash thread")?
         .join()
         .expect("crash thread should terminate the daemon");
@@ -65,7 +65,7 @@ fn query_page_size() -> buck2_error::Result<usize> {
 async fn allocate_memory(bytes: u64) -> buck2_error::Result<GenericResponse> {
     let page_size = query_page_size()?;
 
-    buck2_util::command_activity::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let bytes = bytes as usize;
         let chunk_size = bytes / NUM_THREADS;
 
@@ -77,11 +77,9 @@ async fn allocate_memory(bytes: u64) -> buck2_error::Result<GenericResponse> {
                     chunk_size
                 };
 
-                s.spawn(
-                    buck2_util::command_activity::CommandActivity::capture().wrap(move || {
-                        allocate_and_pressure(size, page_size);
-                    }),
-                );
+                s.spawn(move || {
+                    allocate_and_pressure(size, page_size);
+                });
             }
         });
 

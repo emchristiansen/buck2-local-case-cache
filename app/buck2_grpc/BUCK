@@ -16,6 +16,5 @@ rust_library(
         "fbsource//third-party/rust:tonic",
         "fbsource//third-party/rust:tower",
         "//buck2/app/buck2_error:buck2_error",
-        "//buck2/app/buck2_util:buck2_util",
     ],
 )

@@ -233,15 +233,10 @@ impl BuildListenerBackend for LongestPathGraphBackend {
         });
 
         let (slowest_path, cp_res) = std::thread::scope(|s| {
-            let cp = s.spawn(
-                buck2_util::command_activity::CommandActivity::capture().wrap(|| {
-                    compute_critical_paths(&graph, &keys, &data, durations, &self.top_level_targets)
-                }),
-            );
-            let slow = s.spawn(
-                buck2_util::command_activity::CommandActivity::capture()
-                    .wrap(|| compute_slowest_paths(&graph, &keys, &data)),
-            );
+            let cp = s.spawn(|| {
+                compute_critical_paths(&graph, &keys, &data, durations, &self.top_level_targets)
+            });
+            let slow = s.spawn(|| compute_slowest_paths(&graph, &keys, &data));
 
             let cp = cp.join().expect("thread panicked");
             let slow = slow.join().expect("thread panicked");

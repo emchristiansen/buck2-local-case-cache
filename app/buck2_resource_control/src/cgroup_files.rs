@@ -45,8 +45,7 @@ impl CgroupFile {
         name: FileNameBuf,
         mode: CgroupFileMode,
     ) -> buck2_error::Result<Self> {
-        buck2_util::command_activity::spawn_blocking(move || Self::sync_open(&d, name, mode))
-            .await?
+        tokio::task::spawn_blocking(move || Self::sync_open(&d, name, mode)).await?
     }
 
     pub(crate) fn sync_open(
@@ -76,7 +75,7 @@ impl CgroupFile {
     ) -> buck2_error::Result<()> {
         let file = self.0.dupe();
         let name = self.1.clone();
-        buck2_util::command_activity::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             Self::sync_write_impl(&file, data.as_ref()).map_err(buck2_error::Error::from)
         })
         .await?
@@ -116,7 +115,7 @@ impl CgroupFile {
     /// Semantically like `read_to_buf` but avoids a heap allocation
     async fn read_to_short_buf(&self) -> buck2_error::Result<([u8; 32], usize)> {
         let file = self.0.dupe();
-        buck2_util::command_activity::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut data = [0u8; 32];
             let mut filled = 0;
             loop {
@@ -144,7 +143,7 @@ impl CgroupFile {
 
     async fn read_to_buf(&self) -> buck2_error::Result<Vec<u8>> {
         let file = self.0.dupe();
-        buck2_util::command_activity::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut data = vec![0u8; 2048]; // Enough in practice
             let mut filled = 0;
             loop {
