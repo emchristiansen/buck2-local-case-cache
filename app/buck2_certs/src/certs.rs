@@ -83,7 +83,7 @@ async fn load_root_certs_from_path(path: &Path) -> buck2_error::Result<RootCertS
 
 async fn load_native_system_root_certs() -> buck2_error::Result<RootCertStore> {
     let mut native_certs_results =
-        tokio::task::spawn_blocking(rustls_native_certs::load_native_certs)
+        buck2_util::command_activity::spawn_blocking(rustls_native_certs::load_native_certs)
             .await
             .buck_error_context("Loading native system root certificates")?;
 

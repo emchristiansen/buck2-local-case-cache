@@ -30,7 +30,13 @@ pub(crate) async fn dice_dump_spawn(
 ) -> buck2_error::Result<()> {
     let dice = dice.dupe();
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || dice_dump(&dice, &path, format))
+    write_dump(move || dice_dump(&dice, &path, format)).await
+}
+
+pub(super) async fn write_dump(
+    write: impl FnOnce() -> buck2_error::Result<()> + Send + 'static,
+) -> buck2_error::Result<()> {
+    buck2_util::command_activity::spawn_blocking(write)
         .await
         .buck_error_context("Failed to spawn")?
         .buck_error_context("Failed to dump")?;

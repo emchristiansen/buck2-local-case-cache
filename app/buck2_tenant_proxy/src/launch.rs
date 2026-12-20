@@ -58,9 +58,9 @@ pub fn launch(
     spec: TenantProxySpec,
     supervisor: ProxySupervisor,
 ) -> BoxFuture<'static, buck2_error::Result<DaemonProcessInfo>> {
-    Box::pin(
-        async move { tokio::task::spawn_blocking(move || launch_sync(spec, supervisor)).await? },
-    )
+    Box::pin(async move {
+        buck2_util::command_activity::spawn_blocking(move || launch_sync(spec, supervisor)).await?
+    })
 }
 
 struct ProxyStartup {

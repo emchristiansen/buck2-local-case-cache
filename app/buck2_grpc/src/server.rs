@@ -87,7 +87,7 @@ where
         Ok(())
     };
 
-    let handle = tokio::task::spawn(fut);
+    let handle = buck2_util::command_activity::spawn(fut);
 
     ServerHandle {
         channel: DropNotifier::new(send),

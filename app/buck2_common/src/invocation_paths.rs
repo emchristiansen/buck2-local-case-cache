@@ -263,7 +263,7 @@ impl UnidaemonLifetimeLock {
         key: &DaemonCompatibilityKey,
     ) -> buck2_error::Result<bool> {
         let path = paths.unidaemon_lifetime_lock_path(key)?;
-        tokio::task::spawn_blocking(move || Self::is_held_at(&path)).await?
+        buck2_util::command_activity::spawn_blocking(move || Self::is_held_at(&path)).await?
     }
 
     fn is_held_at(path: &AbsNormPathBuf) -> buck2_error::Result<bool> {

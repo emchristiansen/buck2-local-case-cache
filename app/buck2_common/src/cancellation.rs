@@ -8,17 +8,19 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::Weak;
 
 use allocative::Allocative;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
+use buck2_util::command_activity::CommandActivity;
 use dice_futures::cancellation::CancellationContext;
 use dice_futures::cancellation::DropcancelHandle;
 use dice_futures::spawn::WeakFutureError;
 use dice_futures::spawn::prepare_detached_cancellation;
-use dice_futures::spawner::TokioSpawner;
+use dice_futures::spawner::Spawner;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
@@ -29,6 +31,19 @@ use tokio::sync::oneshot;
 
 use crate::liveliness_observer::LivelinessGuard;
 use crate::liveliness_observer::LivelinessObserverSync;
+
+// Scope the whole cancellable task, including teardown after its body stops polling.
+struct CommandSpawner;
+
+impl Spawner<()> for CommandSpawner {
+    fn spawn(
+        &self,
+        _ctx: &(),
+        task: BoxFuture<'static, Box<dyn Any + Send>>,
+    ) -> tokio::task::JoinHandle<Box<dyn Any + Send>> {
+        buck2_util::command_activity::spawn(task)
+    }
+}
 
 /// Cancels an owner's tasks and tracks termination, including resources retained by blocking I/O.
 #[derive(Allocative)]
@@ -139,14 +154,14 @@ impl CancellationScope {
         let task_cancellation = cancellation.clone();
         let task = {
             let _entered = runtime.enter();
-            spawner.spawn(f, &TokioSpawner, &())
+            spawner.spawn(f, &CommandSpawner, &())
         };
-        let joined = runtime.spawn(async move {
+        let joined = runtime.spawn(CommandActivity::capture().scope(async move {
             let _cancellation = task_cancellation;
             let result = task.await;
             drop(ownership);
             result
-        });
+        }));
         (
             joined
                 .map(|result| result.unwrap_or(Err(WeakFutureError::JoinError)))

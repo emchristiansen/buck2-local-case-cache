@@ -683,7 +683,7 @@ pub(crate) async fn spawn_page_out_on_idle(
     let eviction_gate = tenant.eviction_gate.dupe();
     let generation = tenant.cancellation.observer();
     let tenant_metadata = tenant_metadata(tenant, dispatcher.daemon_id());
-    tokio::spawn(with_dispatcher_async(context_dispatcher, async move {
+    buck2_util::command_activity::spawn(with_dispatcher_async(context_dispatcher, async move {
         let _guard = guard;
         if let Err(e) = page_out_on_idle(
             dice_manager.unsafe_dice(),
@@ -1265,7 +1265,7 @@ async fn compact_after_eviction(dice: &Dice, cancelled: PageOutCancel) {
     // The interner of file digests keeps an entry for every digest a row on disk holds, where
     // the computation first to construct the digest allocated it.
     let start = Instant::now();
-    let moved = tokio::task::spawn_blocking(move || {
+    let moved = buck2_util::command_activity::spawn_blocking(move || {
         let _no_thread_cache = memory::ThreadCacheDisabled::enter();
         file_digest_interner().reallocate_paged(cancelled)
     })

@@ -28,7 +28,7 @@ where
     R: Send + 'static,
 {
     let context = capture_soft_error_context();
-    tokio::task::spawn_blocking(move || with_soft_error_context(context, func))
+    buck2_util::command_activity::spawn_blocking(move || with_soft_error_context(context, func))
 }
 
 pub async fn open<P: AsRef<AbsPath>>(path: P) -> Result<tokio::fs::File, IoError> {

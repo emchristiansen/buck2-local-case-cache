@@ -116,7 +116,7 @@ pub(crate) async fn spawn_allocative(
     dispatcher.console_message("Visiting deferred materializer...".to_owned());
     let deferred_materializer_profile = materializer.allocative().await?;
 
-    spawn_blocking(move || {
+    write_flamegraph(move || {
         let mut graph = FlameGraphBuilder::default();
         dispatcher.console_message(
             "Starting allocative profiling. It may take a while to finish...".to_owned(),
@@ -152,7 +152,13 @@ pub(crate) async fn spawn_allocative(
 
         buck2_error::Ok(())
     })
-    .await?
+    .await
+}
+
+pub(super) async fn write_flamegraph(
+    write: impl FnOnce() -> buck2_error::Result<()> + Send + 'static,
+) -> buck2_error::Result<()> {
+    spawn_blocking(write).await?
 }
 
 #[cfg(test)]

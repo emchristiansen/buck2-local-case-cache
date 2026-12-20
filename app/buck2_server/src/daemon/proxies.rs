@@ -152,29 +152,32 @@ pub(crate) fn arm_tenant_eviction_watchdog(eviction: &TenantEviction, timeout: D
     let started = eviction.started;
     // Without the thread the eviction has only the proxy's own deadline; that is better than
     // ending the daemon over a thread the host would not give it.
-    let spawned = thread_spawn("buck2-tenant-eviction-watchdog", move || {
-        if watchdog.wait_for_expiry() {
-            tracing::warn!(
-                generation,
-                elapsed_ms = (Instant::now() - started).as_millis(),
-                "Tenant eviction watchdog expired"
-            );
-            if let Some(shutdown) = EMERGENCY_SHUTDOWN.get() {
-                shutdown();
+    let spawned = thread_spawn(
+        "buck2-tenant-eviction-watchdog",
+        buck2_util::command_activity::CommandActivity::capture().wrap(move || {
+            if watchdog.wait_for_expiry() {
+                tracing::warn!(
+                    generation,
+                    elapsed_ms = (Instant::now() - started).as_millis(),
+                    "Tenant eviction watchdog expired"
+                );
+                if let Some(shutdown) = EMERGENCY_SHUTDOWN.get() {
+                    shutdown();
+                }
+                #[cfg(target_os = "linux")]
+                buck2_wrapper_common::kill::kill_unidaemon_tree_within(
+                    buck2_wrapper_common::pid::Pid::from_u32(std::process::id())
+                        .expect("valid current pid"),
+                    0,
+                    Duration::from_secs(10),
+                );
+                // SAFETY: `_exit` is async-signal-safe and does not return. It ends the process without
+                // running destructors, which may be blocked, or touching state other threads may be
+                // using.
+                unsafe { libc::_exit(1) }
             }
-            #[cfg(target_os = "linux")]
-            buck2_wrapper_common::kill::kill_unidaemon_tree_within(
-                buck2_wrapper_common::pid::Pid::from_u32(std::process::id())
-                    .expect("valid current pid"),
-                0,
-                Duration::from_secs(10),
-            );
-            // SAFETY: `_exit` is async-signal-safe and does not return. It ends the process without
-            // running destructors, which may be blocked, or touching state other threads may be
-            // using.
-            unsafe { libc::_exit(1) }
-        }
-    });
+        }),
+    );
     if let Err(error) = spawned {
         tracing::error!(
             generation,

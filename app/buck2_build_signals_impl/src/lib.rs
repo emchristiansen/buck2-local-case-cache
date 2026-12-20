@@ -911,7 +911,7 @@ fn start_backend(
     ctx: BuildSignalsContext,
 ) -> JoinHandle<Result<(), CriticalPathError>> {
     let listener = BuildSignalReceiver::new(receiver, backend);
-    tokio::spawn(with_dispatcher_async(events.dupe(), async move {
+    buck2_util::command_activity::spawn(with_dispatcher_async(events.dupe(), async move {
         listener.run_and_log(ctx).await
     }))
 }

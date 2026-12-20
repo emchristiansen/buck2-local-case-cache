@@ -62,21 +62,24 @@ impl BuckDiceTracker {
             buck2_env!("BUCK2_DICE_SNAPSHOT_INTERVAL_MS", type=u64, default = 500)
                 .map(Duration::from_millis)?;
 
-        thread_spawn("buck2-dice-tracker", move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(with_dispatcher_async(
-                events.dupe(),
-                Self::run_task(
-                    events,
-                    receiver,
-                    snapshot_interval,
-                    core_state_queue_sample_fn,
-                ),
-            ))
-        })
+        thread_spawn(
+            "buck2-dice-tracker",
+            buck2_util::command_activity::CommandActivity::capture().wrap(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(with_dispatcher_async(
+                    events.dupe(),
+                    Self::run_task(
+                        events,
+                        receiver,
+                        snapshot_interval,
+                        core_state_queue_sample_fn,
+                    ),
+                ))
+            }),
+        )
         .unwrap();
 
         Ok(Self { event_forwarder })

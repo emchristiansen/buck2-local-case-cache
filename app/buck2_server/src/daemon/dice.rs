@@ -127,7 +127,9 @@ impl Drop for SharedDiceStorageLifetime {
             }
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(cleanup);
+            runtime.spawn_blocking(
+                buck2_util::command_activity::CommandActivity::capture().wrap(cleanup),
+            );
         } else {
             cleanup();
         }
@@ -223,7 +225,7 @@ impl TenantDiceProvider {
                         {
                             let state_path = state_path.clone();
                             Some(
-                                tokio::task::spawn_blocking(move || {
+                                buck2_util::command_activity::spawn_blocking(move || {
                                     SharedDiceStorageLifetime::try_new(&state_path)
                                 })
                                 .await??,

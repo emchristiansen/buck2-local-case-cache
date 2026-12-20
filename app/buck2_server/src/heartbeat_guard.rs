@@ -68,7 +68,7 @@ fn report_stalled_snapshot() {
 impl HeartbeatGuard {
     pub(crate) fn new(events: EventDispatcher, collector: SnapshotCollector) -> Self {
         let context_events = events.clone();
-        let handle = tokio::spawn(with_dispatcher_async(
+        let handle = buck2_util::command_activity::spawn(with_dispatcher_async(
             context_events,
             buck2_util::async_move_clone!(events, collector, {
                 let mut interval = tokio::time::interval(Duration::from_secs(1));

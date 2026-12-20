@@ -104,7 +104,15 @@ impl CommandLifecycleObserver for EventForwarder {
         let (items_tx, items_rx) = mpsc::unbounded_channel();
         let (ended_tx, ended_rx) = oneshot::channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        runtime.spawn(forward(slot, run, items_rx, queued.dupe(), ended_rx));
+        runtime.spawn(
+            buck2_util::command_activity::CommandActivity::capture().scope(forward(
+                slot,
+                run,
+                items_rx,
+                queued.dupe(),
+                ended_rx,
+            )),
+        );
         Some(Box::new(Forwarding {
             items: items_tx,
             queued,
@@ -291,7 +299,10 @@ async fn launch(shared: &Arc<Shared>, run: &Run) -> Option<Helper> {
     let launched = {
         let shared = shared.dupe();
         let (program, working_dir) = (run.program.clone(), run.working_dir.clone());
-        tokio::task::spawn_blocking(move || shared.launcher.launch(&program, &working_dir)).await
+        buck2_util::command_activity::spawn_blocking(move || {
+            shared.launcher.launch(&program, &working_dir)
+        })
+        .await
     };
     match launched {
         Ok(Ok(helper)) => Some(helper),

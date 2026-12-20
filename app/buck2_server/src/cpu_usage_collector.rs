@@ -30,7 +30,7 @@ impl CpuUsageCollector {
     pub(crate) fn new() -> buck2_error::Result<Self> {
         let start = Arc::new(Mutex::new(None));
         let handle = start.dupe();
-        tokio::task::spawn_blocking(move || {
+        buck2_util::command_activity::spawn_blocking(move || {
             *handle.lock().unwrap() = HostCpuUsage::get().ok();
         });
         Ok(Self { start })

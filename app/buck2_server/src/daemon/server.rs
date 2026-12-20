@@ -95,6 +95,7 @@ use buck2_server_ctx::streaming_request_handler::StreamingRequestHandler;
 use buck2_server_ctx::test_command::TEST_COMMAND;
 use buck2_server_starlark_debug::run::run_dap_server_command;
 use buck2_test::executor_launcher::get_all_test_executors;
+use buck2_util::command_activity::CommandActivity;
 use buck2_util::system_stats::container_memory_limit_bytes;
 use buck2_util::system_stats::num_cores;
 use buck2_util::system_stats::system_memory_stats;
@@ -183,11 +184,11 @@ enum CommandState {
 
 struct CommandGuard(Arc<DaemonInactivityConfig>);
 
-impl CommandGuard {
-    // A streaming RPC returns before its command completes.
-    fn hold_until_closed(self, response: Response<ResponseStream>) -> Response<ResponseStream> {
-        response.map(|stream| Box::pin(DropTogether::new(stream, self)) as ResponseStream)
-    }
+fn hold_until_closed(
+    activity: CommandActivity,
+    response: Response<ResponseStream>,
+) -> Response<ResponseStream> {
+    response.map(|stream| Box::pin(DropTogether::new(stream, activity)) as ResponseStream)
 }
 
 impl Drop for CommandGuard {
@@ -248,7 +249,7 @@ impl DaemonInactivityConfig {
     }
 
     #[allow(clippy::result_large_err)]
-    fn start_command(self: &Arc<Self>) -> Result<CommandGuard, Status> {
+    fn start_command(self: &Arc<Self>) -> Result<CommandActivity, Status> {
         let mut state = self.commands.lock();
         match &mut *state {
             CommandState::Expired => {
@@ -260,13 +261,13 @@ impl DaemonInactivityConfig {
                 self.changed.notify_one();
             }
         }
-        Ok(CommandGuard(self.clone()))
+        Ok(CommandActivity::new(CommandGuard(self.clone())))
     }
 
     async fn start_bidirectional(
         self: &Arc<Self>,
         first: impl Future<Output = Result<Option<StreamingRequest>, Status>>,
-    ) -> Result<(CommandGuard, Request<StreamingRequest>), Status> {
+    ) -> Result<(CommandActivity, Request<StreamingRequest>), Status> {
         // The client can take longer than the idle interval to send its context.
         let activity = self.start_command()?;
         match first.await? {
@@ -595,11 +596,15 @@ impl Drop for PendingRegistration {
         let context = std::mem::take(&mut self.context);
         let generation = self.generation;
         let published = self.published;
-        server.0.rt.clone().spawn(async move {
-            server
-                .evict_failed_registration(&context, generation, published)
-                .await;
-        });
+        server
+            .0
+            .rt
+            .clone()
+            .spawn(CommandActivity::capture().scope(async move {
+                server
+                    .evict_failed_registration(&context, generation, published)
+                    .await;
+            }));
     }
 }
 
@@ -752,7 +757,7 @@ impl BuckdServer {
                 context.tenant_identity.clone(),
             )
         {
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+            if let Err(error) = buck2_util::command_activity::spawn_blocking(move || {
                 retire(&identity.project_root, &identity.isolation, generation)
             })
             .await
@@ -1413,7 +1418,7 @@ impl BuckdServer {
     /// invoked function has the ability to stream events to the caller.
     async fn run_streaming<Req, Res, PartialRes, F>(
         &self,
-        activity: CommandGuard,
+        activity: CommandActivity,
         req: Request<Req>,
         opts: impl StreamingCommandOptions<Req>,
         func: F,
@@ -1442,16 +1447,17 @@ impl BuckdServer {
         });
 
         let mut observed_command = ObservedCommand::default();
-        match self
-            .run_streaming_erased(command, &mut observed_command)
+        match activity
+            .clone()
+            .scope(self.run_streaming_erased(command, &mut observed_command))
             .await
         {
-            Ok(resp) => Ok(activity.hold_until_closed(resp)),
+            Ok(resp) => Ok(hold_until_closed(activity, resp)),
             Err(e) => {
                 let e = error_before_stream(self.0.cert_state.dupe(), e).await;
                 // The error is the result of a command that was observed to start.
                 observed_command.end(&error_to_command_result(e.dupe()));
-                Ok(activity.hold_until_closed(error_to_response_stream(e)))
+                Ok(hold_until_closed(activity, error_to_response_stream(e)))
             }
         }
     }
@@ -1468,10 +1474,10 @@ impl BuckdServer {
         func: F,
     ) -> Result<Response<CommandResult>, Status> {
         opts.pre_run(self)?;
-        let _activity = self.0.inactivity_config.start_command()?;
+        let activity = self.0.inactivity_config.start_command()?;
 
         let req = req.into_inner();
-        let result = func(req).await;
+        let result = activity.clone().scope(func(req)).await;
         Ok(Response::new(result_to_command_result(result)))
     }
 
@@ -1693,9 +1699,12 @@ where
     // We run the event consumer on new non-tokio thread to avoid the consumer task from getting stuck behind
     // another tokio task in its lifo task slot. See T96012305 and https://github.com/tokio-rs/tokio/issues/4323 for more
     // information.
-    let merge_task = thread_spawn("pump-events", move || {
-        pump_events(events, state, observed_command, output_send);
-    });
+    let merge_task = thread_spawn(
+        "pump-events",
+        CommandActivity::capture().wrap(move || {
+            pump_events(events, state, observed_command, output_send);
+        }),
+    );
     if let Err(e) = merge_task {
         return error_to_response_stream(
             buck2_error::Error::from(e).context("failed to spawn pump-events"),
@@ -1832,25 +1841,21 @@ async fn recent_alloc_dump_response(
     inactivity: &Arc<DaemonInactivityConfig>,
     write: impl FnOnce() -> buck2_error::Result<()> + Send + 'static,
 ) -> Result<Response<UnstableRecentAllocDumpResponse>, Status> {
-    // Cancelling the RPC detaches a running blocking write.
-    // Both the writer and the response handler must finish before the daemon can idle.
-    let activity = Arc::new(inactivity.start_command()?);
-    let writer = activity.clone();
-    tokio::task::spawn_blocking(move || {
-        let _activity = writer;
-        write()
-    })
-    .await
-    .map_err(|e| Status::internal(format!("recent alloc dump task failed: {e}")))?
-    .map_err(|e| {
-        // Input errors mean profiling or the recent-allocation ring is unavailable.
-        let msg = format!("failed to dump recent allocations: {e:#}");
-        if e.has_tag(buck2_error::ErrorTag::Input) {
-            Status::failed_precondition(msg)
-        } else {
-            Status::internal(msg)
-        }
-    })?;
+    let activity = inactivity.start_command()?;
+    activity
+        .clone()
+        .scope(async move { buck2_util::command_activity::spawn_blocking(write).await })
+        .await
+        .map_err(|e| Status::internal(format!("recent alloc dump task failed: {e}")))?
+        .map_err(|e| {
+            // Input errors mean profiling or the recent-allocation ring is unavailable.
+            let msg = format!("failed to dump recent allocations: {e:#}");
+            if e.has_tag(buck2_error::ErrorTag::Input) {
+                Status::failed_precondition(msg)
+            } else {
+                Status::internal(msg)
+            }
+        })?;
     Ok(Response::new(UnstableRecentAllocDumpResponse {}))
 }
 
@@ -1908,16 +1913,18 @@ impl DaemonApi for BuckdServer {
                 }
                 crate::active_commands::broadcast_shutdown(&reason);
                 let data = self.0.clone();
-                self.0.rt.spawn(async move {
-                    futures::stream::iter(evictions)
-                        .map(|eviction| eviction.completed)
-                        .buffer_unordered(16)
-                        .collect::<Vec<_>>()
-                        .await;
-                    // Every generation's work has drained, so the daemon shuts down normally;
-                    // an eviction that does not drain is ended by its watchdog instead.
-                    data.daemon_shutdown.start_shutdown(reason, timeout);
-                });
+                self.0
+                    .rt
+                    .spawn(CommandActivity::capture().scope(async move {
+                        futures::stream::iter(evictions)
+                            .map(|eviction| eviction.completed)
+                            .buffer_unordered(16)
+                            .collect::<Vec<_>>()
+                            .await;
+                        // Every generation's work has drained, so the daemon shuts down normally;
+                        // an eviction that does not drain is ended by its watchdog instead.
+                        data.daemon_shutdown.start_shutdown(reason, timeout);
+                    }));
             } else {
                 self.0.daemon_shutdown.start_shutdown(reason, timeout);
             }
@@ -2455,53 +2462,64 @@ impl DaemonApi for BuckdServer {
         req: Request<buck2_cli_proto::UnstableRegisterTenantRequest>,
     ) -> Result<Response<buck2_cli_proto::UnstableRegisterTenantResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
-        let req = req.into_inner();
-        let context = req
-            .context
-            .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        // A rejected materializer database belongs to one generation of the tenant. That
-        // generation is evicted, bounded as a client's direct eviction is, so that the
-        // registration below creates one with a fresh database. The daemon keeps serving
-        // through the eviction even when the generation was its only tenant.
-        if let Some(rejected) = &req.reject_materializer_state {
-            let data = self.0.daemon_state.data();
-            let current = data
-                .tenant_generation_for_client_context(&context)
-                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
-            // A generation whose metadata cannot be read is still initializing or already
-            // replaced, so it is not the one that produced the rejected database.
-            if let Some(generation) = current
-                && data
+        self.0
+            .inactivity_config
+            .start_command()?
+            .scope(async {
+                let req = req.into_inner();
+                let context = req
+                    .context
+                    .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
+                // A rejected materializer database belongs to one generation of the tenant. That
+                // generation is evicted, bounded as a client's direct eviction is, so that the
+                // registration below creates one with a fresh database. The daemon keeps serving
+                // through the eviction even when the generation was its only tenant.
+                if let Some(rejected) = &req.reject_materializer_state {
+                    let data = self.0.daemon_state.data();
+                    let current = data
+                        .tenant_generation_for_client_context(&context)
+                        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+                    // A generation whose metadata cannot be read is still initializing or already
+                    // replaced, so it is not the one that produced the rejected database.
+                    if let Some(generation) = current
+                        && data
+                            .proxy_metadata(&context, generation)
+                            .ok()
+                            .and_then(|metadata| metadata.materializer_state_identity)
+                            .is_some_and(|identity| identity.to_string() == *rejected)
+                        && let Some(eviction) = data
+                            .evict_tenant_generation_for_replacement(&context, generation)
+                            .map_err(|error| Status::internal(format!("{error:#}")))?
+                    {
+                        super::proxies::arm_tenant_eviction_watchdog(
+                            &eviction,
+                            Duration::from_secs(10),
+                        );
+                        eviction.completed.await;
+                    }
+                }
+                let (generation, _) = self
+                    .register_tenant_with_proxy(
+                        &context,
+                        req.reject_materializer_state.map(Into::into),
+                    )
+                    .await?;
+                let materializer_state_identity = self
+                    .0
+                    .daemon_state
+                    .data()
                     .proxy_metadata(&context, generation)
-                    .ok()
-                    .and_then(|metadata| metadata.materializer_state_identity)
-                    .is_some_and(|identity| identity.to_string() == *rejected)
-                && let Some(eviction) = data
-                    .evict_tenant_generation_for_replacement(&context, generation)
-                    .map_err(|error| Status::internal(format!("{error:#}")))?
-            {
-                super::proxies::arm_tenant_eviction_watchdog(&eviction, Duration::from_secs(10));
-                eviction.completed.await;
-            }
-        }
-        let (generation, _) = self
-            .register_tenant_with_proxy(&context, req.reject_materializer_state.map(Into::into))
-            .await?;
-        let materializer_state_identity = self
-            .0
-            .daemon_state
-            .data()
-            .proxy_metadata(&context, generation)
-            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?
-            .materializer_state_identity
-            .map(|identity| identity.to_string());
-        Ok(Response::new(
-            buck2_cli_proto::UnstableRegisterTenantResponse {
-                generation,
-                materializer_state_identity,
-            },
-        ))
+                    .map_err(|error| Status::failed_precondition(format!("{error:#}")))?
+                    .materializer_state_identity
+                    .map(|identity| identity.to_string());
+                Ok(Response::new(
+                    buck2_cli_proto::UnstableRegisterTenantResponse {
+                        generation,
+                        materializer_state_identity,
+                    },
+                ))
+            })
+            .await
     }
 
     async fn evict_tenant(
@@ -2512,56 +2530,61 @@ impl DaemonApi for BuckdServer {
         if req.expected_generation.is_none() {
             self.check_if_accepting_requests()?;
         }
-        let _activity = self.0.inactivity_config.start_command()?;
-        let timeout = req.eviction_timeout_ms.map(Duration::from_millis);
-        let context = req
-            .context
-            .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        let eviction = self
-            .0
-            .daemon_state
-            .data()
-            .evict_tenant_generation(&context, req.expected_generation)
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        let shutting_down = eviction
-            .as_ref()
-            .is_some_and(|eviction| eviction.final_tenant);
-        // The watchdog stops the whole process tree, which is only a fallback for a shared
-        // daemon; an unshared daemon's eviction is its shutdown.
-        if let (Some(eviction), Some(timeout)) = (&eviction, timeout)
-            && self.0.daemon_state.data().routing().is_shared()
-        {
-            super::proxies::arm_tenant_eviction_watchdog(eviction, timeout);
-        }
-        if shutting_down && req.expected_generation.is_none() && timeout.is_none() {
-            self.shutdown_after_final_tenant_eviction();
-        }
-        if shutting_down && (req.expected_generation.is_some() || timeout.is_some()) {
-            // A fenced or bounded eviction of the final tenant shuts the daemon down once the
-            // eviction completes, whether or not this request waits for it.
-            let completed = eviction.as_ref().map(|eviction| eviction.completed.clone());
-            let server = BuckdServer(self.0.dupe());
-            let shutdown = async move {
-                if let Some(completed) = completed {
-                    completed.await;
+        self.0
+            .inactivity_config
+            .start_command()?
+            .scope(async {
+                let timeout = req.eviction_timeout_ms.map(Duration::from_millis);
+                let context = req
+                    .context
+                    .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
+                let eviction = self
+                    .0
+                    .daemon_state
+                    .data()
+                    .evict_tenant_generation(&context, req.expected_generation)
+                    .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+                let shutting_down = eviction
+                    .as_ref()
+                    .is_some_and(|eviction| eviction.final_tenant);
+                // The watchdog stops the whole process tree, which is only a fallback for a shared
+                // daemon; an unshared daemon's eviction is its shutdown.
+                if let (Some(eviction), Some(timeout)) = (&eviction, timeout)
+                    && self.0.daemon_state.data().routing().is_shared()
+                {
+                    super::proxies::arm_tenant_eviction_watchdog(eviction, timeout);
                 }
-                server.shutdown_after_final_tenant_eviction();
-            };
-            if req.wait_for_completion.unwrap_or(true) {
-                shutdown.await;
-            } else {
-                tokio::spawn(shutdown);
-            }
-        } else if req.wait_for_completion.unwrap_or(true)
-            && let Some(eviction) = &eviction
-        {
-            eviction.completed.clone().await;
-        }
-        Ok(Response::new(EvictTenantResponse {
-            evicted: eviction.is_some(),
-            generation: eviction.as_ref().map_or(0, |eviction| eviction.generation),
-            shutting_down,
-        }))
+                if shutting_down && req.expected_generation.is_none() && timeout.is_none() {
+                    self.shutdown_after_final_tenant_eviction();
+                }
+                if shutting_down && (req.expected_generation.is_some() || timeout.is_some()) {
+                    // A fenced or bounded eviction of the final tenant shuts the daemon down once the
+                    // eviction completes, whether or not this request waits for it.
+                    let completed = eviction.as_ref().map(|eviction| eviction.completed.clone());
+                    let server = BuckdServer(self.0.dupe());
+                    let shutdown = async move {
+                        if let Some(completed) = completed {
+                            completed.await;
+                        }
+                        server.shutdown_after_final_tenant_eviction();
+                    };
+                    if req.wait_for_completion.unwrap_or(true) {
+                        shutdown.await;
+                    } else {
+                        buck2_util::command_activity::spawn(shutdown);
+                    }
+                } else if req.wait_for_completion.unwrap_or(true)
+                    && let Some(eviction) = &eviction
+                {
+                    eviction.completed.clone().await;
+                }
+                Ok(Response::new(EvictTenantResponse {
+                    evicted: eviction.is_some(),
+                    generation: eviction.as_ref().map_or(0, |eviction| eviction.generation),
+                    shutting_down,
+                }))
+            })
+            .await
     }
 
     async fn evict_project_tenants(
@@ -2569,30 +2592,35 @@ impl DaemonApi for BuckdServer {
         req: Request<EvictProjectTenantsRequest>,
     ) -> Result<Response<EvictProjectTenantsResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
-        let req = req.into_inner();
-        let context = req
-            .context
-            .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        let isolation = req
-            .isolation
-            .map(FileNameBuf::try_from)
-            .transpose()
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        let eviction = self
-            .0
-            .daemon_state
-            .data()
-            .evict_project_tenants_for_client_context(&context, isolation)
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        if eviction.final_tenant {
-            self.shutdown_after_final_tenant_eviction();
-        }
-        eviction.completed.await;
-        Ok(Response::new(EvictProjectTenantsResponse {
-            generations: eviction.generations,
-            shutting_down: eviction.final_tenant,
-        }))
+        self.0
+            .inactivity_config
+            .start_command()?
+            .scope(async {
+                let req = req.into_inner();
+                let context = req
+                    .context
+                    .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
+                let isolation = req
+                    .isolation
+                    .map(FileNameBuf::try_from)
+                    .transpose()
+                    .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+                let eviction = self
+                    .0
+                    .daemon_state
+                    .data()
+                    .evict_project_tenants_for_client_context(&context, isolation)
+                    .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+                if eviction.final_tenant {
+                    self.shutdown_after_final_tenant_eviction();
+                }
+                eviction.completed.await;
+                Ok(Response::new(EvictProjectTenantsResponse {
+                    generations: eviction.generations,
+                    shutting_down: eviction.final_tenant,
+                }))
+            })
+            .await
     }
 
     async fn unstable_dice_dump(
@@ -2600,34 +2628,40 @@ impl DaemonApi for BuckdServer {
         req: Request<UnstableDiceDumpRequest>,
     ) -> Result<Response<UnstableDiceDumpResponse>, Status> {
         self.check_if_accepting_requests()?;
-        let _activity = self.0.inactivity_config.start_command()?;
+        self.0
+            .inactivity_config
+            .start_command()?
+            .scope(async {
+                let inner = req.into_inner();
+                let res: buck2_error::Result<_> = try {
+                    let tenant = self
+                        .0
+                        .daemon_state
+                        .data()
+                        .tenant_for_optional_client_context(inner.context.as_ref())
+                        .await?;
+                    let path = inner.destination_path;
+                    let path = Path::new(&path);
+                    let format_proto =
+                        buck2_cli_proto::unstable_dice_dump_request::DiceDumpFormat::try_from(
+                            inner.format,
+                        )
+                        .buck_error_context("Invalid DICE dump format")?;
 
-        let inner = req.into_inner();
-        let res: buck2_error::Result<_> = try {
-            let tenant = self
-                .0
-                .daemon_state
-                .data()
-                .tenant_for_optional_client_context(inner.context.as_ref())
-                .await?;
-            let path = inner.destination_path;
-            let path = Path::new(&path);
-            let format_proto =
-                buck2_cli_proto::unstable_dice_dump_request::DiceDumpFormat::try_from(inner.format)
-                    .buck_error_context("Invalid DICE dump format")?;
+                    tenant
+                        .spawn_dice_dump(path, format_proto)
+                        .await
+                        .with_buck_error_context(|| {
+                            format!("Failed to perform dice dump to {}", path.display())
+                        })?;
 
-            tenant
-                .spawn_dice_dump(path, format_proto)
-                .await
-                .with_buck_error_context(|| {
-                    format!("Failed to perform dice dump to {}", path.display())
-                })?;
+                    UnstableDiceDumpResponse {}
+                };
 
-            UnstableDiceDumpResponse {}
-        };
-
-        res.map(Response::new)
-            .map_err(|e| Status::internal(format!("{e:#}")))
+                res.map(Response::new)
+                    .map_err(|e| Status::internal(format!("{e:#}")))
+            })
+            .await
     }
 
     type AllocativeStream = ResponseStream;
@@ -2637,90 +2671,99 @@ impl DaemonApi for BuckdServer {
     ) -> Result<Response<ResponseStream>, Status> {
         self.check_if_accepting_requests()?;
         let activity = self.0.inactivity_config.start_command()?;
-        self.0
-            .inactivity_config
-            .note_activity(DaemonActivity::Other);
+        activity
+            .clone()
+            .scope(async {
+                self.0
+                    .inactivity_config
+                    .note_activity(DaemonActivity::Other);
 
-        let res: buck2_error::Result<_> = try {
-            let client_ctx = req.get_ref().client_context()?;
-            let soft_error_context = Arc::new(SoftErrorContext::new(
-                &client_ctx.buck2_hard_error,
-                &client_ctx.buck2_show_soft_errors,
-            )?);
-            let trace_id = client_ctx
-                .trace_id
-                .parse()
-                .map_err(buck2_error::Error::from)?;
-            let (event_log_sender, event_log_events) = client_ctx
-                .daemon_event_log
-                .as_ref()
-                .map(|_| daemon_event_log(soft_error_context.dupe()))
-                .unzip();
-            let (event_source, dispatcher) = self
-                .0
-                .daemon_state
-                .prepare_events(trace_id, event_log_sender)
-                .await?;
-            let dispatcher = dispatcher.with_soft_error_context(soft_error_context);
-            let active_command = ActiveCommand::new(&dispatcher, client_ctx.sanitized_argv.clone());
-            let tenant = self
-                .0
-                .daemon_state
-                .data()
-                .tenant_for_client_context(client_ctx)
-                .await?;
-            if let Some(event_log_events) = event_log_events
-                && let Some(request) = &client_ctx.daemon_event_log
-                && let Some(event_log) = event_log_events
-                    .write(client_ctx, request, &tenant.repo.paths)
-                    .await?
-            {
-                dispatcher.instant_event(event_log);
-            }
-            (event_source, dispatcher, active_command, tenant)
-        };
-
-        let (event_source, dispatcher, active_command, tenant) = match res {
-            Ok(v) => v,
-            Err(e) => return Ok(activity.hold_until_closed(error_to_response_stream(e))),
-        };
-
-        let ActiveCommand {
-            guard,
-            daemon_shutdown_channel,
-            state,
-        } = active_command;
-
-        let this = self.0.dupe();
-        let req = req.into_inner();
-        let cancellation = tenant.cancellation.clone();
-        Ok(activity.hold_until_closed(streaming(
-            event_source,
-            state,
-            ObservedCommand::default(),
-            dispatcher.dupe(),
-            daemon_shutdown_channel,
-            &cancellation,
-            move |_| {
-                async move {
-                    let result = try {
-                        spawn_allocative(
-                            this,
-                            tenant.repo.dupe(),
-                            AbsPathBuf::try_from(req.output_path)?,
-                            dispatcher.dupe(),
-                        )
+                let res: buck2_error::Result<_> = try {
+                    let client_ctx = req.get_ref().client_context()?;
+                    let soft_error_context = Arc::new(SoftErrorContext::new(
+                        &client_ctx.buck2_hard_error,
+                        &client_ctx.buck2_show_soft_errors,
+                    )?);
+                    let trace_id = client_ctx
+                        .trace_id
+                        .parse()
+                        .map_err(buck2_error::Error::from)?;
+                    let (event_log_sender, event_log_events) = client_ctx
+                        .daemon_event_log
+                        .as_ref()
+                        .map(|_| daemon_event_log(soft_error_context.dupe()))
+                        .unzip();
+                    let (event_source, dispatcher) = self
+                        .0
+                        .daemon_state
+                        .prepare_events(trace_id, event_log_sender)
                         .await?;
-                        AllocativeResponse {}
-                    };
-                    dispatcher.command_result(result_to_command_result(result));
+                    let dispatcher = dispatcher.with_soft_error_context(soft_error_context);
+                    let active_command =
+                        ActiveCommand::new(&dispatcher, client_ctx.sanitized_argv.clone());
+                    let tenant = self
+                        .0
+                        .daemon_state
+                        .data()
+                        .tenant_for_client_context(client_ctx)
+                        .await?;
+                    if let Some(event_log_events) = event_log_events
+                        && let Some(request) = &client_ctx.daemon_event_log
+                        && let Some(event_log) = event_log_events
+                            .write(client_ctx, request, &tenant.repo.paths)
+                            .await?
+                    {
+                        dispatcher.instant_event(event_log);
+                    }
+                    (event_source, dispatcher, active_command, tenant)
+                };
 
-                    drop(guard);
-                }
-                .boxed()
-            },
-            &self.0.rt,
-        )))
+                let (event_source, dispatcher, active_command, tenant) = match res {
+                    Ok(v) => v,
+                    Err(e) => return Ok(hold_until_closed(activity, error_to_response_stream(e))),
+                };
+
+                let ActiveCommand {
+                    guard,
+                    daemon_shutdown_channel,
+                    state,
+                } = active_command;
+
+                let this = self.0.dupe();
+                let req = req.into_inner();
+                let cancellation = tenant.cancellation.clone();
+                Ok(hold_until_closed(
+                    activity,
+                    streaming(
+                        event_source,
+                        state,
+                        ObservedCommand::default(),
+                        dispatcher.dupe(),
+                        daemon_shutdown_channel,
+                        &cancellation,
+                        move |_| {
+                            async move {
+                                let result = try {
+                                    spawn_allocative(
+                                        this,
+                                        tenant.repo.dupe(),
+                                        AbsPathBuf::try_from(req.output_path)?,
+                                        dispatcher.dupe(),
+                                    )
+                                    .await?;
+                                    AllocativeResponse {}
+                                };
+                                dispatcher.command_result(result_to_command_result(result));
+
+                                drop(guard);
+                            }
+                            .boxed()
+                        },
+                        &self.0.rt,
+                    ),
+                ))
+            })
+            .await
     }
 
     type Profile2Stream = ResponseStream;
@@ -3690,17 +3733,129 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cancelled_streaming_body_keeps_daemon_active() {
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
+        // Test-only exception: exercise a blocked poll on another runtime worker in real time.
+        let config = DaemonInactivityConfig::try_new(Some(1), false).unwrap();
+        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+        let (started, polling) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut command = config
+            .start_command()
+            .unwrap()
+            .scope(async {
+                StreamingCommand::start(move |dispatcher| {
+                    async move {
+                        started.send(()).unwrap();
+                        blocked.recv().unwrap();
+                        dispatcher.command_result(error_to_command_result(buck2_error!(
+                            ErrorTag::Input,
+                            "body result"
+                        )));
+                    }
+                    .boxed()
+                })
+            })
+            .await;
+        polling.await.unwrap();
+        assert!(futures::poll!(&mut expiry).is_pending());
+        command.drop_response();
+        check_stream_release(expiry, release).await;
+    }
+
+    async fn check_stream_release(
+        mut expiry: Pin<Box<impl Future<Output = buck2_data::DaemonShutdown>>>,
+        release: std::sync::mpsc::Sender<()>,
+    ) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+        let released = Instant::now();
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(60), expiry).await.unwrap();
+        assert!(released.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cancelled_dice_dump_stays_active_until_writer_finishes() {
+        check_cancelled_writer(|config, write| async move {
+            config
+                .start_command()
+                .unwrap()
+                .scope(crate::daemon::dice_dump::write_dump(write))
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cancelled_allocative_stays_active_until_writer_finishes() {
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
+        // Test-only exception: use the same one-second interval as the blocked command test.
+        let config = DaemonInactivityConfig::try_new(Some(1), false).unwrap();
+        let mut expiry = Box::pin(inactivity_timeout(config.clone()));
+        let (started, writing) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (body, cancelled) = oneshot::channel::<()>();
+        let mut command = config
+            .start_command()
+            .unwrap()
+            .scope(async {
+                StreamingCommand::start(move |_| {
+                    async move {
+                        let _body = body;
+                        crate::daemon::server_allocative::write_flamegraph(move || {
+                            started.send(()).unwrap();
+                            blocked.recv().unwrap();
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    .boxed()
+                })
+            })
+            .await;
+        writing.await.unwrap();
+        assert!(futures::poll!(&mut expiry).is_pending());
+        command.drop_response();
+        assert!(
+            timeout(Duration::from_secs(60), cancelled)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        command.wait_for_pump_exit().await;
+        check_stream_release(expiry, release).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_cancelled_alloc_dump_stays_active_until_writer_finishes() {
+        check_cancelled_writer(|config, write| async move {
+            recent_alloc_dump_response(&config, write).await.unwrap();
+        })
+        .await;
+    }
+
+    async fn check_cancelled_writer<F: Future<Output = ()>>(
+        run: impl FnOnce(
+            Arc<DaemonInactivityConfig>,
+            Box<dyn FnOnce() -> buck2_error::Result<()> + Send>,
+        ) -> F,
+    ) {
         let config = DaemonInactivityConfig::try_new(Some(60), false).unwrap();
         let mut expiry = Box::pin(inactivity_timeout(config.clone()));
         let (started, writing) = oneshot::channel();
         let (release, blocked) = oneshot::channel();
-        let mut rpc = Box::pin(recent_alloc_dump_response(&config, move || {
-            started.send(()).unwrap();
-            blocked.blocking_recv().unwrap();
-            Ok(())
-        }));
+        let mut rpc = Box::pin(run(
+            config.clone(),
+            Box::new(move || {
+                started.send(()).unwrap();
+                blocked.blocking_recv().unwrap();
+                Ok(())
+            }),
+        ));
         assert!(futures::poll!(&mut rpc).is_pending());
         writing.await.unwrap();
         assert!(futures::poll!(&mut expiry).is_pending());
@@ -3766,7 +3921,7 @@ mod tests {
         let (guard, context) = request.await.unwrap();
         assert!(context.get_ref().client_context().is_ok());
         let stream: ResponseStream = Box::pin(stream::iter([Ok(MultiCommandProgress::default())]));
-        let mut response = guard.hold_until_closed(Response::new(stream)).into_inner();
+        let mut response = hold_until_closed(guard, Response::new(stream)).into_inner();
         tokio::time::advance(Duration::from_secs(120)).await;
         assert!(futures::poll!(&mut expiry).is_pending());
         response.next().await.unwrap().unwrap();

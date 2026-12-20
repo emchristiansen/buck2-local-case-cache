@@ -384,7 +384,7 @@ impl DaemonEventLogEvents {
             .display()
             .to_string();
         let writer = Writer::new(Logs::new(logs, &self.soft_errors), &trace_id);
-        tokio::spawn(write_events(writer, self, active));
+        buck2_util::command_activity::spawn(write_events(writer, self, active));
 
         Ok(buck2_data::DaemonEventLog {
             path,
