@@ -125,6 +125,8 @@ ACCOUNT_HOME_DIR_ENV = "--account-home-dir-env"
 _BIN_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 
 def cargo_test_runtime_attrs() -> dict[str, Attr]:
+    workspace_manifest = read_root_config("rust", "workspace_manifest", None)
+    default_test_path = read_root_config("rust", "default_test_path", None)
     return {
         "cargo_bin_exes": attrs.dict(
             key = attrs.string(),
@@ -153,9 +155,8 @@ def cargo_test_runtime_attrs() -> dict[str, Attr]:
                 if configured.
             """,
         ),
-        "_workspace_manifest": attrs.option(
-            attrs.source(),
-            default = read_root_config("rust", "workspace_manifest", None),
+        "_workspace_manifest": attrs.source(
+            default = workspace_manifest,
             doc = """
                 If configured, the repository's root manifest is an input of every runner test at
                 its project path, so a test that finds the workspace root by its
@@ -163,17 +164,17 @@ def cargo_test_runtime_attrs() -> dict[str, Attr]:
                 on a worker too. The target must give the source file itself
                 (`export_file` with `mode = "reference"`).
             """,
-        ),
-        "_default_runtime_tools": attrs.option(
-            attrs.dep(providers = [RuntimeToolsInfo]),
-            default = read_root_config("rust", "default_test_path", None),
+        ) if workspace_manifest else attrs.option(attrs.source(), default = None),
+        "_default_runtime_tools": attrs.dep(
+            providers = [RuntimeToolsInfo],
+            default = default_test_path,
             doc = """
                 The tools directory a runner test gets on PATH when it names no
                 `runtime_tools` and sets no PATH in `env` or `run_env`: the
                 repository's common devshell programs, so a test that runs `git`
                 or `jj` by name finds the pinned one locally and on a worker.
             """,
-        ),
+        ) if default_test_path else attrs.option(attrs.dep(providers = [RuntimeToolsInfo]), default = None),
         "extra_resources": attrs.list(
             attrs.source(allow_directory = True),
             default = [],
