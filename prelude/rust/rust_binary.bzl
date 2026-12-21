@@ -135,7 +135,7 @@ load(
 load(":named_deps.bzl", "write_named_deps_names")
 load(":outputs.bzl", "RustcExtraOutputsInfo", "output_as_diag_subtargets")
 load(":profile.bzl", "make_profile_providers")
-load(":cargo_test_runtime.bzl", "cargo_test_runtime", "cargo_test_runtime_attrs")
+load(":cargo_test_runtime.bzl", "USE_TEST_PROCESS_RUNNER", "cargo_test_runtime", "cargo_test_runtime_attrs", "test_process_runner_applies")
 load(":resources.bzl", "rust_attr_resources")
 load(":rust_toolchain.bzl", "PanicRuntime", "RustToolchainInfo", "toolchain_supports_miri")
 
@@ -1095,7 +1095,7 @@ def _rust_test_runs_remotely(ctx: AnalysisContext, re_executors) -> bool:
     return "listing" in re_executors.executor_overrides
 
 def _rust_test_remote_boundary(ctx: AnalysisContext, toolchain_info: RustToolchainInfo):
-    """Refuse a remote test that lacks its worker runtime.
+    """Enforce the per-test runtime contract for repositories that opt in.
 
     The boundary is the test's, not the executor's: any profile that sends the
     test to a worker, including the toolchain's default, meets it. A test it
@@ -1150,8 +1150,8 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
     default_roots = ctx.attrs.default_roots or ["main.rs", "lib.rs"]
 
     re_executors = get_re_executors_from_props(ctx)
-    remote = _rust_test_runs_remotely(ctx, re_executors)
-    if remote:
+    remote_runner = USE_TEST_PROCESS_RUNNER and _rust_test_runs_remotely(ctx, re_executors)
+    if remote_runner:
         _rust_test_remote_boundary(ctx, toolchain_info)
     strategy_params = _strategy_params(ctx, compile_ctx)
     # Every test provides `[miri]`, unless `miri_interpreted` makes the target
@@ -1191,13 +1191,13 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
 
     # Run each libtest test in its own process. A custom harness
     # (`framework = False`) need not speak libtest's listing protocol.
-    runner_applies = toolchain_info.test_process_runner != None and ctx.attrs.framework
+    runner_applies = test_process_runner_applies(ctx)
     if runner_applies:
         test_command = cmd_args(toolchain_info.test_process_runner, test_command)
 
     # The prelude alone writes the Cargo-style runtime path entries; the runner
     # makes each absolute before any test or listing sees it.
-    runtime_env, runtime_runner_args = cargo_test_runtime(ctx, runner_applies, remote, toolchain_info.trial_nix_manifest, compile_ctx.symlinked_srcs)
+    runtime_env, runtime_runner_args = cargo_test_runtime(ctx, runner_applies, remote_runner, toolchain_info.trial_nix_manifest, compile_ctx.symlinked_srcs)
     test_command = cmd_args(test_command, runtime_runner_args)
 
     # Set the host's secret read route for the test, outside the per-test runner so

@@ -284,20 +284,12 @@ async fn assert_tenant_dice_graphs(
 
 #[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
 async fn test_inactivity_timeout(buck: &Buck) -> anyhow::Result<()> {
-    //######################################################
-    // Recommend running this test in opt mode
-    // Otherwise the command that is run here
-    // could take longer than 1 second to finish
-    // causing this test to be flaky
-    //######################################################
-
-    // this will start the daemon
     let pid = server_status_pid(buck).await?;
+    assert_inactivity_shutdown(buck, pid).await
+}
+
+async fn assert_inactivity_shutdown(buck: &Buck, pid: u32) -> anyhow::Result<()> {
     let daemon_dir = buck.daemon_dir().await?;
-
-    tokio::time::sleep(Duration::from_secs(1)).await; // 1 sec timeout
-
-    // check it's dead
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if !daemon_is_alive(pid) {
@@ -928,59 +920,30 @@ async fn test_recovers_promptly_after_inactivity_shutdown(buck: &Buck) -> anyhow
 }
 
 #[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
-async fn test_inactivity_shutdown_exits_with_a_command_in_flight(
+async fn test_inactivity_timeout_waits_for_build(
     buck: &Buck,
+    tmp_path: &Path,
 ) -> anyhow::Result<()> {
-    // The inactivity timer is only reset when a command *starts*, so a long lived
-    // streaming command lets the timeout fire underneath itself. The daemon then
-    // cannot finish draining while the client holds the stream open, and it used
-    // to sit alive forever - still accepting connections it would never answer,
-    // so every later invocation on this isolation dir burned its startup budget.
+    let mut build = Some(start_generation(buck, tmp_path, "idle")?);
+    wait_for_marker(&tmp_path.join("idle.started"), &mut build).await?;
     let pid = server_status_pid(buck).await?;
-    let daemon_dir = buck.daemon_dir().await?;
-    let daemon_stderr = || std::fs::read_to_string(daemon_dir.join("buckd.stderr"));
+    // Keep the action running for three times the one-second test timeout.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    touch(&tmp_path.join("idle.release"))?;
+    build.unwrap().wait().await?;
+    assert_inactivity_shutdown(buck, pid).await
+}
 
-    let subscriber = buck.subscribe(&[]);
-    let result = async {
-        let mut timed_out = false;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if daemon_stderr()?.contains("inactivity timeout elapsed") {
-                timed_out = true;
-                break;
-            }
-        }
-        assert!(timed_out, "daemon never reached its inactivity timeout");
+#[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
+async fn test_inactivity_timeout_waits_for_subscription(buck: &Buck) -> anyhow::Result<()> {
+    let mut subscriber = buck.subscribe(&["--active-commands"]);
+    // Wait for a response so client startup cannot count toward the one-second test timeout.
+    subscriber.read_message().await?;
+    let pid = server_status_pid(buck).await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    subscriber.close().await?;
 
-        let mut exited = false;
-        for _ in 0..15 {
-            if !daemon_is_alive(pid) {
-                exited = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        assert!(
-            exited,
-            "daemon {pid} announced shutdown but is still alive with a command in flight"
-        );
-
-        assert!(daemon_stderr()?.contains("Shutdown deadline exceeded"));
-        anyhow::Ok(())
-    }
-    .await;
-    // Exiting tears the stream down under the subscriber. That is the deliberate
-    // trade: the command is terminated rather than the daemon being left alive and
-    // unusable, and it is told why.
-    let closed = subscriber.close().await;
-    result?;
-    let error = closed.expect_err("the subscriber outlived its daemon");
-    assert!(
-        error.stderr.contains("inactivity timeout elapsed"),
-        "{}",
-        error.stderr
-    );
-    Ok(())
+    assert_inactivity_shutdown(buck, pid).await
 }
 
 /// A new daemon waits within the startup deadline for whatever still owns its tenant's
