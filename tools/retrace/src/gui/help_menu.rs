@@ -25,7 +25,10 @@ use super::markdown::Block;
 use super::widgets;
 use crate::build_id;
 use crate::config;
+use crate::drive::Outside;
+use crate::drive::Refused;
 use crate::ingest;
+use crate::report;
 
 /// The Help window's key among the popups.
 pub const KEY: &str = "Help";
@@ -37,7 +40,7 @@ const README: &str = include_str!("../../README.md");
 /// The documents under `docs/` that help someone use retrace, each by where it is in
 /// retrace's source tree, as [`README_FILE`] is. The first is the page to start with and the
 /// rest are reference.
-const DOCS: [(&str, &str); 5] = [
+const DOCS: [(&str, &str); 6] = [
     (
         "docs/getting-started.md",
         include_str!("../../docs/getting-started.md"),
@@ -49,6 +52,8 @@ const DOCS: [(&str, &str); 5] = [
         "docs/integrations.md",
         include_str!("../../docs/integrations.md"),
     ),
+    // the same text as `retrace ctl help` prints
+    ("docs/driving.md", crate::drive::MANUAL),
 ];
 
 /// The README's section for people who change retrace. It is not a help page.
@@ -59,22 +64,39 @@ const OVERVIEW: &str = "Overview";
 
 const ABOUT: &str = "About retrace";
 
+/// The page that starts a report of a problem, and the button at the end of the bar that opens
+/// it.
+pub const REPORT: &str = "Report a problem";
+
+/// What the Help menu calls the item that opens that page.
+const REPORT_ITEM: &str = "Report a problem\u{2026}";
+
 /// What retrace is, in a line.
 const WHAT: &str = "A viewer for Buck2 build traces.";
 
 /// What stands for a version until retrace has version numbers.
-const VERSION: &str = "Beta";
+pub const VERSION: &str = "Beta";
 
 /// Where Buck2, which retrace is a part of, is on the web: what the link is called, what it
-/// shows and where it leads. The source is also where a bug is reported.
+/// shows and where it leads.
 const LINKS: [(&str, &str, &str); 2] = [
     ("Buck2", "buck2.build", "https://buck2.build"),
     (
-        "Source and bug reports",
+        "Source",
         "github.com/facebook/buck2",
         "https://github.com/facebook/buck2",
     ),
 ];
+
+/// What the About page calls the place where a problem is reported.
+const PROBLEMS: &str = "Problems";
+
+/// What the About page calls the place where a question goes, in a build that has a way of its
+/// own to start a report.
+const QUESTIONS: &str = "Questions";
+
+/// What comes before that place on the page that starts a report.
+const A_QUESTION_GOES_TO: &str = "A question goes to";
 
 /// The version line: [`VERSION`], with what the `build` is known by once that is known.
 fn version(build: Option<&str>) -> String {
@@ -226,6 +248,7 @@ fn page_of(from: &Page, target: &str) -> Option<usize> {
 enum Topic {
     Page(usize),
     About,
+    Report,
 }
 
 impl Topic {
@@ -233,8 +256,61 @@ impl Topic {
         match self {
             Topic::Page(page) => &pages()[page].title,
             Topic::About => ABOUT,
+            Topic::Report => REPORT,
         }
     }
+}
+
+/// What became of a copy of a report's lines: the lines that were copied, or why none were.
+type Copied = Result<String, Refused>;
+
+/// Where it is kept what became of a copy of a report's lines since the page that starts a
+/// report was chosen. That is all the page keeps: the command it names is the one on screen,
+/// and "Copied." is said only of the lines that it shows.
+fn copied_id() -> egui::Id {
+    egui::Id::new("report a problem")
+}
+
+/// Opens the Help window on the page that starts a report of a problem.
+pub fn show_report(ctx: &egui::Context) {
+    show_topic(ctx, Topic::Report);
+}
+
+/// How wide a button that says `text` in the font of `style` is.
+fn button_width(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER);
+    text.size().x + 2.0 * ui.spacing().button_padding.x
+}
+
+/// The end of the bar, at the right of the window: the button that starts a report of a
+/// problem, and the version, which opens the About page. They are drawn only where the bar
+/// has room for both after what is on it: with less room they would be drawn over the rest
+/// of the bar, or outside the window. The Help menu has both.
+pub fn bar_end(ui: &mut egui::Ui) {
+    let needed = button_width(ui, REPORT, egui::TextStyle::Body)
+        + ui.spacing().item_spacing.x
+        + button_width(ui, VERSION, egui::TextStyle::Button);
+    if ui.available_width() < needed {
+        return;
+    }
+    // from the right edge inward: the version is the last thing on the bar
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // in the ink of the bar's other words: the fainter ink is hard to read on the bar
+        let version = egui::Button::new(VERSION).frame(false);
+        if ui
+            .add(version)
+            .on_hover_text("The version of this retrace: a press says more about it")
+            .clicked()
+        {
+            show_topic(ui.ctx(), Topic::About);
+        }
+        if ui.small_button(REPORT).clicked() {
+            show_report(ui.ctx());
+        }
+    });
 }
 
 /// The Help window's state. It is kept in the egui context rather than with an open command:
@@ -263,6 +339,13 @@ fn show_topic(ctx: &egui::Context, topic: Topic) {
     widgets::popup_raise(ctx, KEY);
 }
 
+/// Opens the Help window on the page to start with.
+pub fn show_start(ctx: &egui::Context) {
+    if let Some(start) = pages().iter().position(|page| page.part == Part::Start) {
+        show_topic(ctx, Topic::Page(start));
+    }
+}
+
 /// Closes the Help window.
 pub fn close(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove_temp::<Shown>(shown_id()));
@@ -274,7 +357,7 @@ pub fn close(ctx: &egui::Context) {
 /// the Help window itself, and either way it is used up here.
 pub fn close_on_shift_escape(ctx: &egui::Context) -> bool {
     let pressed = widgets::take_close_all(ctx)
-        | ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape));
+        | ctx.input(|i| super::keys::ViewAct::CloseEveryPopup.is_pressed(i));
     if pressed {
         close(ctx);
     }
@@ -299,7 +382,10 @@ pub fn menu(ui: &mut egui::Ui, app: Option<&mut Ready>) {
     };
     pages_of(ui, Part::Start);
     if let Some(app) = app {
-        if ui.button("Parts of the window, and keys  ?").clicked() {
+        // its key beside it, in the ink of the item's name, as in the View menu
+        let key = egui::RichText::new("?").color(ui.visuals().widgets.inactive.text_color());
+        let parts = egui::Button::new("Parts of the window, and keys").shortcut_text(key);
+        if ui.add(parts).clicked() {
             app.panels.help = true;
             ui.close();
         }
@@ -324,6 +410,10 @@ pub fn menu(ui: &mut egui::Ui, app: Option<&mut Ready>) {
     caption(ui, "Reference");
     pages_of(ui, Part::Reference);
     ui.separator();
+    if ui.button(REPORT_ITEM).clicked() {
+        show_report(ui.ctx());
+        ui.close();
+    }
     if ui.button(ABOUT).clicked() {
         chosen = Some(Topic::About);
     }
@@ -357,6 +447,41 @@ fn places() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// A window's own way to learn what this build is known by.
+type BuildTeller = fn() -> Option<String>;
+
+fn build_teller_id() -> egui::Id {
+    egui::Id::new("what tells the Help window the build")
+}
+
+/// Has `tells` say what this build is known by in the Help window of `ctx`. This is for a
+/// test: left to itself the window reads the file that holds the program, which is done at a
+/// moment no test can choose.
+pub fn build_told_by(ctx: &egui::Context, tells: BuildTeller) {
+    ctx.data_mut(|data| data.insert_temp(build_teller_id(), tells));
+}
+
+/// What this build is known by, once that is known. The build is known by a file that is read
+/// on a thread of its own, from when a page that names the build is first shown. Nothing
+/// wakes the page when the file has been read, so it looks again.
+fn build(ui: &egui::Ui) -> Option<String> {
+    let teller: Option<BuildTeller> = ui.data(|data| data.get_temp(build_teller_id()));
+    if let Some(tells) = teller {
+        return tells();
+    }
+    build_id::identify_in_background();
+    let known = build_id::known();
+    if build_id::ask_again(known.as_deref()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(300));
+    }
+    known
+}
+
+/// Lines that name a build that is still being read do not say which retrace this is, so they
+/// are not to be copied or sent. This is said where they cannot be yet.
+const NOT_YET: &str = "once this build has been read, which takes a moment";
+
 /// What this retrace is and where it keeps things, for someone asking for help with it. The
 /// places are looked up when the page is opened, `fresh`, and not again on every frame.
 fn about(ui: &mut egui::Ui, fresh: bool) {
@@ -370,14 +495,7 @@ fn about(ui: &mut egui::Ui, fresh: bool) {
             places
         }
     };
-    // The build is known by a file that is read on a thread of its own, from when this page is
-    // first shown. Nothing wakes the page when the file has been read, so it looks again.
-    build_id::identify_in_background();
-    let known = build_id::known();
-    if build_id::ask_again(known.as_deref()) {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(300));
-    }
+    let known = build(ui);
     let version = version(known.as_deref());
     ui.label(egui::RichText::new("retrace").size(20.0).strong());
     ui.label(WHAT);
@@ -390,16 +508,105 @@ fn about(ui: &mut egui::Ui, fresh: bool) {
             ui.add(egui::Label::new(value).wrap());
             ui.end_row();
         }
-        for (name, shown, leads_to) in LINKS {
+        let place = report::place();
+        // a build with a way of its own to start a report starts one here too: its lines
+        // name this retrace, and no command
+        let start = report::start()
+            .map(|start| (start.shown, (start.link)(&report::template(&version, None))));
+        let reported = match &start {
+            Some((shown, link)) => vec![
+                (PROBLEMS, *shown, link.as_str()),
+                (QUESTIONS, place.shown, place.url),
+            ],
+            None => vec![(PROBLEMS, place.shown, place.url)],
+        };
+        // the link that has the lines in it waits until they name the build
+        let waits = |name: &str| name == PROBLEMS && start.is_some() && known.is_none();
+        for (name, shown, leads_to) in LINKS.into_iter().chain(reported) {
             ui.label(egui::RichText::new(name).strong());
-            ui.hyperlink_to(shown, leads_to);
+            ui.add_enabled_ui(!waits(name), |ui| {
+                ui.hyperlink_to(shown, leads_to)
+                    .on_disabled_hover_text(format!("It can be followed {NOT_YET}."));
+            });
             ui.end_row();
         }
     });
 }
 
+/// The page that starts a report of a problem: the lines a report starts with, a button that
+/// copies them, and where the report goes. A build with a way of its own to start a report
+/// with the lines in it sends the report that way, and says where a question goes.
+///
+/// `command` is the Command ID of the command on screen now, where there is one: the lines
+/// name it. `fresh` is whether the page has just been chosen, which is when it starts over.
+fn report_page(ui: &mut egui::Ui, fresh: bool, command: Option<&str>) {
+    if fresh {
+        ui.data_mut(|data| data.remove_temp::<Option<Copied>>(copied_id()));
+    }
+    let known = build(ui);
+    let identified = known.is_some();
+    let lines = report::template(&version(known.as_deref()), command);
+    let copied: Option<Copied> = ui.data(|data| data.get_temp(copied_id())).flatten();
+    let place = report::place();
+    let start = report::start();
+    let (shown, leads_to) = match start {
+        Some(start) => (start.shown, (start.link)(&lines)),
+        None => (place.shown, place.url.to_owned()),
+    };
+    ui.label(egui::RichText::new(REPORT).size(20.0).strong());
+    ui.label(
+        "Say what you did, what you expected and what happened. A report starts with these \
+         lines, which end with what whoever looks into it needs to know of this retrace:",
+    );
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(lines.trim_end()).monospace());
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let copy = egui::Button::new("Copy these lines");
+        if ui.add_enabled(identified, copy).clicked() {
+            // Asked here, and not left to what takes a program's copies away afterwards: this
+            // page says whether it copied.
+            let copied: Copied = super::driver::may(ui.ctx(), Outside::Copy).map(|()| {
+                ui.ctx().copy_text(lines.clone());
+                lines.clone()
+            });
+            ui.data_mut(|data| data.insert_temp(copied_id(), Some(copied)));
+        }
+        match copied {
+            Some(Ok(copied)) if copied == lines => {
+                ui.weak("Copied.");
+            }
+            Some(Err(refused)) => {
+                ui.weak(refused.to_string());
+            }
+            _ if !identified => {
+                ui.weak(format!("They can be copied {NOT_YET}."));
+            }
+            _ => {}
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Then fill them in and send them to");
+        // a link that has the lines in it waits for the build, as the copy does
+        ui.add_enabled_ui(identified || start.is_none(), |ui| {
+            ui.hyperlink_to(shown, leads_to)
+                .on_disabled_hover_text(format!("It can be followed {NOT_YET}."));
+        });
+    });
+    if let Some(start) = start {
+        ui.label(start.says);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(A_QUESTION_GOES_TO);
+            ui.hyperlink_to(place.shown, place.url);
+        });
+    }
+    ui.weak("Read the lines over first, and take out what you would rather not share.");
+}
+
 /// Draws the Help window when it is open. `native` is whether popups are windows of their own.
-pub fn window(ctx: &egui::Context, native: bool) {
+/// `command` is the Command ID of the command on screen, where there is one: the page that
+/// starts a report names it.
+pub fn window(ctx: &egui::Context, native: bool, command: Option<&str>) {
     let was = shown(ctx);
     let Some(topic) = was.topic else {
         return;
@@ -416,7 +623,9 @@ pub fn window(ctx: &egui::Context, native: bool) {
             .width(360.0)
             .height(600.0)
             .show_ui(ui, |ui| {
-                let topics = (0..pages().len()).map(Topic::Page).chain([Topic::About]);
+                let topics = (0..pages().len())
+                    .map(Topic::Page)
+                    .chain([Topic::About, Topic::Report]);
                 for other in topics {
                     if ui.selectable_label(other == topic, other.title()).clicked() {
                         chosen = Some(other);
@@ -433,6 +642,7 @@ pub fn window(ctx: &egui::Context, native: bool) {
                 }
             }
             Topic::About => about(ui, was.fresh),
+            Topic::Report => report_page(ui, was.fresh, command),
         }
     });
     let now = match (open, chosen) {
@@ -469,9 +679,11 @@ mod tests {
             [
                 "Overview",
                 "Input",
+                "Running a command again with its graph recorded",
                 "Loading concurrency",
                 "Sequential critical-path experiments",
                 "Timeline navigation",
+                "A window that a program can drive",
                 "Window title and version",
                 "Settings",
             ],
@@ -484,6 +696,7 @@ mod tests {
                 "The honesty contract",
                 "Commands and output in action details",
                 "Integration boundaries",
+                "Driving the window from a program",
             ]
         );
         assert!(

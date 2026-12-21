@@ -171,7 +171,6 @@ _FBCODE_ONLY_RUST_ATTRS = (
     "cxx_bridge_header",
     "cxx_bridge_header_namespace",
     "default_strip_mode",
-    "fbcode_no_silent_dwp_overflow_override",
     "fbcode_skip_header_map",
     "fbconfig_rule_type",
     "keep_gpu_sections",
@@ -245,9 +244,11 @@ def rust_library(
         **_drop_fbcode_only_rust_attrs(kwargs),
     )
 
-def rust_binary(name, edition = None, rustc_flags = [], deps = [], resources = {}, visibility = ["PUBLIC"], **kwargs):
+def rust_binary(name, edition = None, rustc_flags = [], deps = [], resources = {}, compile_env = None, visibility = ["PUBLIC"], **kwargs):
     deps = _fix_deps(deps)
     resources = _maybe_select_map(resources, _fix_resources)
+    if compile_env:
+        kwargs["env"] = compile_env
 
     # @lint-ignore BUCKLINT: avoid "Direct usage of native rules is not allowed."
     prelude.rust_binary(

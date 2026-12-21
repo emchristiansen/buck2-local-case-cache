@@ -44,6 +44,7 @@ JavaToolchainInfo = provider(
         "gen_class_to_source_map": provider_field(typing.Any, default = None),
         "gen_class_to_source_map_debuginfo": provider_field(typing.Any, default = None),  # optional
         "gen_class_to_source_map_include_sourceless_compiled_packages": provider_field(typing.Any, default = None),
+        "gen_sources_jar": provider_field(typing.Any, default = None),
         "global_code_config": provider_field(typing.Any, default = None),
         "is_bootstrap_toolchain": provider_field(typing.Any, default = None),
         "jar": provider_field(typing.Any, default = None),
@@ -67,6 +68,21 @@ JavaToolchainInfo = provider(
         "javacd_jvm_args_target": provider_field(typing.Any, default = None),
         "javacd_main_class": provider_field(typing.Any, default = None),
         "javacd_remote_worker": provider_field(typing.Any, default = None),
+        # Temporary A/B experiment: targets in the `javacd_small_action_ab_target_percent` arm get
+        # `javacd_small_action_jvm_args` on compiles of at most `javacd_small_action_ab_max_srcs` sources, or on
+        # every compile when that is `None`.
+        "javacd_small_action_ab_max_srcs": provider_field(int | None, default = None),
+        "javacd_small_action_ab_target_percent": provider_field(int | None, default = None),
+        # Source archive basenames (e.g. small generated `.src.zip` files) that do not disqualify a compile from
+        # `javacd_small_action_jvm_args`. Each allowlisted archive still counts as one source toward
+        # `javacd_small_action_max_srcs` regardless of how many files it holds; other `.srcjar`/`.zip`/`.jar`
+        # inputs keep the full JIT.
+        "javacd_small_action_allowed_src_archives": provider_field(list[str], default = []),
+        # JVM arguments for javacd runs outside persistent workers (remote execution) of compiles with at most
+        # `javacd_small_action_max_srcs` sources (or every compile when `None`): short-lived JVMs spend most of
+        # their CPU in C2 and GC threads.
+        "javacd_small_action_jvm_args": provider_field(list[str], default = []),
+        "javacd_small_action_max_srcs": provider_field(int | None, default = 0),
         "javacd_worker": provider_field(typing.Any, default = None),
         "jdk_modules_jar": provider_field(typing.Any, default = None),
         "jlink": provider_field(typing.Any, default = None),
@@ -111,6 +127,9 @@ def unsafe_memory_access_jvm_args(java_runtime_version: [int, None]) -> list[str
 JavaTestToolchainInfo = provider(
     doc = "Java test toolchain info",
     fields = {
+        # Whether tests build the merged class-to-source map that coverage tools read from
+        # `JACOCO_CLASSNAME_SOURCE_MAP`.
+        "generate_class_to_source_map": provider_field(bool, default = True),
         "junit5_test_runner_main_class_args": provider_field(typing.Any, default = None),
         "junit_test_runner_main_class_args": provider_field(typing.Any, default = None),
         "jvm_args": provider_field(typing.Any, default = None),

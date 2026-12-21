@@ -109,6 +109,7 @@ use buck2_execute::execute::claim::MutexClaimManager;
 use buck2_execute::execute::command_executor::CommandExecutor;
 use buck2_execute::execute::environment_inheritance::ClientCodingAgentMetadata;
 use buck2_execute::execute::environment_inheritance::EnvironmentInheritance;
+use buck2_execute::execute::kind::CommandDetail;
 use buck2_execute::execute::kind::CommandExecutionKind;
 use buck2_execute::execute::manager::CommandExecutionManager;
 use buck2_execute::execute::prepared::NoOpCommandOptionalExecutor;
@@ -128,6 +129,9 @@ use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionReport;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::result::CommandExecutionStatus;
+use buck2_execute::execute::result::IncludeCommandDetail;
+use buck2_execute::execute::result::IncludeStderr;
+use buck2_execute::execute::result::IncludeStdout;
 use buck2_execute::execute::target::CommandExecutionTarget;
 use buck2_execute::materialize::materializer::HasMaterializer;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
@@ -168,6 +172,7 @@ use buck2_test_api::data::ExecutorConfigOverride;
 use buck2_test_api::data::ExternalRunnerSpecValue;
 use buck2_test_api::data::LocalExecutionCommand;
 use buck2_test_api::data::Output;
+use buck2_test_api::data::OutputName;
 use buck2_test_api::data::PrepareForLocalExecutionResult;
 use buck2_test_api::data::RequiredLocalResources;
 use buck2_test_api::data::TestResult;
@@ -527,13 +532,34 @@ impl<'a> BuckTestOrchestrator<'a> {
 
         let test_target = self.session.get(test_target)?;
 
+        // Under the disk-state materializer, materialize outputs into a path scoped to this
+        // session's exclusive slot while keeping the deterministic path for execution and caching.
+        // Holding read leases only on session-exclusive paths prevents cross-session AB-BA cycles
+        // when concurrent `buck2 test` sessions run overlapping targets with different outputs.
+        let materializer = self.dice.per_transaction_data().get_materializer();
+        let materialize_root = if materializer.is_disk_state() {
+            Some(
+                resolve_output_root(
+                    &mut self.dice.dupe().ctx(),
+                    &test_target,
+                    &stage,
+                    Some(self.session.slot()),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let lease_root = ProjectRelativePathBuf::from(match &materialize_root {
+            Some(root) => root.clone(),
+            None => {
+                resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage, None).await?
+            }
+        });
         // The runner reads a run's outputs out of process, so their lease lives in the session
         // until the runner comes back to this root; the rerun then takes the root for writing,
         // which the lease it replaces would block.
-        let output_root = ProjectRelativePathBuf::from(
-            resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage).await?,
-        );
-        self.session.release(&output_root);
+        self.session.release(&lease_root);
 
         let fs = self.dice.ctx().get_artifact_fs().await?;
         let pre_create_dirs = Arc::new(pre_create_dirs);
@@ -551,7 +577,7 @@ impl<'a> BuckTestOrchestrator<'a> {
             &mut self.dice.dupe().ctx(),
             self.cancellations,
             TestExecutionKey {
-                test_target,
+                test_target: test_target.dupe(),
                 cmd: Arc::new(cmd),
                 env: Arc::new(env),
                 executor_override: executor_override.map(Arc::new),
@@ -577,7 +603,12 @@ impl<'a> BuckTestOrchestrator<'a> {
         let remote_storage_config_update_futures = FuturesUnordered::new();
 
         for (test_path, artifact) in outputs {
-            let project_relative_path = fs.buck_out_path_resolver().resolve_test(&test_path);
+            let project_relative_path = match &materialize_root {
+                Some(session_root) => {
+                    ProjectRelativePathBuf::from(session_root.join(test_path.path()))
+                }
+                None => fs.buck_out_path_resolver().resolve_test(&test_path),
+            };
             let output_name = test_path.into_path().into();
             // It's OK to search iteratively here because there will be few entries in `pre_create_dirs`
             let remote_storage_config = pre_create_dirs
@@ -607,6 +638,7 @@ impl<'a> BuckTestOrchestrator<'a> {
                     remote_storage_config_update_futures.push(future);
                 }
                 _ => {
+                    check_test_output_symlink_deps(&test_target, &output_name, &artifact)?;
                     outputs_to_materialize.push((project_relative_path.clone(), artifact.dupe()));
                     let abs_path = fs.fs().resolve(&project_relative_path);
                     output_map.insert(output_name, Output::LocalPath(abs_path));
@@ -636,7 +668,7 @@ impl<'a> BuckTestOrchestrator<'a> {
         for result in response.results {
             result.buck_error_context("Error materializing test outputs")?;
         }
-        self.session.hold(output_root, response.lease);
+        self.session.hold(lease_root, response.lease);
 
         Ok(ExecutionResult2 {
             status,
@@ -646,7 +678,7 @@ impl<'a> BuckTestOrchestrator<'a> {
             start_time: timing.start_time,
             execution_time: timing.execution_time,
             execution_details: ExecutionDetails {
-                execution_kind: execution_kind.map(|k| k.to_proto(false)),
+                execution_kind: execution_kind.map(|k| k.to_proto(CommandDetail::Full)),
             },
             max_memory_used_bytes: timing.execution_stats.and_then(|s| s.memory_peak),
             command_execution,
@@ -1139,7 +1171,7 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
         // As in `execute2`: the runner reads the inputs out of process, under a lease the
         // session holds until the runner comes back to this root.
         let output_root = ProjectRelativePathBuf::from(
-            resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage).await?,
+            resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage, None).await?,
         );
         self.session.release(&output_root);
 
@@ -1440,7 +1472,11 @@ impl BuckTestOrchestrator<'_> {
                             command_report: Some(
                                 result
                                     .report
-                                    .to_command_execution_proto(true, true, false)
+                                    .to_command_execution_proto(
+                                        IncludeStdout::UnlessSucceeded,
+                                        IncludeStderr::Never,
+                                        IncludeCommandDetail::Always,
+                                    )
                                     .await,
                             ),
                             command_host_sharing_requirements: host_sharing_requirements_to_grpc(
@@ -1511,7 +1547,11 @@ impl BuckTestOrchestrator<'_> {
                             command_report: Some(
                                 result
                                     .report
-                                    .to_command_execution_proto(true, true, false)
+                                    .to_command_execution_proto(
+                                        IncludeStdout::UnlessSucceeded,
+                                        IncludeStderr::Never,
+                                        IncludeCommandDetail::Always,
+                                    )
                                     .await,
                             ),
                             command_host_sharing_requirements: host_sharing_requirements_to_grpc(
@@ -1527,7 +1567,11 @@ impl BuckTestOrchestrator<'_> {
         let command_execution = Some(
             command_exec_result
                 .report
-                .to_command_execution_proto(false, false, false)
+                .to_command_execution_proto(
+                    IncludeStdout::Always,
+                    IncludeStderr::Always,
+                    IncludeCommandDetail::Always,
+                )
                 .await,
         );
 
@@ -1967,7 +2011,7 @@ impl BuckTestOrchestrator<'_> {
         let (cmd, argsfile_inputs) =
             Self::materialize_argsfiles(dice, test_target, cmd, executor_fs.fs()).await?;
 
-        let output_root = resolve_output_root(dice, test_target, stage).await?;
+        let output_root = resolve_output_root(dice, test_target, stage, None).await?;
 
         let mut declared_outputs =
             BuckMutInsertionMap::<BuckOutTestPath, OutputCreationBehavior>::new();
@@ -2755,13 +2799,16 @@ async fn resolve_output_root(
     dice: &mut DiceComputations<'_>,
     test_target: &ConfiguredProvidersLabel,
     stage: &TestStage,
+    session_slot: Option<usize>,
 ) -> Result<ForwardRelativePathBuf, buck2_error::Error> {
     let resolver = dice.get_buck_out_path().await?;
 
     let output_root = match stage {
-        TestStage::Listing { .. } => resolver
-            .resolve_test_discovery(test_target)?
-            .into_forward_relative_path_buf(),
+        TestStage::Listing { .. } => match session_slot {
+            Some(slot) => resolver.resolve_test_session_discovery(slot, test_target)?,
+            None => resolver.resolve_test_discovery(test_target)?,
+        }
+        .into_forward_relative_path_buf(),
         TestStage::Testing {
             testcases,
             variant,
@@ -2773,13 +2820,15 @@ async fn resolve_output_root(
             repeat_count.hash(&mut hasher);
             testcases.hash(&mut hasher);
             let extra_info_hashed = format!("{:016x}", hasher.finish());
+            let extra_path = ForwardRelativePath::unchecked_new(&extra_info_hashed);
 
-            resolver
-                .resolve_test_execution(
-                    test_target,
-                    ForwardRelativePath::unchecked_new(&extra_info_hashed),
-                )?
-                .into_forward_relative_path_buf()
+            match session_slot {
+                Some(slot) => {
+                    resolver.resolve_test_session_execution(slot, test_target, extra_path)?
+                }
+                None => resolver.resolve_test_execution(test_target, extra_path)?,
+            }
+            .into_forward_relative_path_buf()
         }
     };
     Ok(output_root)
@@ -3013,6 +3062,22 @@ impl TestExecutor {
     }
 }
 
+fn check_test_output_symlink_deps(
+    test_target: &ConfiguredProvidersLabel,
+    output_name: &OutputName,
+    artifact: &ArtifactValue,
+) -> buck2_error::Result<()> {
+    if artifact.deps().is_some() {
+        return Err(buck2_error::buck2_error!(
+            ErrorTag::Input,
+            "Test target `{}` produced output `{}` containing a relative symlink that escapes the output directory",
+            test_target,
+            output_name.as_str(),
+        ));
+    }
+    Ok(())
+}
+
 /// The exit code reported for a failed execution. Runners read exit code 0 as a pass, and an
 /// executor can fail with exit code 0 (a worker that exits 0 before connecting), so a failure
 /// always reports a non-zero code.
@@ -3039,6 +3104,7 @@ mod tests {
     use buck2_core::fs::project::ProjectRootTemp;
     use buck2_data::local_command::EnvironmentRule;
     use buck2_execute::digest_config::SetDigestConfig;
+    use buck2_execute::directory::ActionDirectoryEntry;
     use buck2_execute::execute::manager::CommandExecutionManagerExt;
     use buck2_execute::execute::output::CommandStdStreams;
     use buck2_execute::execute::prepared::PreparedCommandExecutor;
@@ -3408,5 +3474,27 @@ mod tests {
         let result = create_action_key_suffix(&stage);
         assert!(result.len() <= MAX_SUFFIX_LEN);
         assert!(result.ends_with("(truncated)"));
+    }
+
+    #[test]
+    fn test_check_test_output_symlink_deps() {
+        let target = ConfiguredProvidersLabel::new(
+            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new()),
+            Default::default(),
+        );
+        let output_name = OutputName::unchecked_new("tpx_execution_dir".to_owned());
+        let empty = DigestConfig::testing_default().empty_directory();
+
+        let without_deps = ArtifactValue::dir(empty.dupe());
+        assert!(check_test_output_symlink_deps(&target, &output_name, &without_deps).is_ok());
+
+        let with_deps = ArtifactValue::new(ActionDirectoryEntry::Dir(empty.dupe()), Some(empty));
+        let err = check_test_output_symlink_deps(&target, &output_name, &with_deps)
+            .expect_err("Expected artifact with symlink deps to be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("tpx_execution_dir") && msg.contains("escapes the output directory"),
+            "Unexpected error message: {msg}"
+        );
     }
 }

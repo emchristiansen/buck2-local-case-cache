@@ -28,8 +28,10 @@ use super::canvas::stage_color;
 use super::canvas::stage_tail;
 use super::canvas::stages_from_record;
 use super::canvas::unmeasured_color;
+use super::colors;
 use super::execution_ui::ExecutionUi;
 use super::load_full;
+use super::looks;
 use super::stagebar;
 use super::widgets;
 use super::widgets::ActTableOpts;
@@ -47,9 +49,6 @@ use crate::types::Trace;
 fn flash_color() -> egui::Color32 {
     config::ui_color(config::UI_FLASH)
 }
-
-/// A span whose duration came from a what-if rather than a measurement.
-const SIM_COLOR: egui::Color32 = egui::Color32::from_rgb(0x9c, 0xb8, 0xdc);
 
 /// Execution where it is read against the stages around it and not against the timeline: summed
 /// over many actions, or as one step of a path. An action drawn on its own keeps its class
@@ -85,9 +84,12 @@ fn legend_entry(
 const NOT_MEASURED_HELP: &str = "wall belonging to steps whose records carry no stage counters \
                                  \u{2014} not measured, not idle";
 
-/// How the composition bar is moved, as the last line of what it says on hover.
-const SHARES_GESTURES: &str =
-    "wheel or pinch to zoom \u{2022} drag to pan \u{2022} double-click to fit";
+/// How the composition bar is moved: said in the small line above it.
+const SHARES_GESTURES: &str = "Wheel or pinch to zoom, drag to pan, double-click to fit.";
+
+/// Under the box of a piece of one action's bar: what a click does, and how to read the bar.
+const STAGE_BAR_CLICK: &str =
+    "Click to show the stages. The pieces are not in the order things happened.";
 
 /// What a piece of the composition bar stands for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,57 +123,122 @@ fn share_label(
         .find(|text| width_of(text) + MARGIN <= room)
 }
 
-/// What a piece of the bar says on hover: what it is and how big, the numbers the path's steps
-/// recorded for it, what it measures, and how the bar is moved.
-fn share_hover(piece: &SharePiece, bar_total: i64, evidence: &detail::PathEvidence) -> String {
-    let title = match piece.kind {
-        ShareKind::Stage(si) => detail::STAGE_LABEL[si],
-        _ => piece.name,
-    };
-    let mut lines = vec![format!(
-        "{title} \u{2014} {}, {} of the bar",
-        humanize::dur(piece.us as f64),
-        stagebar::share(piece.us, bar_total)
-    )];
+/// The stages' pieces of the composition bar, in the stages' order. Input preparation is named
+/// by where the path's steps had it done.
+fn stage_pieces(totals: &[i64; detail::STAGE_N], prepared: detail::Prepared) -> Vec<SharePiece> {
+    totals
+        .iter()
+        .enumerate()
+        .map(|(si, &us)| SharePiece {
+            us,
+            color: stage_color(si).unwrap_or_else(exec_total_color),
+            name: detail::stage_chip(si, prepared),
+            hatched: false,
+            kind: ShareKind::Stage(si),
+        })
+        .collect()
+}
+
+/// What the boxes of a bar's pieces take from the trace: the build machine's name, where the
+/// trace gives it, and the name of a step.
+struct BoxAbout<'a> {
+    machine: Option<&'a str>,
+    name_of: &'a dyn Fn(usize) -> String,
+}
+
+/// The name of the machine that action `act`'s command was started on, where the trace gives
+/// it.
+fn build_machine(tr: &Trace, act: usize) -> Option<&str> {
+    let run = tr.run_ids.get(tr.acts.get(act)?.run as usize)?;
+    let info = tr.runs.iter().find(|info| info.run == *run)?;
+    info.hostname.as_deref()
+}
+
+/// What a piece of the bar says when it is pointed at: what it is and how big, then for a stage
+/// how its time divides by where the path's steps ran, and what they recorded beside it.
+fn share_box(
+    piece: &SharePiece,
+    bar_total: i64,
+    evidence: &detail::PathEvidence,
+    about: &BoxAbout<'_>,
+) -> detail::StageBox {
+    let share = stagebar::share(piece.us, bar_total);
+    let plain = |(name, says)| detail::StageBox::of(name, piece.us, &share, says);
     match piece.kind {
         ShareKind::Stage(si) => {
-            lines.extend(evidence.stage_note(si));
-            lines.push(String::new());
-            lines.push(detail::stage_hover(si, false));
+            evidence.stage_box(si, piece.us, &share, about.machine, about.name_of)
         }
-        ShareKind::Unaccounted => lines.push(detail::UNACCOUNTED_HELP.to_owned()),
-        ShareKind::NotMeasured => lines.push(NOT_MEASURED_HELP.to_owned()),
-        ShareKind::Simulated => lines.push(
-            "the durations the edited steps were given; an override does not say which stage \
-             shrank"
-                .to_owned(),
-        ),
+        ShareKind::Unaccounted => plain(detail::BOX_UNACCOUNTED),
+        ShareKind::NotMeasured => plain(detail::BOX_NOT_MEASURED),
+        ShareKind::Simulated => plain(detail::BOX_SIMULATED),
     }
-    lines.push(String::new());
-    lines.push(SHARES_GESTURES.to_owned());
-    lines.join("\n")
+}
+
+/// Draws a piece's box: its title, what it is, its table, the step that spent the longest in
+/// it, and what to bear in mind.
+fn show_stage_box(ui: &mut egui::Ui, said: &detail::StageBox) {
+    ui.set_max_width(560.0);
+    ui.label(egui::RichText::new(&said.title).strong());
+    ui.label(&said.says);
+    if !said.lines.is_empty() {
+        ui.add_space(6.0);
+        egui::Grid::new("stage box")
+            .spacing(egui::vec2(18.0, 3.0))
+            .show(ui, |ui| {
+                for heading in &said.headings {
+                    ui.label(*heading);
+                }
+                ui.end_row();
+                for line in &said.lines {
+                    for cell in line {
+                        ui.label(cell);
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+    if let Some(longest) = &said.longest {
+        ui.add_space(6.0);
+        ui.label(longest);
+    }
+    if !said.mind.is_empty() {
+        ui.add_space(6.0);
+        for mind in &said.mind {
+            ui.label(mind);
+        }
+    }
 }
 
 /// Draws the composition bar: each piece as wide as its share of `bar_total`, in a view that the
 /// wheel zooms and a drag pans, as on the strip of steps. A piece is named once it is wide
-/// enough to hold its name, and says what it holds on hover.
+/// enough to hold its name, and shows its box when it is pointed at.
 fn shares_bar(
     ui: &mut egui::Ui,
     view: &mut stagebar::BarState,
     bar_total: i64,
     pieces: &[SharePiece],
     evidence: &detail::PathEvidence,
+    about: &BoxAbout<'_>,
 ) {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 30.0),
         egui::Sense::click_and_drag(),
     );
+    // What the bar shows, in words: for a screen reader, and for a program that reads the window.
+    let shown = pieces
+        .iter()
+        .filter(|piece| piece.us > 0)
+        .map(|piece| format!("{} {}", piece.name, stagebar::share(piece.us, bar_total)))
+        .collect::<Vec<_>>()
+        .join(", ");
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(
+        let mut info = egui::WidgetInfo::labeled(
             egui::WidgetType::Other,
             true,
             "Counter composition of the critical path",
-        )
+        );
+        info.current_text_value = Some(shown.clone());
+        info
     });
     let denom = bar_total.max(1);
     stagebar::gestures(ui, &response, rect, denom, view);
@@ -210,7 +277,7 @@ fn shares_bar(
         painter.rect_stroke(
             whole,
             0.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x28)),
+            egui::Stroke::new(1.0_f32, colors::PIECE_EDGE),
             egui::StrokeKind::Inside,
         );
         let share = stagebar::share(piece.us, bar_total);
@@ -228,18 +295,15 @@ fn shares_bar(
         }
     }
     if let Some(piece) = hovered {
-        response.on_hover_text_at_pointer(share_hover(piece, bar_total, evidence));
+        let said = share_box(piece, bar_total, evidence, about);
+        response.on_hover_ui_at_pointer(|ui| show_stage_box(ui, &said));
     }
 }
 
 /// Text colour for a label painted on `bg`: near-black or near-white, whichever
 /// contrasts more with it.
 fn ink_on(bg: egui::Color32) -> egui::Color32 {
-    config::readable_on(
-        bg,
-        egui::Color32::from_gray(0x10),
-        egui::Color32::from_gray(0xf0),
-    )
+    config::readable_on(bg, colors::PIECE_NAME, colors::PIECE_NAME_LIGHT)
 }
 
 /// One open action-detail popup: the raw record plus everything derived
@@ -281,6 +345,27 @@ enum StageFocus {
 struct DetailTimingUi {
     initialized: bool,
     selected_stage: Option<StageFocus>,
+    /// The view of the stage totals bar. It starts with all of the bar in view.
+    stage_view: stagebar::BarState,
+    /// What the wheel zooms the bar about: where the pointer was when the zoom began, and
+    /// the piece of the bar that was under it.
+    stage_anchor: Option<StageAnchor>,
+}
+
+/// A place on an action's stage totals bar that a zoom keeps where it is.
+#[derive(Clone, Copy)]
+struct StageAnchor {
+    /// where the pointer is, across the window
+    x: f32,
+    /// the bar unit that was drawn there with all of the bar in view
+    unit: f64,
+}
+
+impl Detail {
+    /// The view of this action's stage totals bar.
+    pub fn stage_view(&self) -> &stagebar::BarState {
+        &self.timing.stage_view
+    }
 }
 
 impl DetailTimingUi {
@@ -444,7 +529,7 @@ fn det_row_cells(ui: &mut egui::Ui, row: &detail::Row) {
     });
     let mut text = egui::RichText::new(&row.value).monospace().size(11.0);
     if row.failed {
-        text = text.color(fail_color());
+        text = text.color(looks::failure(ui));
     }
     ui.add(egui::Label::new(text).wrap());
 }
@@ -458,7 +543,7 @@ fn det_command_cells(ui: &mut egui::Ui, d: &Detail, row: &detail::Row) {
     });
     let mut text = egui::RichText::new(&row.value).monospace().size(11.0);
     if row.failed {
-        text = text.color(fail_color());
+        text = text.color(looks::failure(ui));
     }
     egui::ScrollArea::vertical()
         .id_salt(("cmd", d.idx))
@@ -509,9 +594,13 @@ fn det_stages_cells(ui: &mut egui::Ui, tr: &Trace, d: &Detail, row: &detail::Row
             let selected = l.chip
                 && l.stage
                     .is_some_and(|si| d.timing.selected_stage == Some(StageFocus::Stage(si)));
+            // A selected line is on the look's ground for what is selected, and in the look's
+            // ink for that ground: no other is sure to be read there, the failure color least.
+            let selection = ui.visuals().selection;
+            let selected_ink = selected.then_some(selection.stroke.color);
             egui::Frame::NONE
                 .fill(if selected {
-                    ui.visuals().selection.bg_fill
+                    selection.bg_fill
                 } else {
                     egui::Color32::TRANSPARENT
                 })
@@ -522,15 +611,18 @@ fn det_stages_cells(ui: &mut egui::Ui, tr: &Trace, d: &Detail, row: &detail::Row
                             let chip = match l.stage {
                                 Some(si) => stage_color(si)
                                     .unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
-                                None => egui::Color32::from_gray(0x9a),
+                                None => colors::REMAINDER_MARK,
                             };
                             ui.label(egui::RichText::new("\u{25a0}").color(chip).size(11.0));
                         }
                         let mut text = egui::RichText::new(&l.text).monospace().size(11.0);
-                        if l.slow {
-                            text = text.color(fail_color()).strong();
-                        } else if l.bold {
+                        if l.slow || l.bold {
                             text = text.strong();
+                        }
+                        if let Some(ink) = selected_ink {
+                            text = text.color(ink);
+                        } else if l.slow {
+                            text = text.color(looks::failure(ui));
                         }
                         let r = ui.add(egui::Label::new(text).wrap());
                         if let Some(h) = &l.hover {
@@ -569,9 +661,40 @@ fn det_extras_grid(ui: &mut egui::Ui, d: &Detail, salt: &str, filter: &RowFilter
         });
 }
 
+/// What a piece of one action's stage bar is called. The action's record says where its inputs
+/// were prepared: an action that ran on the build machine had no worker prepare them.
+fn stage_bar_name(si: usize, args: &serde_json::Value) -> &'static str {
+    detail::stage_chip(
+        si,
+        detail::Prepared::for_action(detail::fetched_locally(args)),
+    )
+}
+
+/// What the steps of the path recorded, as far as their records have been read: their stage
+/// counters, and what they recorded beside those. An edited step is left out: its numbers
+/// belong to the duration it no longer has.
+fn path_evidence(app: &Ready, list: &[usize], overridden: &[bool]) -> detail::PathEvidence {
+    let mut evidence = detail::PathEvidence::default();
+    for (&i, _) in list.iter().zip(overridden).filter(|(_, edited)| !**edited) {
+        // As recorded. The one counter that a scenario takes out of the path's totals, the
+        // wait for an execution slot, then has no piece on the bar to show a box for.
+        let stages = app.stage_cache.get(&i).copied().flatten();
+        match app.cp_evidence.get(&i) {
+            Some(step) => evidence.add(i, step, stages.as_ref()),
+            // its record could not be read, so it has nothing to say
+            None if app.stage_cache.contains_key(&i) => {
+                evidence.add(i, &detail::StepEvidence::default(), stages.as_ref());
+            }
+            None => evidence.unread += 1,
+        }
+    }
+    evidence
+}
+
 /// This one action's span as a 100%-stacked stage bar (same palette as
-/// the timeline and the CP walker); silent on stage-less records.
-fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &Detail) -> StageBarActivation {
+/// the timeline and the CP walker); silent on stage-less records. The wheel
+/// zooms it and a drag pans it, as on the bar under the critical path.
+fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActivation {
     let Some(st) = stages_from_record(&d.rec) else {
         ui.weak("Stage counters not recorded");
         return StageBarActivation::default();
@@ -580,15 +703,10 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &Detail) -> StageBarActivatio
     let sum: i128 = st.iter().map(|&v| v.max(0) as i128).sum();
     let denom = sum.max(dur as i128);
     let marks = detail::slow_stage_marks(dur, &st);
-    let (brect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            ui.is_enabled(),
-            "Stage totals — show stages",
-        )
-    });
+    let (brect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 22.0),
+        egui::Sense::click_and_drag(),
+    );
     let p = ui.painter_at(brect);
     let mut segs: Vec<(Option<usize>, i64, egui::Color32, &str, bool)> = Vec::new();
     for (si, &v) in st.iter().enumerate() {
@@ -596,7 +714,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &Detail) -> StageBarActivatio
             Some(si),
             v,
             stage_color(si).unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
-            detail::STAGE_CHIP[si],
+            stage_bar_name(si, &d.rec["args"]),
             marks[si] == detail::StageMark::Red,
         ));
     }
@@ -611,44 +729,111 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &Detail) -> StageBarActivatio
     // segment shades darker, so the bar itself says how much of the
     // pink is pure queueing
     let sem_wait = detail::re_i64(&d.rec["args"], "iu_sem_wait_us").unwrap_or(0);
-    let mut x = brect.left();
-    let mut hover: Option<String> = None;
+    // What the piece under the pointer says: its box, or for the part of the inputs upload
+    // that was a wait for an upload slot, a line about that.
+    let mut said: Option<detail::StageBox> = None;
+    let mut slot_wait: Option<String> = None;
     let mut hot = None;
     segs.retain(|(_, v, _, _, _)| *v > 0);
-    let widths = stage_widths(&segs.iter().map(|s| s.1).collect::<Vec<_>>(), brect.width());
-    for ((si, v, c, lbl, is_slow), w) in segs.into_iter().zip(widths) {
-        // slivers still get ~3px so they exist to the eye and the
-        // pointer; the true number lives in the tooltip
-        let r = egui::Rect::from_min_max(
+    // What the bar shows, in words: for a screen reader, and for a program that reads the window.
+    let whole = i64::try_from(denom).unwrap_or(i64::MAX);
+    let shown = segs
+        .iter()
+        .map(|(_, v, _, name, _)| format!("{name} {}", stagebar::share(*v, whole)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            "Stage totals — show stages",
+        );
+        info.current_text_value = Some(shown.clone());
+        info
+    });
+    let values: Vec<_> = segs.iter().map(|s| s.1).collect();
+    let DetailTimingUi {
+        stage_view: view,
+        stage_anchor: anchor,
+        ..
+    } = &mut d.timing;
+    // With all of the bar in view a sliver is drawn wider than its share, so it is not where
+    // a zoom about the pointer expects it. The zoom keeps under the pointer the piece that
+    // was drawn there, for as long as the pointer stays where it is.
+    let at = resp.hover_pos().map(|at| at.x);
+    *anchor = match at {
+        Some(x) if view.fitted(whole) => {
+            let drawn = stage_spans(&values, whole, view, brect);
+            unit_at(&values, &drawn, x).map(|unit| StageAnchor { x, unit })
+        }
+        Some(x) => anchor.filter(|anchor| anchor.x == x),
+        None => None,
+    };
+    let before = view.view(whole);
+    stagebar::gestures(ui, &resp, brect, whole, view);
+    let after = view.view(whole);
+    if after.1 != before.1 {
+        if let Some(StageAnchor { x, unit }) = *anchor {
+            let frac = f64::from((x - brect.left()) / brect.width().max(1.0));
+            view.hold(unit, frac, whole);
+        }
+    } else if after.0 != before.0 {
+        // the view was moved along the bar: the next zoom is about where the pointer is now
+        *anchor = None;
+    }
+    let fitted = view.fitted(whole);
+    let spans = stage_spans(&values, whole, view, brect);
+    let font = egui::FontId::proportional(10.0);
+    let width_of = |text: &str| {
+        p.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    for ((si, v, c, lbl, is_slow), (x, w)) in segs.into_iter().zip(spans) {
+        if x + w < brect.left() || x > brect.right() {
+            continue;
+        }
+        let whole_piece = egui::Rect::from_min_max(
             egui::pos2(x, brect.top()),
             egui::pos2(x + w, brect.bottom()),
         );
+        // What is in view of the piece: zoomed in, a piece can be many times as wide as the
+        // bar.
+        let r = whole_piece.intersect(brect);
         p.rect_filled(r, 0.0, c);
         if let Some(pos) = resp.hover_pos() {
             if r.contains(pos) {
                 hot = Some(si.map(StageFocus::Stage).unwrap_or(StageFocus::Remainder));
-                let mut t = format!(
-                    "{lbl} — {} ({}% of shown allocation; composition, not elapsed position)",
-                    humanize::dur(v as f64),
-                    100i128 * i128::from(v) / denom
-                );
-                if let Some(si) = si {
-                    t.push_str("\n\n");
-                    t.push_str(&detail::stage_hover_for_args(si, &d.rec["args"]));
-                } else {
-                    t.push_str("\n\n");
-                    t.push_str(detail::UNACCOUNTED_HELP);
-                }
-                hover = Some(t);
+                let share = stagebar::share(v, whole);
+                said = Some(match si {
+                    Some(si) => detail::action_stage_box(
+                        si,
+                        v,
+                        &share,
+                        &d.rec["args"],
+                        build_machine(tr, d.idx),
+                    ),
+                    None => {
+                        let (name, says) = detail::BOX_REMAINDER;
+                        detail::StageBox::of(name, v, &share, says)
+                    }
+                });
             }
         }
+        // the part of the piece that is painted darker, where it has one
+        let mut darker: Option<egui::Rect> = None;
         if si == Some(detail::STAGE_IU_IDX) && sem_wait > 0 {
             let frac = (sem_wait as f32 / v as f32).clamp(0.0, 1.0);
-            let sub = egui::Rect::from_min_max(r.min, egui::pos2(r.left() + w * frac, r.bottom()));
-            p.rect_filled(sub, 0.0, darken(c));
+            let sub =
+                egui::Rect::from_min_max(whole_piece.min, egui::pos2(x + w * frac, brect.bottom()))
+                    .intersect(brect);
+            if sub.is_positive() {
+                p.rect_filled(sub, 0.0, colors::darkened(c));
+                darker = Some(sub);
+            }
             if let Some(pos) = resp.hover_pos() {
                 if sub.contains(pos) {
-                    hover = Some(format!(
+                    slot_wait = Some(format!(
                         "waiting for an upload slot — {} ({} of the upload stage)",
                         humanize::dur(sem_wait as f64),
                         super::stagebar::share(sem_wait.min(v), v)
@@ -657,27 +842,47 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &Detail) -> StageBarActivatio
             }
         }
         p.rect_stroke(
-            r,
+            whole_piece,
             0.0,
             if is_slow {
                 // the red list line's bar segment agrees with the list
                 egui::Stroke::new(2.0_f32, fail_color())
             } else {
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x28))
+                egui::Stroke::new(1.0_f32, colors::PIECE_EDGE)
             },
             egui::StrokeKind::Inside,
         );
-        let share = 100 * v as i128 / denom;
-        if share >= 12 {
-            p.text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{lbl} {share}%"),
-                egui::FontId::proportional(10.0),
-                ink_on(c),
-            );
+        let label = if fitted {
+            let share = 100 * v as i128 / denom;
+            (share >= 12).then(|| format!("{lbl} {share}%"))
+        } else {
+            // zoomed in, a piece is named once what is in view of it holds its name
+            share_label(lbl, &stagebar::share(v, whole), r.width(), width_of)
+        };
+        if let Some(name) = label {
+            match darker {
+                // The name lies across both parts of the piece, and no one ink is sure to
+                // be read on both: each part of it is in the ink for what is under it.
+                Some(sub) if ink_on(colors::darkened(c)) != ink_on(c) => {
+                    let galley = p.layout_no_wrap(name, font.clone(), egui::Color32::PLACEHOLDER);
+                    let at = egui::Align2::CENTER_CENTER.anchor_size(r.center(), galley.size());
+                    let rest = egui::Rect::from_min_max(egui::pos2(sub.right(), r.top()), r.max);
+                    for (part, under) in [(sub, colors::darkened(c)), (rest, c)] {
+                        p.with_clip_rect(part)
+                            .galley(at.min, galley.clone(), ink_on(under));
+                    }
+                }
+                _ => {
+                    p.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        font.clone(),
+                        ink_on(c),
+                    );
+                }
+            }
         }
-        x += w;
     }
     if resp.has_focus() {
         p.rect_stroke(
@@ -692,12 +897,67 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &Detail) -> StageBarActivatio
         stage: hot,
     };
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if let Some(txt) = hover {
-        resp.on_hover_text(format!(
-            "{txt}\n\nClick to show stages. Segment order is not event order."
-        ));
+    match (slot_wait, said) {
+        (Some(slot_wait), _) => {
+            resp.on_hover_text(format!("{slot_wait}\n\n{STAGE_BAR_CLICK}"));
+        }
+        (None, Some(said)) => {
+            resp.on_hover_ui(|ui| {
+                show_stage_box(ui, &said);
+                ui.add_space(6.0);
+                ui.label(STAGE_BAR_CLICK);
+            });
+        }
+        (None, None) => {}
     }
     activation
+}
+
+/// Where the pieces of an action's bar are: the left edge and the width of each. With all of
+/// the bar in view each piece is as wide as `stage_widths` makes it, so that a sliver can
+/// still be seen and pointed at. Zoomed in, the pieces are in true proportion: the view has
+/// the room to show a sliver as it is.
+fn stage_spans(
+    values: &[i64],
+    whole: i64,
+    view: &stagebar::BarState,
+    bar: egui::Rect,
+) -> Vec<(f32, f32)> {
+    if view.fitted(whole) {
+        return stage_widths(values, bar.width())
+            .into_iter()
+            .scan(bar.left(), |x, w| {
+                let left = *x;
+                *x += w;
+                Some((left, w))
+            })
+            .collect();
+    }
+    let (v0, vw) = view.view(whole);
+    let scale = f64::from(bar.width()) / vw.max(1.0);
+    let x_of = |us: f64| bar.left() + ((us - v0) * scale) as f32;
+    values
+        .iter()
+        .scan(0f64, |start, &v| {
+            let (left, right) = (x_of(*start), x_of(*start + v as f64));
+            *start += v as f64;
+            Some((left, right - left))
+        })
+        .collect()
+}
+
+/// The bar unit at `x` of a bar whose pieces are at `spans`, if a piece is there.
+fn unit_at(values: &[i64], spans: &[(f32, f32)], x: f32) -> Option<f64> {
+    values
+        .iter()
+        .zip(spans)
+        .scan(0f64, |start, (&v, &(left, width))| {
+            let from = *start;
+            *start += v as f64;
+            Some((from, v, left, width))
+        })
+        .find(|&(_, _, left, width)| width > 0.0 && left <= x && x < left + width)
+        .map(|(from, v, left, width)| from + v as f64 * f64::from((x - left) / width))
 }
 
 /// Give tiny counters a pointer target without growing past the bar. This is
@@ -723,16 +983,6 @@ fn stage_widths(values: &[i64], width: f32) -> Vec<f32> {
         total -= values[i] as f64;
     }
     result
-}
-
-/// The permit-wait sub-shade: the segment's own color, dimmed enough to
-/// read as "the dead part of this stage" in color and grayscale alike.
-fn darken(c: egui::Color32) -> egui::Color32 {
-    egui::Color32::from_rgb(
-        (c.r() as f32 * 0.70) as u8,
-        (c.g() as f32 * 0.70) as u8,
-        (c.b() as f32 * 0.70) as u8,
-    )
 }
 
 /// What a popup body reads, as against the surface it paints on and the
@@ -1104,8 +1354,13 @@ fn det_layout(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &mut Detail, out: &mut DetO
         .show(ui, |ui| det_activity(ui, d, out));
     ui.horizontal_wrapped(|ui| {
         ui.strong("Stage totals");
-        ui.weak("Counter allocation, not event order").on_hover_text(
-            "Counters can overlap and come from different measurement sources. A counter residual is not an observed wait or daemon CPU work. Open Chronological activity for recorded intervals.");
+        ui.weak("Counter allocation, not event order");
+        widgets::info(
+            ui,
+            "the stage totals",
+            "Counters can overlap and come from different measurement sources. A counter residual is not an observed wait or daemon CPU work. Open Chronological activity for recorded intervals.",
+        );
+        ui.weak(SHARES_GESTURES);
     });
     let activation = det_stage_bar(ui, tr, d);
     if activation.activated {
@@ -1119,7 +1374,10 @@ fn det_layout(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &mut Detail, out: &mut DetO
             det_rows_grid(ui, tr, d, "accounting", &RowFilter::In(&DET_ACCOUNTING));
             if d.timing.selected_stage == Some(StageFocus::Remainder) {
                 egui::Frame::NONE.fill(ui.visuals().selection.bg_fill).show(ui, |ui| {
-                    ui.label("Counter remainder: wall time not covered by these totals; not an observed wait.").on_hover_text(detail::UNACCOUNTED_HELP);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Counter remainder: wall time not covered by these totals; not an observed wait.");
+                        widgets::info(ui, "the counter remainder", detail::UNACCOUNTED_HELP);
+                    });
                 });
             }
             det_stage_pointer(ui, d, out);
@@ -1998,7 +2256,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 // the simulated CP exactly
                 if !s.has_consistent_duration() {
                     ui.colored_label(
-                        config::ui_color(config::UI_CAUTION),
+                        looks::caution(ui),
                         "The simulated path and its duration disagree; reset the scenario to retry.",
                     );
                     if ui.button("Reset scenario").clicked() {
@@ -2008,12 +2266,14 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     return;
                 }
             }
-            ui.label(format!(
-                "{} steps · {} dependency-model duration",
-                list.len(),
-                humanize::dur(total as f64),
-            ))
-            .on_hover_text("Longest weighted chain in the recorded dependency model. Other branches may become critical after a change; this is not a whole-command wall-time prediction.");
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} steps · {} dependency-model duration",
+                    list.len(),
+                    humanize::dur(total as f64),
+                ));
+                widgets::info(ui, "the path's duration", "Longest weighted chain in the recorded dependency model. Other branches may become critical after a change; this is not a whole-command wall-time prediction.");
+            });
             if sim.is_none() && total > app.tr.selected_summary(app.run_id.as_deref()).span_us {
                 ui.weak("The model chain exceeds the observed action window: recorded dependencies or modeled serialization overlap in time.");
             }
@@ -2027,9 +2287,10 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     None => String::new(),
                 };
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0xdc, 0xe8, 0xf8))
+                    .fill(colors::SIMULATION_GROUND)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
+                        looks::on(ui, colors::SIMULATION_GROUND);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("SIMULATION").strong().size(11.5));
                             // a scenario nobody built out of overrides —
@@ -2175,6 +2436,9 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     n_read += 1;
                 }
             }
+            // Taken after this frame's records are in: the legend and the bar below name input
+            // preparation by where the steps read so far had it done.
+            let evidence = path_evidence(app, &list, &overridden);
             for (k, (&i, &(u0, u1))) in list.iter().zip(&bounds).enumerate() {
                 if u1 < v0 || u0 > v0 + vw {
                     continue;
@@ -2189,7 +2453,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     // composition; segmenting it would scale measured stages
                     // to a duration they never had
                     _ if overridden[k] => {
-                        p.rect_filled(r, 1.0, SIM_COLOR);
+                        p.rect_filled(r, 1.0, colors::SIMULATED);
                     }
                     Some(st) => {
                         let st = cp_stage_counters(st, free_admission);
@@ -2236,7 +2500,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     1.0,
                     egui::Stroke::new(
                         if r.width() >= 4.0 { 1.5_f32 } else { 1.0_f32 },
-                        egui::Color32::from_gray(0x10),
+                        colors::STEP_EDGE,
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -2277,27 +2541,26 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     "Stage widths are counter shares, not chronological positions. Counters may \
                      overlap; a step is scaled by its counters plus any positive wall residual.",
                 );
-                for (si, lbl) in detail::STAGE_CHIP.iter().enumerate() {
+                // The strip's steps ran in different places, and a stage is named for all of
+                // them: input preparation by where the path's steps had it done.
+                let prepared = evidence.prepared();
+                for si in 0..detail::STAGE_N {
                     let c = stage_color(si).unwrap_or_else(exec_total_color);
-                    ui.label(legend_entry(ui, '\u{25a0}', lbl, c))
-                        .on_hover_text(detail::stage_hover(si, false));
+                    let name = detail::stage_chip(si, prepared);
+                    ui.label(legend_entry(ui, '\u{25a0}', name, c))
+                        .on_hover_text(detail::path_stage_hover(si, prepared));
                 }
                 ui.label(legend_entry(
                     ui,
                     '\u{25a0}',
                     "unaccounted",
-                    egui::Color32::from_gray(0xa0),
+                    colors::UNACCOUNTED_MARK,
                 ))
                 .on_hover_text(detail::UNACCOUNTED_HELP);
-                ui.label(legend_entry(
-                    ui,
-                    '\u{25a7}',
-                    "not measured",
-                    egui::Color32::from_gray(0x70),
-                ))
-                .on_hover_text(NOT_MEASURED_HELP);
+                ui.label(legend_entry(ui, '\u{25a7}', "not measured", colors::HATCH))
+                    .on_hover_text(NOT_MEASURED_HELP);
                 if sim.is_some() {
-                    ui.label(legend_entry(ui, '\u{25a0}', "simulated", SIM_COLOR));
+                    ui.label(legend_entry(ui, '\u{25a0}', "simulated", colors::SIMULATED));
                 }
             });
             ui.horizontal(|ui| {
@@ -2503,12 +2766,17 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 // there to back it: past a fifth of the path uninstrumented
                 // it says more about the capture, and under a sim it is not
                 // a measurement at all
-                ui.label(text).on_hover_text(
-                "Residual is summed after clamping wall minus stage counters separately for each \
-                 action. Excess is the opposite difference, also clamped per action. Excess may \
-                 reflect overlapping or inconsistent counters; neither quantity measures idle \
-                 time or an exact interval union.",
-            );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text);
+                    widgets::info(
+                        ui,
+                        "the path's residual and excess",
+                        "Residual is summed after clamping wall minus stage counters separately \
+                         for each action. Excess is the opposite difference, also clamped per \
+                         action. Excess may reflect overlapping or inconsistent counters; neither \
+                         quantity measures idle time or an exact interval union.",
+                    );
+                });
                 if sim_us > 0 {
                     ui.label(
                         egui::RichText::new(format!(
@@ -2523,7 +2791,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 ui.label(
                     egui::RichText::new(format!(
                         "Bar shares of {} = {} path wall + {} counter excess; counter composition, \
-                     not a timeline.",
+                     not a timeline. {SHARES_GESTURES}",
                         humanize::dur(bar_total as f64),
                         humanize::dur(total as f64),
                         humanize::dur(acc.overlap as f64),
@@ -2531,17 +2799,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     .size(9.5)
                     .weak(),
                 );
-                let mut pieces: Vec<SharePiece> = totals
-                    .iter()
-                    .enumerate()
-                    .map(|(si, &us)| SharePiece {
-                        us,
-                        color: stage_color(si).unwrap_or_else(exec_total_color),
-                        name: detail::STAGE_CHIP[si],
-                        hatched: false,
-                        kind: ShareKind::Stage(si),
-                    })
-                    .collect();
+                let mut pieces = stage_pieces(&totals, evidence.prepared());
                 pieces.extend([
                     SharePiece {
                         us: unacc,
@@ -2559,28 +2817,27 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     },
                     SharePiece {
                         us: sim_us,
-                        color: SIM_COLOR,
+                        color: colors::SIMULATED,
                         name: "simulated",
                         hatched: false,
                         kind: ShareKind::Simulated,
                     },
                 ]);
-                let mut evidence = detail::PathEvidence::default();
-                for (k, &i) in list.iter().enumerate() {
-                    // an edited step's numbers belong to the duration it no longer has
-                    if overridden[k] {
-                        continue;
-                    }
-                    match app.cp_evidence.get(&i) {
-                        Some(step) => evidence.add(step),
-                        // its record could not be read, so it has nothing to say
-                        None if app.stage_cache.contains_key(&i) => {
-                            evidence.add(&detail::StepEvidence::default());
-                        }
-                        None => evidence.unread += 1,
-                    }
-                }
-                shares_bar(ui, &mut app.cp_shares_view, bar_total, &pieces, &evidence);
+                let name_of = |act: usize| app.tr.names[app.tr.acts[act].name as usize].clone();
+                let about = BoxAbout {
+                    // a path lies within one run, so the machine of its first step is the
+                    // machine of each
+                    machine: list.first().and_then(|act| build_machine(&app.tr, *act)),
+                    name_of: &name_of,
+                };
+                shares_bar(
+                    ui,
+                    &mut app.cp_shares_view,
+                    bar_total,
+                    &pieces,
+                    &evidence,
+                    &about,
+                );
             }
             // ---- what-if context menu (strip bars and table rows) ----
             if let Some((act, menu)) = app.cp_ctx {
@@ -2993,59 +3250,147 @@ mod tests {
     }
 
     #[test]
-    fn the_hover_over_a_piece_says_what_it_is_made_of() {
+    fn the_box_of_a_piece_says_what_it_is_and_how_its_time_divides() {
+        let exec = detail::STAGE_EXEC_IDX;
+        let mut stages = [0; detail::STAGE_N];
+        stages[exec] = 4_000_000;
         let mut evidence = detail::PathEvidence::default();
-        evidence.add(&detail::StepEvidence::of(&serde_json::json!({
-            "kind": "remote", "cpu_user_us": 2_000_000, "cpu_sys_us": 1_000_000
-        })));
-        evidence.add(&detail::StepEvidence::of(&serde_json::json!({
-            "kind": "action_cache", "cache": {"hit": true}
-        })));
+        evidence.add(
+            0,
+            &detail::StepEvidence::of(&serde_json::json!({
+                "kind": "remote", "cpu_user_us": 2_000_000, "cpu_sys_us": 1_000_000
+            })),
+            Some(&stages),
+        );
+        evidence.add(
+            1,
+            &detail::StepEvidence::of(&serde_json::json!({
+                "kind": "action_cache", "cache": {"hit": true}
+            })),
+            None,
+        );
+        let name_of = |step: usize| format!("step {step}");
+        let about = BoxAbout {
+            machine: Some("my-laptop"),
+            name_of: &name_of,
+        };
         let execution = SharePiece {
             us: 4_000_000,
             color: exec_total_color(),
             name: "execution",
             hatched: false,
-            kind: ShareKind::Stage(detail::STAGE_EXEC_IDX),
+            kind: ShareKind::Stage(exec),
         };
-        let hover = share_hover(&execution, 12_000_000, &evidence);
-        let lines: Vec<&str> = hover.lines().collect();
-        assert_eq!(lines[0], "execution \u{2014} 4.0 s, 33% of the bar");
+        let said = share_box(&execution, 12_000_000, &evidence, &about);
+        assert_eq!(said.title, "Execution: 4.0 s (33% of this bar)");
+        assert_eq!(said.says, detail::STAGE_SAYS[exec]);
         assert_eq!(
-            lines[1],
-            "3.0 s of CPU on the 1 step that ran on a remote worker (2.0 s user, 1.0 s system)"
+            said.lines,
+            [["On RE workers", "4.0 s", "1", "3.0 s", "2.0 s", "1.0 s"]]
         );
-        assert_eq!(lines[2], "1 step ran no command (1 cache hit)");
-        assert_eq!(
-            lines[3], "",
-            "a blank line sets the numbers off from what follows"
-        );
-        assert!(
-            hover.contains(detail::STAGE_HELP[detail::STAGE_EXEC_IDX]),
-            "the hover should also say what the stage measures: {hover}"
-        );
-        assert_eq!(lines.last(), Some(&SHARES_GESTURES));
 
-        let unaccounted = SharePiece {
-            us: 1,
-            color: stage_tail(),
-            name: "unaccounted",
-            hatched: false,
-            kind: ShareKind::Unaccounted,
+        // A piece that is not a stage says what it is, and has nothing to divide.
+        for (kind, (name, says)) in [
+            (ShareKind::Unaccounted, detail::BOX_UNACCOUNTED),
+            (ShareKind::NotMeasured, detail::BOX_NOT_MEASURED),
+            (ShareKind::Simulated, detail::BOX_SIMULATED),
+        ] {
+            let piece = SharePiece {
+                us: 1,
+                color: stage_tail(),
+                name: "",
+                hatched: false,
+                kind,
+            };
+            let said = share_box(&piece, 12_000_000, &evidence, &about);
+            assert_eq!(
+                said.title,
+                format!("{name}: {} (<1% of this bar)", humanize::dur(1.0))
+            );
+            assert_eq!(said.says, says);
+            assert!(said.lines.is_empty() && said.longest.is_none() && said.mind.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_actions_bar_names_input_preparation_by_where_the_action_ran() {
+        let fetch = detail::STAGE_FETCH_IDX;
+        let local = serde_json::json!({"kind": "local"});
+        let remote = serde_json::json!({"kind": "remote"});
+        assert_eq!(stage_bar_name(fetch, &local), "local input prep");
+        assert_eq!(stage_bar_name(fetch, &remote), "worker input prep");
+        for si in (0..detail::STAGE_N).filter(|si| *si != fetch) {
+            assert_eq!(stage_bar_name(si, &local), detail::STAGE_CHIP[si]);
+        }
+    }
+
+    #[test]
+    fn the_paths_input_preparation_says_how_much_of_it_was_where() {
+        let fetch = detail::STAGE_FETCH_IDX;
+        let step = |kind: &str, us: i64| {
+            let mut stages = [0; detail::STAGE_N];
+            stages[fetch] = us;
+            let record = serde_json::json!({"kind": kind, "stages": {"materialize_us": us}});
+            (detail::StepEvidence::of(&record), stages)
         };
-        let hover = share_hover(&unaccounted, 12_000_000, &evidence);
-        assert!(hover.starts_with(&format!(
-            "unaccounted \u{2014} {}, <1% of the bar\n",
-            humanize::dur(1.0)
-        )));
-        assert!(hover.contains(detail::UNACCOUNTED_HELP));
+        let (on_a_worker, worker_stages) = step("remote", 45_000_000);
+        let (on_the_machine, machine_stages) = step("local", 43_000_000);
+        let piece = |evidence: &detail::PathEvidence, us: i64| {
+            let mut totals = [0; detail::STAGE_N];
+            totals[fetch] = us;
+            stage_pieces(&totals, evidence.prepared()).swap_remove(fetch)
+        };
+        let name_of = |step: usize| format!("step {step}");
+        let about = BoxAbout {
+            machine: Some("my-laptop"),
+            name_of: &name_of,
+        };
+
+        // A path with steps on workers and on the build machine: the name claims neither, and
+        // the box has a line for each.
+        let mut both = detail::PathEvidence::default();
+        both.add(0, &on_a_worker, Some(&worker_stages));
+        both.add(1, &on_the_machine, Some(&machine_stages));
+        let mixed = piece(&both, 88_000_000);
+        assert_eq!(mixed.name, "input prep");
+        let said = share_box(&mixed, 312_000_000, &both, &about);
+        assert_eq!(said.title, "Input preparation: 88 s (28% of this bar)");
+        assert_eq!(
+            said.lines,
+            [
+                ["On RE workers", "45 s", "1", "not recorded"],
+                ["On my-laptop", "43 s", "1", "not recorded"],
+            ]
+        );
+        assert_eq!(
+            said.longest.as_deref(),
+            Some("Longest: step 0, 45 s on an RE worker")
+        );
+
+        // Every step ran on the build machine: no worker is named anywhere.
+        let mut local = detail::PathEvidence::default();
+        local.add(0, &on_the_machine, Some(&machine_stages));
+        let alone = piece(&local, 43_000_000);
+        assert_eq!(alone.name, "local input prep");
+        let said = share_box(&alone, 312_000_000, &local, &about);
+        assert_eq!(said.title, "Input preparation: 43 s (13% of this bar)");
+        assert_eq!(said.lines, [["On my-laptop", "43 s", "1", "not recorded"]]);
+        assert!(!said.text().contains("worker"), "{}", said.text());
+
+        // Every step ran on a worker: as the stage is named everywhere else.
+        let mut remote = detail::PathEvidence::default();
+        remote.add(0, &on_a_worker, Some(&worker_stages));
+        let workers = piece(&remote, 45_000_000);
+        assert_eq!(workers.name, detail::STAGE_CHIP[fetch]);
+        let said = share_box(&workers, 312_000_000, &remote, &about);
+        assert_eq!(said.lines, [["On RE workers", "45 s", "1", "not recorded"]]);
     }
 
     #[test]
     fn bar_labels_stay_readable_on_every_colour_they_are_painted_on() {
         let mut backgrounds = vec![
             exec_total_color(),
-            SIM_COLOR,
+            colors::SIMULATED,
             stage_tail(),
             unmeasured_color(),
             egui::Color32::BLACK,
@@ -3054,11 +3399,14 @@ mod tests {
         backgrounds.extend((0..detail::STAGE_N).filter_map(stage_color));
         backgrounds.extend((0..config::CLASS_N).map(config::class_color));
         for bg in backgrounds {
-            assert!(config::contrast(ink_on(bg), bg) >= 4.0, "label on {bg:?}");
+            assert!(
+                config::contrast(ink_on(bg), bg) >= looks::READABLE,
+                "label on {bg:?}"
+            );
         }
         assert_eq!(
             ink_on(egui::Color32::from_gray(0x30)),
-            egui::Color32::from_gray(0xf0),
+            colors::PIECE_NAME_LIGHT,
             "a dark segment gets light text"
         );
     }
@@ -3202,6 +3550,43 @@ mod tests {
             assert!((widths.iter().sum::<f32>() - width).abs() < 0.001);
         }
         assert!(stage_widths(&[], 640.0).is_empty());
+    }
+
+    #[test]
+    fn a_fitted_bar_is_laid_out_with_its_slivers_and_a_zoomed_one_in_true_proportion() {
+        let values = [1, 999_998, 1];
+        let whole = 1_000_000;
+        let bar = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(600.0, 22.0));
+        let fitted = stage_spans(&values, whole, &stagebar::BarState::default(), bar);
+        assert_eq!(
+            fitted,
+            vec![(10.0, 3.0), (13.0, 594.0), (607.0, 3.0)],
+            "each sliver keeps its three points"
+        );
+        // A view of the first hundred units of the million: six points to the unit.
+        let view = stagebar::BarState {
+            v0: 0.0,
+            vw: Some(100.0),
+        };
+        let zoomed = stage_spans(&values, whole, &view, bar);
+        assert_eq!(zoomed[0], (10.0, 6.0));
+        assert_eq!(zoomed[1].0, 16.0);
+        assert!(
+            zoomed[1].1 > 5_000_000.0,
+            "the large piece runs far past the bar: {zoomed:?}"
+        );
+    }
+
+    #[test]
+    fn the_unit_under_a_point_of_the_bar_is_of_the_piece_drawn_there() {
+        let values = [1, 999_998, 1];
+        let spans = [(10.0, 3.0), (13.0, 594.0), (607.0, 3.0)];
+        // the middle of the first sliver, of the large piece and of the last sliver
+        assert_eq!(unit_at(&values, &spans, 11.5), Some(0.5));
+        assert_eq!(unit_at(&values, &spans, 310.0), Some(500_000.0));
+        assert_eq!(unit_at(&values, &spans, 608.5), Some(999_999.5));
+        assert_eq!(unit_at(&values, &spans, 9.0), None);
+        assert_eq!(unit_at(&values, &spans, 610.0), None);
     }
 
     #[test]

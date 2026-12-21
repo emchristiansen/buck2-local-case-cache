@@ -225,6 +225,17 @@ apple_asset_catalog = prelude_rule(
                  may be specified at most once in a given `apple_bundle`'s transitive dependencies.
             """,
             ),
+            "postprocessor": attrs.option(
+                attrs.exec_dep(providers = [RunInfo]),
+                default = None,
+                doc = """
+                An optional tool run on the bundle's compiled asset catalog after actool, on the same
+                 macOS executor, as `<tool> --catalog <dir> --output <dir>`. It writes the whole catalog
+                 to ship into `--output`. It is configured for this rule's execution platform, so use a
+                 platform-independent launcher such as an `sh_binary`. This parameter may be specified at
+                 most once in a given `apple_bundle`'s transitive dependencies.
+            """,
+            ),
         }
         | apple_common.skip_universal_resource_dedupe_arg()
     ),
@@ -1759,6 +1770,14 @@ apple_selective_debugging = prelude_rule(
                   supports that option. Debuggers that use the binary's debug map instead of the
                   dSYM can still load the debug info of non-selected targets. Bundle binaries
                   without debug info to select from (no `AppleDebuggableInfo`) are still scrubbed.
+            """,
+        ),
+        "focused_debug_only": attrs.bool(
+            default = False,
+            doc = """
+                Only `[focused-debug]` gets the debug info of the selected targets: the other
+                outputs of bundles are the same as without selective debugging. Requires the
+                `dsym_allowlist` filtering strategy and the `targets` json type.
             """,
         ),
         "include_build_target_patterns": attrs.list(attrs.string(), default = []),

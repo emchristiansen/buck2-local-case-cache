@@ -16,6 +16,7 @@ use std::mem;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -95,6 +96,7 @@ use buck2_server_ctx::streaming_request_handler::StreamingRequestHandler;
 use buck2_server_ctx::test_command::TEST_COMMAND;
 use buck2_server_starlark_debug::run::run_dap_server_command;
 use buck2_test::executor_launcher::get_all_test_executors;
+use buck2_util::system_stats::container_memory_hard_limit_bytes;
 use buck2_util::system_stats::container_memory_limit_bytes;
 use buck2_util::system_stats::num_cores;
 use buck2_util::system_stats::system_memory_stats;
@@ -372,8 +374,8 @@ impl DaemonInactivityConfig {
 
 #[derive(Allocative)]
 struct DaemonShutdown {
-    /// Whether a shutdown was triggered.
-    started: AtomicBool,
+    /// The shutdown that was triggered, once one was.
+    triggered: OnceLock<buck2_data::DaemonShutdown>,
     /// This channel is used to trigger a graceful shutdown of the grpc server. After
     /// an item is sent on this channel, the server will start rejecting new requests
     /// and once current requests are finished the server will shutdown. The item is
@@ -391,7 +393,7 @@ impl DaemonShutdown {
     /// As we might be processing a `kill()` (or other) request, we cannot wait for the server to actually
     /// shutdown (as it will wait for current requests to finish), so this returns immediately.
     fn start_shutdown(&self, reason: buck2_data::DaemonShutdown, timeout: Option<Duration>) {
-        if self.started.swap(true, Ordering::Relaxed) {
+        if self.triggered.set(reason.clone()).is_err() {
             return;
         }
 
@@ -408,9 +410,25 @@ impl DaemonShutdown {
         let _ = self.shutdown_channel.unbounded_send(shutdown_deadline);
     }
 
-    /// Whether a shutdown was triggered. The daemon then takes no new commands.
-    fn has_started(&self) -> bool {
-        self.started.load(Ordering::Relaxed)
+    /// Fails once a shutdown was triggered: the daemon then takes no new commands.
+    fn check_not_triggered(&self) -> Result<(), DaemonShuttingDown> {
+        match self.triggered.get() {
+            Some(shutdown) => Err(DaemonShuttingDown(shutdown.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A shutdown was triggered, so the daemon takes no new commands. A command gets this error or
+/// is interrupted by the shutdown depending only on when it arrives, so both carry the same tag.
+#[derive(Debug, buck2_error::Error)]
+#[error("Failed to run command, `buckd` is shutting down soon! This happened because: {0}")]
+#[buck2(tag = InterruptedByDaemonShutdown)]
+struct DaemonShuttingDown(buck2_data::DaemonShutdown);
+
+impl From<DaemonShuttingDown> for Status {
+    fn from(error: DaemonShuttingDown) -> Self {
+        Status::failed_precondition(error.to_string())
     }
 }
 
@@ -980,11 +998,7 @@ impl BuckdServer {
 
         let cert_state = CertState::new().await;
         certs_validation_background_job(&rt, cert_state.dupe());
-        #[cfg(unix)]
-        executable_cache::keep_cached_background_job(&rt)?;
-        // Keeps the variable in `buck2 help-env` on platforms without the job.
-        #[cfg(not(unix))]
-        buck2_core::buck2_env_name!("DOTSLASH_ARTIFACT_DIR");
+        buck2_test::command::pin_test_executor(buck2_settings::INTERNAL_DEFAULT_EXECUTOR);
 
         let inactivity_config = DaemonInactivityConfig::try_new(
             init_ctx
@@ -1013,7 +1027,7 @@ impl BuckdServer {
 
         let auth_token = process_info.auth_token.clone();
         let daemon_shutdown = Arc::new(DaemonShutdown {
-            started: AtomicBool::new(false),
+            triggered: OnceLock::new(),
             shutdown_channel,
         });
         if !in_process {
@@ -1295,6 +1309,7 @@ impl BuckdServer {
                 num_cores: Some(num_cores() as u64),
                 container_memory_limit_bytes: container_memory_limit_bytes(),
                 fog_template: fog_template(),
+                container_memory_hard_limit_bytes: container_memory_hard_limit_bytes(),
             });
 
             // Fire off a snapshot before we start doing anything else. We use the metrics emitted here
@@ -1370,12 +1385,13 @@ impl BuckdServer {
                             // A restart interrupts this command too, and its client runs it
                             // again only where commands are restarted.
                             let restart_reason = async {
+                                let settings = &context.buck_settings().daemon;
                                 if in_process
                                     || !context.base_context.repo().restart_daemon_on_error
+                                    || !settings.daemon.restart_under_memory_pressure()
                                 {
                                     return std::future::pending().await;
                                 }
-                                let settings = &context.buck_settings().daemon;
                                 wait_for_restart_reason(
                                     &settings.resource_control,
                                     &settings.hydration,
@@ -1555,15 +1571,8 @@ impl BuckdServer {
     }
 
     /// Checks if the server is accepting requests.
-    #[allow(clippy::result_large_err)]
-    fn check_if_accepting_requests(&self) -> Result<(), Status> {
-        if self.0.daemon_shutdown.has_started() {
-            Err(Status::failed_precondition(
-                "Failed to run command, `buckd` is shutting down soon!",
-            ))
-        } else {
-            Ok(())
-        }
+    fn check_if_accepting_requests(&self) -> Result<(), DaemonShuttingDown> {
+        self.0.daemon_shutdown.check_not_triggered()
     }
 }
 
@@ -1863,7 +1872,7 @@ struct QueryCommandOptions {
 }
 
 impl OneshotCommandOptions for QueryCommandOptions {
-    fn pre_run(&self, _server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, _server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         Ok(())
     }
 }
@@ -1914,7 +1923,7 @@ impl DaemonApi for BuckdServer {
 
         impl OneshotCommandOptions for KillRunCommandOptions {
             /// kill should be always available
-            fn pre_run(&self, _server: &BuckdServer) -> Result<(), Status> {
+            fn pre_run(&self, _server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
                 Ok(())
             }
         }
@@ -2942,8 +2951,7 @@ impl DaemonApi for BuckdServer {
 
 /// Options to configure the execution of a oneshot command (i.e. what happens in `oneshot()`).
 trait OneshotCommandOptions: Send + Sync + 'static {
-    #[allow(clippy::result_large_err)]
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         server.check_if_accepting_requests()
     }
 }
@@ -2988,8 +2996,7 @@ trait ErasedStreamingCommand: Send + 'static {
 
     fn build_options(&self) -> Option<&CommonBuildOptions>;
 
-    #[allow(clippy::result_large_err)]
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status>;
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown>;
 
     fn triggers_idle_page_out(&self) -> bool;
 
@@ -3039,7 +3046,7 @@ where
         self.req.build_options()
     }
 
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         self.opts.pre_run(server)
     }
 
@@ -3183,72 +3190,6 @@ async fn inactivity_timeout(config: Arc<DaemonInactivityConfig>) -> buck2_data::
         callers: Vec::new(),
         error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
         restart_error: None,
-    }
-}
-
-// Unix only: Windows refuses to delete an executable that is running.
-//
-// FIXME(jtbraun): Delete once every installed DotSlash keeps artifacts that a live process is
-// running (D121566551).
-#[cfg(unix)]
-mod executable_cache {
-    use std::env;
-    use std::path::Path;
-    use std::time::Duration;
-    use std::time::SystemTime;
-
-    use buck2_core::buck2_env;
-    use buck2_core::soft_error;
-    use buck2_core::soft_error_or_panic;
-    use buck2_fs::async_fs_util;
-    use buck2_fs::paths::abs_path::AbsPathBuf;
-    use tokio::runtime::Handle;
-
-    /// The directory whose mtime the launcher that cached this binary reads to tell whether the
-    /// binary is in use.
-    fn cache_dir() -> buck2_error::Result<Option<AbsPathBuf>> {
-        let Some(dir) = buck2_env!("DOTSLASH_ARTIFACT_DIR")? else {
-            return Ok(None);
-        };
-        // Every descendant of a launched program inherits the variable, so it may name the
-        // directory of a different binary.
-        let holds_this_binary = env::current_exe().is_ok_and(|exe| exe.starts_with(Path::new(dir)));
-        if !holds_this_binary {
-            return Ok(None);
-        }
-        Ok(Some(AbsPathBuf::new(dir)?))
-    }
-
-    /// A cache cleaner that judges use by mtime takes a daemon no client has run through the
-    /// launcher for a while to be unused, and deletes the binary it is running.
-    pub(super) fn keep_cached_background_job(rt: &Handle) -> buck2_error::Result<()> {
-        let dir = match cache_dir() {
-            Ok(Some(dir)) => dir,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                soft_error!("daemon_executable_cache_dir_invalid", e);
-                return Ok(());
-            }
-        };
-
-        rt.spawn(async move {
-            const INTERVAL: Duration = Duration::from_secs(60 * 60);
-            let mut reported = false;
-            loop {
-                tokio::time::sleep(INTERVAL).await;
-                let touched = async_fs_util::set_modified(&dir, SystemTime::now()).await;
-                if let Err(e) = touched
-                    && !reported
-                {
-                    reported = true;
-                    soft_error_or_panic!(
-                        "daemon_executable_cache_dir_touch_failed",
-                        e.categorize_internal()
-                    );
-                }
-            }
-        });
-        Ok(())
     }
 }
 
@@ -3464,6 +3405,40 @@ mod tests {
             Some("memory pressure was 60%")
         );
         assert!(error.tags.contains(&(tag as i32)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn test_refuses_commands_once_a_shutdown_is_triggered() {
+        // Triggering a shutdown broadcasts it.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
+        let (shutdown_channel, _shutdown_rx) = mpsc::unbounded();
+        let daemon_shutdown = DaemonShutdown {
+            triggered: OnceLock::new(),
+            shutdown_channel,
+        };
+        assert!(daemon_shutdown.check_not_triggered().is_ok());
+
+        let shutdown = |reason: &str| buck2_data::DaemonShutdown {
+            reason: reason.to_owned(),
+            callers: vec!["sh".to_owned()],
+            ..Default::default()
+        };
+        daemon_shutdown.start_shutdown(shutdown("`buck2 clean` was invoked"), None);
+        // A daemon shuts down once, for the first reason.
+        daemon_shutdown.start_shutdown(shutdown("`buck2 kill` was invoked"), None);
+
+        let message = "Failed to run command, `buckd` is shutting down soon! \
+                       This happened because: `buck2 clean` was invoked, caller:\n  * sh";
+        let refused = || daemon_shutdown.check_not_triggered().unwrap_err();
+        assert_eq!(message, refused().to_string());
+        assert_eq!(
+            "INTERRUPTED_BY_DAEMON_SHUTDOWN",
+            buck2_error::Error::from(refused()).category_key()
+        );
+
+        let status = Status::from(refused());
+        assert_eq!(Code::FailedPrecondition, status.code());
+        assert_eq!(message, status.message());
     }
 
     /// These tests drive the shutdown signal to completion inside the test binary, under

@@ -25,7 +25,7 @@ use itertools::Itertools;
 use pagable::Pagable;
 use strong_hash::StrongHash;
 
-use crate::category::CategoryRef;
+use crate::category::Category;
 use crate::cells::external::ExternalCellOrigin;
 use crate::cells::paths::CellRelativePath;
 use crate::content_hash::ContentBasedPathHash;
@@ -153,7 +153,7 @@ impl BuckOutScratchPath {
     /// really hard to normalise anything the user supplies.
     pub fn new(
         owner: BaseDeferredKey,
-        category: CategoryRef,
+        category: Category,
         identifier: Option<&str>,
         action_key: ForwardRelativePathBuf,
         uses_content_hash: bool,
@@ -229,6 +229,10 @@ pub struct BuckOutTestPath {
 impl BuckOutTestPath {
     pub fn new(base: ForwardRelativePathBuf, path: ForwardRelativePathBuf) -> Self {
         BuckOutTestPath { base, path }
+    }
+
+    pub fn path(&self) -> &ForwardRelativePath {
+        &self.path
     }
 
     pub fn into_path(self) -> ForwardRelativePathBuf {
@@ -393,6 +397,31 @@ impl BuckOutPathResolver {
         )
     }
 
+    /// Resolve a session-scoped test path for test discovery outputs materialized for the runner.
+    pub fn resolve_test_session_discovery(
+        &self,
+        slot: usize,
+        label: &ConfiguredProvidersLabel,
+    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+        let prefix = format!("test/s{slot}-discovery");
+        self.resolve_test_path(ForwardRelativePath::unchecked_new(&prefix), label, None)
+    }
+
+    /// Resolve a session-scoped test path for test execution outputs materialized for the runner.
+    pub fn resolve_test_session_execution(
+        &self,
+        slot: usize,
+        label: &ConfiguredProvidersLabel,
+        extra_path: &ForwardRelativePath,
+    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+        let prefix = format!("test/s{slot}-execution");
+        self.resolve_test_path(
+            ForwardRelativePath::unchecked_new(&prefix),
+            label,
+            Some(extra_path),
+        )
+    }
+
     fn resolve_test_path(
         &self,
         prefix: &ForwardRelativePath,
@@ -475,7 +504,7 @@ mod tests {
     use regex::Regex;
     use strong_hash::StrongHash;
 
-    use crate::category::CategoryRef;
+    use crate::category::Category;
     use crate::cells::CellResolver;
     use crate::cells::cell_root_path::CellRootPathBuf;
     use crate::cells::name::CellName;
@@ -672,7 +701,7 @@ mod tests {
         let resolved_scratch_path = path_resolver.resolve_scratch(
             &BuckOutScratchPath::new(
                 owner,
-                CategoryRef::new("category").unwrap(),
+                Category::new("category").unwrap(),
                 Some(&String::from("blah.file")),
                 ForwardRelativePathBuf::new("1_2".to_owned()).unwrap(),
                 false,
@@ -760,7 +789,7 @@ mod tests {
         let resolved_scratch_path = path_resolver.resolve_scratch(
             &BuckOutScratchPath::new(
                 owner,
-                CategoryRef::new("category").unwrap(),
+                Category::new("category").unwrap(),
                 Some(&String::from(
                     "xxx_some_crazy_long_file_name_that_causes_it_to_be_hashed_xxx.txt",
                 )),
@@ -792,7 +821,7 @@ mod tests {
         .unwrap();
         let target = TargetLabel::new(pkg, TargetNameRef::unchecked_new("target-name"));
         let cfg_target = target.configure(ConfigurationData::testing_new());
-        let category = CategoryRef::new("category").unwrap();
+        let category = Category::new("category").unwrap();
 
         // We expect these all to be valid paths, avoiding weird things we throw in
         BuckOutScratchPath::new(
@@ -852,7 +881,7 @@ mod tests {
                 .resolve_scratch(
                     &BuckOutScratchPath::new(
                         BaseDeferredKey::TargetLabel(cfg_target.dupe()),
-                        CategoryRef::new("category").unwrap(),
+                        Category::new("category").unwrap(),
                         Some(id),
                         ForwardRelativePathBuf::new(s.to_owned()).unwrap(),
                         false,
@@ -918,6 +947,34 @@ mod tests {
         let expected_result =
             Regex::new("buck-out/test/execution/foo/[0-9a-f]{16}/extra_info_hash/bar\\+baz")?;
         assert!(expected_result.is_match(result.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_test_session_paths() -> buck2_error::Result<()> {
+        let path_resolver =
+            BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck-out".into()));
+
+        let pkg = PackageLabel::new(
+            CellName::testing_new("foo"),
+            CellRelativePath::unchecked_new("baz-package"),
+        )?;
+        let target = TargetLabel::new(pkg, TargetNameRef::unchecked_new("target-name"));
+        let cfg_target = target.configure(ConfigurationData::testing_new());
+        let providers = ProvidersName::Default.push(ProviderName::new_unchecked("bar/baz".into()));
+        let providers_label = ConfiguredProvidersLabel::new(cfg_target, providers);
+
+        let discovery = path_resolver.resolve_test_session_discovery(0, &providers_label)?;
+        let expected_discovery =
+            Regex::new("buck-out/test/s0-discovery/foo/[0-9a-f]{16}/bar\\+baz")?;
+        assert!(expected_discovery.is_match(discovery.as_str()));
+
+        let extra_path = ForwardRelativePath::unchecked_new("extra_info_hash");
+        let execution =
+            path_resolver.resolve_test_session_execution(2, &providers_label, extra_path)?;
+        let expected_execution =
+            Regex::new("buck-out/test/s2-execution/foo/[0-9a-f]{16}/extra_info_hash/bar\\+baz")?;
+        assert!(expected_execution.is_match(execution.as_str()));
         Ok(())
     }
 }
