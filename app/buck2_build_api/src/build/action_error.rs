@@ -76,6 +76,12 @@ struct BuildReportActionSubError {
     remediation: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialOrd, Ord, PartialEq, Eq)]
+struct BuildReportReErrorInfo {
+    domain: String,
+    reason: String,
+}
+
 /// DO NOT UPDATE WITHOUT UPDATING `docs/users/build_observability/build_report.md`!
 #[derive(Debug, Clone, Serialize, PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) struct BuildReportActionError {
@@ -86,6 +92,8 @@ pub(crate) struct BuildReportActionError {
     stderr_content: String,
     stdout_content: String,
     error_diagnostics: Option<BuildReportActionErrorDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    re_error_info: Option<BuildReportReErrorInfo>,
 }
 
 impl BuildReportActionError {
@@ -97,6 +105,19 @@ impl BuildReportActionError {
         let reason = get_action_error_reason(error).ok().unwrap_or_default();
 
         let command_details = error.last_command.as_ref().and_then(|c| c.details.as_ref());
+        let re_error_info = error.last_command.as_ref().and_then(|command| {
+            let buck2_data::command_execution::Status::Error(status) = command.status.as_ref()?
+            else {
+                return None;
+            };
+            status
+                .re_error_info
+                .as_ref()
+                .map(|info| BuildReportReErrorInfo {
+                    domain: info.domain.clone(),
+                    reason: info.reason.clone(),
+                })
+        });
 
         let owner = error.key.as_ref().map_or(String::default(), |key| {
             key.owner.as_ref().map_or(String::default(), |owner| {
@@ -183,6 +204,7 @@ impl BuildReportActionError {
             stdout_content,
             digest: get_action_digest(command_details).unwrap_or_default(),
             error_diagnostics,
+            re_error_info,
         }
     }
 }

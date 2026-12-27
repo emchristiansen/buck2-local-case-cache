@@ -1529,3 +1529,99 @@ pub async fn maybe_stream_build_reports<T>(
         }
     }
 }
+
+#[test]
+fn re_error_info_in_action_event_and_report() {
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+    use buck2_core::target::label::label::TargetLabel;
+    use buck2_error::source_location::SourceLocation;
+    use serde_json::json;
+
+    let cells = CellResolver::testing_with_name_and_path(
+        CellName::testing_new("root"),
+        CellRootPathBuf::testing_new(""),
+    );
+    let root = ProjectRootTemp::new().unwrap();
+    let fs = ArtifactFs::new(
+        cells.clone(),
+        BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new(
+            "buck-out/v2".to_owned(),
+        )),
+        root.path().clone(),
+    );
+    let mut collector = BuildReportCollector::new(
+        &fs,
+        &cells,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        GraphPropertiesOptions::default(),
+    );
+    for info in [
+        None,
+        Some(buck2_data::ReErrorInfo {
+            domain: "nativelink.com".to_owned(),
+            reason: "ACTION_OOM_KILLED".to_owned(),
+        }),
+    ] {
+        let tag = buck2_error::ErrorTag::ReResourceExhausted;
+        let status = buck2_data::command_execution::Error {
+            stage: "remote_call_error".to_owned(),
+            error: "ACTION_OOM_KILLED".to_owned(),
+            tags: vec![tag as i32],
+            re_error_info: info.clone(),
+        };
+        let command = buck2_data::CommandExecution {
+            details: Some(Default::default()),
+            status: Some(status.into()),
+            ..Default::default()
+        };
+        let event = buck2_data::ActionError {
+            error: Some(buck2_data::CommandExecutionError {}.into()),
+            last_command: Some(command.clone()),
+            ..Default::default()
+        };
+        let span = buck2_data::ActionExecutionEnd {
+            commands: vec![command],
+            ..Default::default()
+        };
+        for status in [
+            &json!(event)["last_command"]["status"]["Error"],
+            &json!(span)["commands"][0]["status"]["Error"],
+        ] {
+            assert_eq!(status["tags"], json!([1308]));
+            assert_eq!(status["re_error_info"], json!(info));
+        }
+        let error = buck2_error::Error::new(
+            "ACTION_OOM_KILLED".to_owned(),
+            tag,
+            SourceLocation::new(file!(), line!()),
+            Some(event),
+        );
+        let errors = collector.convert_error_list(
+            &[error],
+            EntryLabel::Target(TargetLabelWithModifiers {
+                target_label: TargetLabel::testing_parse("root//:probe"),
+                modifiers: Modifiers::new(None),
+            }),
+        );
+        let report = json!(errors);
+        let content = report[0]["action_error"]["error_content"].as_str().unwrap();
+        assert_eq!(
+            collector.strings[content],
+            "Internal error (stage: remote_call_error): ACTION_OOM_KILLED"
+        );
+        assert_eq!(report[0]["error_tags"], json!(["RE_RESOURCE_EXHAUSTED"]));
+        assert_eq!(
+            report[0]["action_error"].get("re_error_info"),
+            info.map(|i| json!(i)).as_ref()
+        );
+    }
+}

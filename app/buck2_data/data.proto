@@ -2482,6 +2482,11 @@ message CommandTimedOut {
   string message = 2;
 }
 
+message ReErrorInfo {
+  string domain = 1;
+  string reason = 2;
+}
+
 // Serialization of CommandExecutionReport
 message CommandExecution {
   CommandExecutionDetails details = 1;
@@ -2506,6 +2511,7 @@ message CommandExecution {
     // buck2's classification of `error`, so consumers can act on what buck2
     // already knows about the failure instead of parsing `error`.
     repeated buck.data.error.ErrorTag tags = 3;
+    ReErrorInfo re_error_info = 4;
   }
 
   // (Hybrid execution only) This executor released its claim in order to allow

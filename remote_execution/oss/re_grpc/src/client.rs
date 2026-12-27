@@ -134,11 +134,24 @@ fn check_status(status: Status) -> Result<(), REClientError> {
         return Ok(());
     }
 
-    Err(REClientError {
+    Err(status_error(status))
+}
+
+fn status_error(status: Status) -> REClientError {
+    let re_error_info = status.details.iter().find_map(|detail| {
+        let (_, name) = detail.type_url.rsplit_once('/')?;
+        if name != "google.rpc.ErrorInfo" {
+            return None;
+        }
+        let info = ReErrorInfo::decode(detail.value.as_slice()).ok()?;
+        (info.domain == "nativelink.com" && !info.reason.is_empty()).then_some(info)
+    });
+    REClientError {
         code: TCode(status.code),
         message: status.message,
         group: TCodeReasonGroup::UNKNOWN,
-    })
+        re_error_info,
+    }
 }
 
 fn ttimestamp_to(ts: &TTimestamp) -> ::prost_types::Timestamp {
@@ -651,6 +664,7 @@ fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
     let re_error = REClientError {
         code: TCode(status.code() as i32),
         message: status.message().to_owned(),
+        re_error_info: None,
         group: TCodeReasonGroup::UNKNOWN,
     };
     err.context(re_error)
@@ -756,12 +770,7 @@ fn decode_execute_operation(
         .result
         .context("Missing `result` when message was `done`")?
     {
-        OpResult::Error(rpc_status) => Err(REClientError {
-            code: TCode(rpc_status.code),
-            message: rpc_status.message,
-            group: TCodeReasonGroup::UNKNOWN,
-        }
-        .into()),
+        OpResult::Error(rpc_status) => Err(status_error(rpc_status).into()),
         OpResult::Response(any) => {
             let execute_response_grpc: GExecuteResponse = GExecuteResponse::decode(&any.value[..])?;
 
@@ -2720,6 +2729,71 @@ mod tests {
         assert!(format!("{err:#}").contains("operation rejected"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn re_error_info_without_action_result() {
+        let info = ReErrorInfo {
+            domain: "nativelink.com".to_owned(),
+            reason: "ACTION_OOM_KILLED".to_owned(),
+        };
+        let detail = prost_types::Any {
+            type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+            value: info.encode_to_vec(),
+        };
+        let unrelated = prost_types::Any {
+            type_url: "type.googleapis.com/other.ErrorInfo".to_owned(),
+            ..detail.clone()
+        };
+        let malformed = prost_types::Any {
+            value: vec![0xff],
+            ..detail.clone()
+        };
+        let foreign = prost_types::Any {
+            value: ReErrorInfo {
+                domain: "other.example".to_owned(),
+                ..info.clone()
+            }
+            .encode_to_vec(),
+            ..detail.clone()
+        };
+        let mut diagnostic = None;
+        for (details, expected) in [
+            (vec![], None),
+            (vec![unrelated.clone()], None),
+            (vec![malformed.clone()], None),
+            (vec![foreign.clone()], None),
+            (vec![detail.clone()], Some(&info)),
+            (vec![unrelated, malformed, foreign, detail], Some(&info)),
+        ] {
+            let status = Status {
+                code: 8,
+                message: "ACTION_OOM_KILLED".to_owned(),
+                details,
+            };
+            let response = response_op(GExecuteResponse {
+                status: Some(status.clone()),
+                result: None,
+                ..Default::default()
+            });
+            let operation_error = Operation {
+                result: Some(OpResult::Error(status)),
+                ..response.clone()
+            };
+            for op in [response, operation_error] {
+                let (events, calls) = run_scripted(vec![Ok(vec![Ok(op)])]).await;
+                assert_eq!(calls, vec![None]);
+                let Err(err) = &events[0] else {
+                    panic!("expected a status error")
+                };
+                let client = err.downcast_ref::<REClientError>().unwrap();
+                assert_eq!(client.code, TCode::RESOURCE_EXHAUSTED);
+                assert_eq!(client.re_error_info.as_ref(), expected);
+                assert_eq!(client.message, "ACTION_OOM_KILLED");
+                let text = format!("{err:#}");
+                assert_eq!(&text, diagnostic.get_or_insert_with(|| text.clone()));
+            }
+        }
+    }
+
     /// It can be the action asking for more than any worker offers, where running
     /// it again only adds load.
     #[tokio::test(start_paused = true)]
@@ -2958,6 +3032,7 @@ mod tests {
                 message: "denied".to_owned(),
                 code: TCode::PERMISSION_DENIED,
                 group: TCodeReasonGroup::USER_BAD_CERTS,
+                re_error_info: None,
             })
             .context("upload failed")
             .context("remote action failed");

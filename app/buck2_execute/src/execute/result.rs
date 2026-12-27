@@ -44,6 +44,9 @@ pub fn command_execution_error_proto(
     error: &buck2_error::Error,
 ) -> buck2_data::command_execution::Error {
     buck2_data::command_execution::Error {
+        re_error_info: error
+            .find_typed_context::<crate::re::error::RemoteExecutionError>()
+            .and_then(|e| e.re_error_info.clone()),
         stage: stage.to_owned(),
         error: format!("{error:#}"),
         tags: error.tags().iter().map(|t| *t as i32).collect(),
