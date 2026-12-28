@@ -1485,17 +1485,18 @@ fn re_error_info_in_action_event_and_report() {
         )),
         root.path().clone(),
     );
-    let mut collector = BuildReportCollector::new(
-        &fs,
-        &cells,
-        false,
-        false,
-        false,
-        false,
-        true,
-        true,
-        GraphPropertiesOptions::default(),
-    );
+    let opts = BuildReportOpts {
+        print_unconfigured_section: false,
+        unstable_include_failures_build_report: false,
+        unstable_include_package_project_relative_paths: false,
+        unstable_include_artifact_hash_information: false,
+        unstable_build_report_filename: String::new(),
+        graph_properties_opts: GraphPropertiesOptions::default(),
+        unstable_streaming_build_report_filename: String::new(),
+        unstable_exclude_action_error_diagnostics: true,
+        unstable_truncate_error_content: true,
+    };
+    let mut collector = BuildReportCollector::new(&fs, &cells, &opts);
     for info in [
         None,
         Some(buck2_data::ReErrorInfo {

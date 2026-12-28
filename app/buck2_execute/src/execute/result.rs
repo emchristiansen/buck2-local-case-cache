@@ -40,7 +40,7 @@ use crate::materialize::materializer::ReadLease;
 use crate::output_size::OutputSize;
 use crate::re::remote_action_result::ReMetadataTiming;
 
-fn command_execution_error_proto(
+pub(crate) fn command_execution_error_proto(
     stage: &str,
     error: &buck2_error::Error,
 ) -> buck2_data::command_execution::Error {
