@@ -27,6 +27,7 @@ use buck2_core::execution_types::execution_group::ExecutionGroup;
 use buck2_core::fs::buck_out_path::BuckOutPathKind;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::internal_error;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
@@ -60,6 +61,7 @@ use starlark::values::OwnedFrozenRef;
 use starlark::values::Trace;
 use starlark::values::Tracer;
 use starlark::values::Value;
+use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::any_complex::StarlarkAnyComplex;
 use starlark::values::typing::StarlarkCallable;
@@ -171,10 +173,12 @@ impl<'v> AnalysisRegistry<'v> {
             return Err(DeclaredArtifactError::DeclaredEmptyFileName.into());
         }
 
-        let path = ForwardRelativePath::new(filename)?.to_owned();
+        let path = ForwardRelativePath::new(filename)
+            .categorize_input()?
+            .to_owned();
         let prefix = match prefix {
             None => None,
-            Some(x) => Some(ForwardRelativePath::new(x)?.to_owned()),
+            Some(x) => Some(ForwardRelativePath::new(x).categorize_input()?.to_owned()),
         };
         self.actions.declare_artifact(
             prefix,
@@ -273,7 +277,7 @@ impl<'v> AnalysisRegistry<'v> {
         outputs: BuckMutInsertionSet<OutputArtifact>,
         action: A,
         associated_value: Option<Value<'v>>,
-        error_handler: Option<StarlarkCallable<'v>>,
+        error_handler: Option<ValueOf<'v, StarlarkCallable>>,
     ) -> buck2_error::Result<()> {
         let id = self
             .actions
@@ -290,7 +294,7 @@ impl<'v> AnalysisRegistry<'v> {
         outputs: BuckMutInsertionSet<OutputArtifact>,
         action: A,
         associated_value: Option<Value<'v>>,
-        error_handler: Option<StarlarkCallable<'v>>,
+        error_handler: Option<ValueOf<'v, StarlarkCallable>>,
         execution_group: ExecutionGroup,
         action_name: impl FnOnce() -> ActionName,
     ) -> buck2_error::Result<()> {
@@ -426,8 +430,10 @@ impl<'v> ArtifactDeclaration<'v> {
 #[derive(Debug, Allocative, ProvidesStaticType, StarlarkPagablePanic)]
 pub struct AnalysisValueStorage<'v> {
     pub self_key: DeferredHolderKey,
-    action_data:
-        BuckMutInsertionMap<ActionIndex, (Option<Value<'v>>, Option<StarlarkCallable<'v>>)>,
+    action_data: BuckMutInsertionMap<
+        ActionIndex,
+        (Option<Value<'v>>, Option<ValueOf<'v, StarlarkCallable>>),
+    >,
     transitive_sets: Vec<ValueTyped<'v, TransitiveSet<'v>>>,
     pub lambda_params: Box<DynStarlark<'v, dyn DynamicLambdaParamsStorage<'v>>>,
     result_value: OnceCell<ValueTyped<'v, ProviderCollection<'v>>>,
@@ -441,7 +447,7 @@ pub struct FrozenAnalysisValueStorage<'fv> {
     /// actions consecutively, so the data is a dense slice from this index on.
     #[starlark_pagable(pagable)]
     first_action_index: u32,
-    action_data: MiniBoxSlice<(Option<Value<'fv>>, Option<StarlarkCallable<'fv>>)>,
+    action_data: MiniBoxSlice<(Option<Value<'fv>>, Option<ValueOf<'fv, StarlarkCallable>>)>,
     transitive_sets: MiniBoxSlice<ValueTyped<'fv, TransitiveSet<'fv>>>,
     #[starlark_pagable(
         serialize_with = "serialize_lambda_params",
@@ -455,7 +461,7 @@ impl<'fv> FrozenAnalysisValueStorage<'fv> {
     fn action_data(
         &self,
         index: ActionIndex,
-    ) -> Option<&(Option<Value<'fv>>, Option<StarlarkCallable<'fv>>)> {
+    ) -> Option<&(Option<Value<'fv>>, Option<ValueOf<'fv, StarlarkCallable>>)> {
         let offset = index.0.checked_sub(self.first_action_index)?;
         self.action_data.get(offset as usize)
     }
@@ -511,8 +517,10 @@ impl<'v> Freeze<'v> for AnalysisValueStorage<'v> {
         } = self;
 
         let first_action_index = action_data.keys().next().map_or(0, |k| k.0);
-        let mut frozen_action_data: Vec<(Option<Value<'fv>>, Option<StarlarkCallable<'fv>>)> =
-            Vec::with_capacity(action_data.len());
+        let mut frozen_action_data: Vec<(
+            Option<Value<'fv>>,
+            Option<ValueOf<'fv, StarlarkCallable>>,
+        )> = Vec::with_capacity(action_data.len());
         for (k, (data, error_handler)) in action_data {
             assert!(k.0 == first_action_index + frozen_action_data.len() as u32);
             frozen_action_data.push((
@@ -604,7 +612,7 @@ impl<'v> AnalysisValueStorage<'v> {
     fn set_action_data(
         &mut self,
         id: ActionKey,
-        action_data: (Option<Value<'v>>, Option<StarlarkCallable<'v>>),
+        action_data: (Option<Value<'v>>, Option<ValueOf<'v, StarlarkCallable>>),
     ) -> buck2_error::Result<()> {
         if &self.self_key != id.holder_key() {
             return Err(internal_error!(
@@ -693,8 +701,6 @@ pub struct RecordedAnalysisValues {
     >,
     actions: RecordedActions,
 }
-
-starlark::register_starlark_any_complex!(AnalysisValueStorage<'_>, frozen FrozenAnalysisValueStorage<'_>);
 
 impl RecordedAnalysisValues {
     /// Creates a minimal RecordedAnalysisValues for testing action lookups only.

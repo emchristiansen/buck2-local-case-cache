@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 use std::str;
 use std::sync::Arc;
+use std::time::Duration;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use buck2_core::soft_error;
 use buck2_data::FileWatcherEventType as Type;
 use buck2_data::FileWatcherKind as Kind;
 use buck2_eden::connection::EdenConnectionManager;
+use buck2_eden::connection::VERSION_REPORT_TIMEOUT;
 use buck2_eden::semaphore;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
@@ -78,7 +80,21 @@ pub(crate) enum EdenFsWatcherError {
 enum ProcessChangeStatus {
     Processed,
     LargeOrUnknown,
+    /// A large change, after which Sapling was not allowed to look up the mergebase.
+    MergebaseRefused,
 }
+
+/// How a lookup of the mergebase compares with the one before it.
+#[derive(PartialEq)]
+enum MergebaseUpdate {
+    Unchanged,
+    Changed,
+    /// A sandbox did not let Sapling look the mergebase up, so there is none now.
+    Refused,
+}
+
+/// Why the stats of a sync have no events when the mergebase lookup was refused.
+const MERGEBASE_REFUSED: &str = "Sapling was not allowed to look up the mergebase";
 
 #[derive(Eq, PartialEq, Hash)]
 struct EdenFsEvent {
@@ -92,6 +108,34 @@ struct EdenFsEvent {
 struct Checkpoint {
     position: JournalPosition,
     baseline: FileSystemBaseline,
+}
+
+/// What Eden reported as its version, and the mount generation it reported with it. Eden derives
+/// the generation from its process, so the answer holds for as long as the generation does.
+#[derive(Allocative)]
+struct EdenVersionOfMount {
+    mount_generation: i64,
+    version: Option<String>,
+}
+
+impl EdenVersionOfMount {
+    /// What Eden reported, if `mount_generation` is the one it reported it with.
+    fn reported_at(&self, mount_generation: i64) -> Option<Option<&str>> {
+        (self.mount_generation == mount_generation).then_some(self.version.as_deref())
+    }
+}
+
+/// How long a sync waits for the Eden version once the Eden daemon it asks has already let one
+/// sync go without it. Eden answers in milliseconds unless it is overloaded.
+const VERSION_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a sync waits for a version that is not on record. An Eden daemon is asked on every
+/// sync until it reports one: with the full wait the first time, and a short one after that.
+fn version_wait(known: Option<&EdenVersionOfMount>, mount_generation: i64) -> Duration {
+    match known.and_then(|known| known.reported_at(mount_generation)) {
+        Some(_) => VERSION_RETRY_TIMEOUT,
+        None => VERSION_REPORT_TIMEOUT,
+    }
 }
 
 #[derive(Allocative)]
@@ -108,7 +152,7 @@ pub(crate) struct EdenFsFileWatcher {
     last_mergebase: RwLock<Option<MergebaseDetails>>,
     mergebase_with: Option<String>,
     dice_clear_on_mergebase_change: bool,
-    eden_version: RwLock<Option<String>>,
+    eden_version: RwLock<Option<EdenVersionOfMount>>,
     dep_file_cache: Arc<dyn DepFileCache>,
 }
 
@@ -192,9 +236,11 @@ impl EdenFsFileWatcher {
         let new_position = result.toPosition;
 
         let mut file_change_tracker = FileChangeTracker::new();
-        let base_stats = self.base_file_watcher_stats().await?;
+        let eden_version = self.eden_version(new_position.mountGeneration).await?;
+        let base_stats = self.base_file_watcher_stats(eden_version.clone()).await;
         let mut stats = FileWatcherStats::new(base_stats, result.changes.len());
         let mut large_or_unknown_change = false;
+        let mut mergebase_refused = false;
         // EdenFS Sometimes emits duplicated notifications
         // This can happen as we receive file changes from a commit transitions and from an explicit notification.
         // Also eden will report duplicates if there were another changes between changes on the same file.
@@ -204,24 +250,25 @@ impl EdenFsFileWatcher {
             // Once a large or unknown change is detected, we need to invalidate DICE. Therefore,
             // skip processing the rest of the changes and continue to propagate true.
             if large_or_unknown_change {
-                self.skip_change(&change).await?;
+                mergebase_refused |= self.skip_change(&change).await? == MergebaseUpdate::Refused;
             } else {
-                large_or_unknown_change = self
+                let status = self
                     .process_change(
                         &change,
                         &mut file_change_tracker,
                         &mut stats,
                         &mut processed_changes,
                     )
-                    .await?
-                    == ProcessChangeStatus::LargeOrUnknown;
+                    .await?;
+                large_or_unknown_change = status != ProcessChangeStatus::Processed;
+                mergebase_refused |= status == ProcessChangeStatus::MergebaseRefused;
             }
         }
 
         let mut dice = dice;
         if large_or_unknown_change {
             (stats, file_change_tracker, baseline, dice) = self
-                .on_large_or_unknown_change(dice)
+                .on_large_or_unknown_change(dice, eden_version, mergebase_refused)
                 .await
                 .buck_error_context("Failed to handle large or unknown change.")?;
         }
@@ -404,11 +451,17 @@ impl EdenFsFileWatcher {
                 }
                 LargeChangeNotification::lostChanges(_lost_changes) => {
                     let current_rev = ".";
-                    self.update_mergebase(current_rev)
+                    match self
+                        .update_mergebase(current_rev)
                         .await
-                        .buck_error_context("Failed to update mergebase.")?;
-                    // Return LargeOrUnknown indicating a large change (i.e. invalidate DICE).
-                    ProcessChangeStatus::LargeOrUnknown
+                        .buck_error_context("Failed to update mergebase.")?
+                    {
+                        MergebaseUpdate::Refused => ProcessChangeStatus::MergebaseRefused,
+                        // Return LargeOrUnknown indicating a large change (i.e. invalidate DICE).
+                        MergebaseUpdate::Unchanged | MergebaseUpdate::Changed => {
+                            ProcessChangeStatus::LargeOrUnknown
+                        }
+                    }
                 }
                 LargeChangeNotification::UnknownField(_) => {
                     soft_error!(
@@ -446,7 +499,10 @@ impl EdenFsFileWatcher {
 
     // Skip processing changes after a large or unknown change. Commit
     // transitions still need to be "processed" to update the mergebase.
-    async fn skip_change(&self, change: &ChangeNotification) -> buck2_error::Result<()> {
+    async fn skip_change(
+        &self,
+        change: &ChangeNotification,
+    ) -> buck2_error::Result<MergebaseUpdate> {
         if let ChangeNotification::largeChange(LargeChangeNotification::commitTransition(
             commit_transition,
         )) = change
@@ -454,10 +510,10 @@ impl EdenFsFileWatcher {
             let to = hex::encode(&commit_transition.to);
             self.update_mergebase(&to)
                 .await
-                .buck_error_context("Failed to update mergebase.")?;
+                .buck_error_context("Failed to update mergebase.")
+        } else {
+            Ok(MergebaseUpdate::Unchanged)
         }
-
-        Ok(())
     }
 
     fn process_file_watcher_event(
@@ -600,6 +656,10 @@ impl EdenFsFileWatcher {
         Ok(ProcessChangeStatus::Processed)
     }
 
+    fn verify_sapling_exit(&self, to: Option<&str>) -> bool {
+        self.dice_clear_on_mergebase_change && to.is_some()
+    }
+
     async fn process_sapling_status(
         &self,
         tracker: &mut FileChangeTracker,
@@ -609,9 +669,15 @@ impl EdenFsFileWatcher {
         processed_changes: &mut BuckMutSet<EdenFsEvent>,
     ) -> buck2_error::Result<ProcessChangeStatus> {
         // limit results to MAX_SAPLING_STATUS_CHANGES
-        match get_status(&self.eden_root, &from, to, MAX_SAPLING_STATUS_CHANGES)
-            .await
-            .buck_error_context("Failed to get Sapling status.")?
+        match get_status(
+            &self.eden_root,
+            from,
+            to,
+            MAX_SAPLING_STATUS_CHANGES,
+            self.verify_sapling_exit(to),
+        )
+        .await
+        .buck_error_context("Failed to get Sapling status.")?
         {
             SaplingGetStatusResult::TooManyChanges => Ok(ProcessChangeStatus::LargeOrUnknown),
             SaplingGetStatusResult::Normal(status) => {
@@ -668,9 +734,15 @@ impl EdenFsFileWatcher {
         processed_changes: &mut BuckMutSet<EdenFsEvent>,
     ) -> buck2_error::Result<ProcessChangeStatus> {
         // limit results to MAX_SAPLING_STATUS_CHANGES
-        match get_dir_diff(&self.eden_root, &from, to, MAX_SAPLING_STATUS_CHANGES)
-            .await
-            .buck_error_context("Failed to get Sapling debugdiffdirs.")?
+        match get_dir_diff(
+            &self.eden_root,
+            from,
+            to,
+            MAX_SAPLING_STATUS_CHANGES,
+            self.verify_sapling_exit(to),
+        )
+        .await
+        .buck_error_context("Failed to get Sapling debugdiffdirs.")?
         {
             SaplingGetStatusResult::TooManyChanges => Ok(ProcessChangeStatus::LargeOrUnknown),
             SaplingGetStatusResult::Normal(status) => {
@@ -728,19 +800,30 @@ impl EdenFsFileWatcher {
         to: &str,
         processed_changes: &mut BuckMutSet<EdenFsEvent>,
     ) -> buck2_error::Result<ProcessChangeStatus> {
-        let mergebase_changed = self
+        match self
             .update_mergebase(to)
             .await
-            .buck_error_context("Failed to update mergebase.")?;
-
-        if mergebase_changed && self.dice_clear_on_mergebase_change {
+            .buck_error_context("Failed to update mergebase.")?
+        {
+            // A sandbox that refuses the mergebase does not answer what changed either:
+            // invalidate DICE, whatever dice_clear_on_mergebase_change says.
+            MergebaseUpdate::Refused => Ok(ProcessChangeStatus::MergebaseRefused),
             // Mergebase has changed - invalidate DICE.
-            Ok(ProcessChangeStatus::LargeOrUnknown)
-        } else {
+            MergebaseUpdate::Changed if self.dice_clear_on_mergebase_change => {
+                Ok(ProcessChangeStatus::LargeOrUnknown)
+            }
             // Mergebase has not changed (or dice_clear_on_mergebase_change is disabled) -
             // compute changes from source control
-            self.process_source_control_changes(tracker, stats, from, Some(to), processed_changes)
+            MergebaseUpdate::Unchanged | MergebaseUpdate::Changed => {
+                self.process_source_control_changes(
+                    tracker,
+                    stats,
+                    from,
+                    Some(to),
+                    processed_changes,
+                )
                 .await
+            }
         }
     }
 
@@ -748,6 +831,8 @@ impl EdenFsFileWatcher {
     async fn on_large_or_unknown_change(
         &self,
         dice: DiceTransactionUpdater,
+        eden_version: Option<String>,
+        mergebase_refused: bool,
     ) -> buck2_error::Result<(
         FileWatcherStats,
         FileChangeTracker,
@@ -777,7 +862,7 @@ impl EdenFsFileWatcher {
         // Get mergebase state
         let last_mergebase_info = self.last_mergebase.read().await.clone();
         let mergebase_info = self.mergebase.read().await.clone();
-        let base_stats = self.base_file_watcher_stats().await?;
+        let base_stats = self.base_file_watcher_stats(eden_version).await;
         let mut base_stats = buck2_data::FileWatcherStats {
             fresh_instance: true,
             watchman_version: None,
@@ -810,7 +895,14 @@ impl EdenFsFileWatcher {
             };
             Ok((stats, tracker, baseline, dice))
         } else {
-            base_stats.incomplete_events_reason = Some("Large or Unknown change".to_owned());
+            base_stats.incomplete_events_reason = Some(
+                if mergebase_refused {
+                    MERGEBASE_REFUSED
+                } else {
+                    "Large or Unknown change"
+                }
+                .to_owned(),
+            );
             Ok((
                 FileWatcherStats::new(base_stats, 0),
                 FileChangeTracker::new(),
@@ -821,12 +913,15 @@ impl EdenFsFileWatcher {
     }
 
     // Compute and update the mergebase.
-    async fn update_mergebase(&self, to: &str) -> buck2_error::Result<bool> {
+    async fn update_mergebase(&self, to: &str) -> buck2_error::Result<MergebaseUpdate> {
         if let Some(mergebase_with) = &self.mergebase_with {
             // Compute new mergebase.
-            let mergebase = get_mergebase(&self.eden_root, &to, mergebase_with)
-                .await
-                .buck_error_context("Failed to get mergebase")?;
+            let (mergebase, refused) =
+                match get_mergebase(&self.eden_root, &to, mergebase_with).await {
+                    Ok(mergebase) => (mergebase, false),
+                    Err(e) if e.has_tag(buck2_error::ErrorTag::BlockedByPolicy) => (None, true),
+                    Err(e) => return Err(e.context("Failed to get mergebase")),
+                };
             let last_mergebase = self.mergebase.read().await.clone();
 
             // Update mergebases
@@ -837,36 +932,55 @@ impl EdenFsFileWatcher {
                 *mergebase_write_lock = mergebase.clone();
             }
 
-            // Return true indicating a large change (i.e. invalidate DICE).
-            Ok(last_mergebase.is_none() || last_mergebase != mergebase)
+            Ok(if refused {
+                MergebaseUpdate::Refused
+            } else if last_mergebase.is_none() || last_mergebase != mergebase {
+                // A large change (i.e. invalidate DICE).
+                MergebaseUpdate::Changed
+            } else {
+                MergebaseUpdate::Unchanged
+            })
         } else {
-            // If we have no mergebase_with, return true
-            // indicating a large change (i.e. invalidate DICE).
-            Ok(true)
+            // If we have no mergebase_with, indicate a large change (i.e. invalidate DICE).
+            Ok(MergebaseUpdate::Changed)
         }
     }
 
-    async fn base_file_watcher_stats(&self) -> buck2_error::Result<buck2_data::FileWatcherStats> {
-        let eden_version = { self.eden_version.read().await.clone() };
-        let eden_version = if eden_version.is_some() {
-            eden_version.clone()
-        } else {
-            let eden_version = self.manager.get_eden_version().await?;
-            let mut eden_version_lock = self.eden_version.write().await;
-            *eden_version_lock = eden_version.clone();
-            eden_version
+    /// The version of the Eden daemon that reports `mount_generation`, if that daemon has
+    /// reported one or does so in time.
+    async fn eden_version(&self, mount_generation: i64) -> buck2_error::Result<Option<String>> {
+        let wait = {
+            let known = self.eden_version.read().await;
+            if let Some(known) = &*known
+                && let Some(Some(version)) = known.reported_at(mount_generation)
+            {
+                return Ok(Some(version.to_owned()));
+            }
+            version_wait(known.as_ref(), mount_generation)
         };
+        let version = self.manager.get_eden_version_for_report(wait).await?;
+        *self.eden_version.write().await = Some(EdenVersionOfMount {
+            mount_generation,
+            version: version.clone(),
+        });
+        Ok(version)
+    }
+
+    async fn base_file_watcher_stats(
+        &self,
+        eden_version: Option<String>,
+    ) -> buck2_data::FileWatcherStats {
         let mergebase_info = self.mergebase.read().await.clone();
         let mergebase = mergebase_info.as_ref().map(|m| m.mergebase.clone());
         let branched_from_revision_timestamp = mergebase_info.as_ref().and_then(|m| m.timestamp);
         let branched_from_global_rev = mergebase_info.as_ref().and_then(|m| m.global_rev);
-        Ok(buck2_data::FileWatcherStats {
+        buck2_data::FileWatcherStats {
             branched_from_revision: mergebase,
             branched_from_global_rev,
             branched_from_revision_timestamp,
             eden_version,
             ..Default::default()
-        })
+        }
     }
 }
 
@@ -893,5 +1007,38 @@ impl FileWatcher for EdenFsFileWatcher {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_eden_version_holds_only_for_its_mount_generation() {
+        let known = EdenVersionOfMount {
+            mount_generation: 7,
+            version: Some("20220102-030405".to_owned()),
+        };
+        assert_eq!(
+            Some(Some("20220102-030405")),
+            known.reported_at(7),
+            "The same generation means the same Eden daemon"
+        );
+        assert_eq!(
+            None,
+            known.reported_at(8),
+            "Another generation may be another Eden daemon, with another version"
+        );
+
+        let no_version = EdenVersionOfMount {
+            mount_generation: 7,
+            version: None,
+        };
+        assert_eq!(
+            Some(None),
+            no_version.reported_at(7),
+            "An Eden daemon that was asked and reported no version is on record as such"
+        );
     }
 }

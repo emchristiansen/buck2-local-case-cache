@@ -9,6 +9,7 @@
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:re_test_common.bzl", "re_test_common")
 load("@prelude//decls:test_common.bzl", "test_common")
+load("@prelude//utils:buckconfig.bzl", "read_bool")
 load(":erlang_info.bzl", "ErlangAppIncludeInfo", "ErlangAppInfo", "ErlangAppOrTestInfo", "StartTypeValues")
 
 common_attributes = (
@@ -502,6 +503,19 @@ rules_attributes = {
                 only when the test starts.
             """,
         ),
+        "listing_full_inputs": attrs.bool(
+            default = read_bool("erlang", "erlang_test_listing_full_inputs", default = False, root_cell = True),
+            doc = """
+                Stage the full dependency folders and every `tests_info` input for the
+                build-time listing action, which otherwise receives only `ebin/`
+                directories, the suite directory and provider artifacts. Set this for a
+                suite, provider or hook that reads anything else while listing, for
+                example a `priv/` file, a NIF, sources or a config file from `all/0`; the
+                same switch is available build-wide as
+                `erlang.erlang_test_listing_full_inputs = true`. Test execution always stages the
+                full application folders.
+            """,
+        ),
         "resources": attrs.list(
             attrs.dep(),
             default = [],
@@ -533,7 +547,7 @@ rules_attributes = {
             trampolines that are used for the test node
         """,
         ),
-        "_providers": attrs.string(default = ""),
+        "_providers": attrs.arg(default = ""),
         "_test_binary_lib": attrs.dep(providers = [ErlangAppInfo], default = "prelude//erlang/common_test/test_binary:test_binary"),
         "_toolchain": attrs.toolchain_dep(default = "toolchains//:erlang-default"),
         "_trampolines": attrs.list(

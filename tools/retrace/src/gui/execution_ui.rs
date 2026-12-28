@@ -14,11 +14,15 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::time::Duration;
 
+use super::Gone;
+use super::Worker;
+use super::driver;
+use crate::detail::Ran;
+use crate::drive::Outside;
 use crate::execution;
 use crate::execution::Command;
 use crate::execution::DetailReader;
@@ -75,14 +79,13 @@ struct PreviewKey {
 
 struct PendingPreview {
     key: PreviewKey,
-    rx: mpsc::Receiver<Result<TextPreview, String>>,
+    worker: Worker<Result<TextPreview, String>>,
 }
 
 struct PendingFetch {
     key: PreviewKey,
     request: FetchRequest,
-    cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<FetchResult>,
+    worker: Worker<FetchResult>,
 }
 
 struct Fetched {
@@ -94,6 +97,32 @@ struct Fetched {
 // Closing a popup requests cancellation, but does not immediately stop a
 // subprocess. Keep the next popup from starting an overlapping remote job.
 static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// What the Command tab says of a test whose process the log has no report of.
+const NO_TEST_REPORT: &str =
+    "The log has no report of this test's command, so its command line is not known.";
+
+/// What the Command tab says of a test whose command ran on another machine: the report of
+/// such a command has the digest of the command, and no command line.
+const TEST_RAN_ELSEWHERE: &str =
+    "This test's command ran on another machine: the log has its digest, not its command line.";
+
+/// What the Command tab says of any other test whose report has the digest of its command
+/// and no command line: one whose result a cache gave, for one.
+const TEST_DIGEST_ONLY: &str =
+    "The log has the digest of this test's command, not its command line.";
+
+/// What the Command tab says of a test that has no command line to show. The command line
+/// of a test is in the report of its process, and nowhere else. `ran` is where the report
+/// says that the command ran, and `digest` whether it has the digest of the command: a
+/// test with no report has neither.
+fn no_command_line_of_a_test(ran: Ran, digest: bool) -> &'static str {
+    match (digest, ran) {
+        (true, Ran::Remote) => TEST_RAN_ELSEWHERE,
+        (true, _) => TEST_DIGEST_ONLY,
+        (false, _) => NO_TEST_REPORT,
+    }
+}
 
 struct FetchPermit;
 
@@ -113,12 +142,16 @@ pub struct ExecutionUi {
     legacy: Option<Command>,
     legacy_digest: Option<String>,
     legacy_use_case: Option<String>,
+    /// For a test: that a trace does not keep what a test printed, and where that is.
+    test_output: Option<String>,
+    /// Where the record says that its command ran.
+    ran: Ran,
     selection: Selection,
     tab: Tab,
     search: [String; 3],
     preview: Option<(PreviewKey, Result<TextPreview, String>)>,
     pending: Option<PendingPreview>,
-    saving: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    saving: Option<Worker<Result<Option<PathBuf>, String>>>,
     notice: Option<String>,
     fetching: Option<PendingFetch>,
     fetched: Option<Fetched>,
@@ -152,6 +185,20 @@ impl ExecutionUi {
                 .or_else(|| rec.pointer("/args/use_case"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
+            test_output: rec.pointer("/args/test").map(|_| {
+                let run = rec.pointer("/args/run").and_then(|v| v.as_str());
+                let session = tr
+                    .run_named(run)
+                    .and_then(|run| run.tests.as_ref()?.get("session")?.as_str());
+                match session {
+                    Some(session) => format!(
+                        "retrace does not keep what a test printed. The test session has it: \
+                         {session}"
+                    ),
+                    None => "retrace does not keep what a test printed.".to_owned(),
+                }
+            }),
+            ran: Ran::of(&rec["args"]),
             selection,
             tab: Tab::Command,
             search: Default::default(),
@@ -181,6 +228,21 @@ impl ExecutionUi {
             Selection::Legacy => self.legacy.as_ref(),
             Selection::NoReport => None,
         }
+    }
+
+    /// For a test that has no command line to show: what the Command tab says in its place.
+    /// The row of a test is made of the report of its process, so what the row says is what
+    /// the report says.
+    fn test_with_no_command_line(&self) -> Option<&'static str> {
+        self.test_output.as_ref()?;
+        if self
+            .command()
+            .is_some_and(|command| !command.argv.is_empty())
+        {
+            return None;
+        }
+        let digest = self.legacy_digest.is_some();
+        Some(no_command_line_of_a_test(self.ran, digest))
     }
 
     fn output(&self) -> Option<&Output> {
@@ -222,77 +284,58 @@ impl ExecutionUi {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = &self.pending {
-            match pending.rx.try_recv() {
+        if let Some(pending) = &self.pending
+            && let Some(done) = pending.worker.poll(ctx, Duration::from_millis(80))
+        {
+            match done {
                 Ok(result) => {
                     if pending.key == self.key() {
                         self.preview = Some((pending.key, result));
                     }
-                    self.pending = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Gone) => {
                     self.preview = Some((pending.key, Err("Output preview worker stopped".into())));
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 }
             }
+            self.pending = None;
         }
-        if let Some(rx) = &self.saving {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Save worker stopped".into())),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                    None
-                }
-            };
-            if let Some(result) = result {
-                self.notice = Some(match result {
-                    Ok(Some(path)) => format!("Saved {}", path.display()),
-                    Ok(None) => "Save canceled".to_owned(),
-                    Err(error) => format!("Save failed: {error}"),
-                });
-                self.saving = None;
-            }
+        if let Some(saving) = &self.saving
+            && let Some(done) = saving.poll(ctx, Duration::from_millis(120))
+        {
+            let saved = done.unwrap_or_else(|Gone| Err("Save worker stopped".into()));
+            self.notice = Some(match saved {
+                Ok(Some(path)) => format!("Saved {}", path.display()),
+                Ok(None) => "Save canceled".to_owned(),
+                Err(error) => format!("Save failed: {error}"),
+            });
+            self.saving = None;
         }
-        if let Some(pending) = &self.fetching {
-            let result = match pending.rx.try_recv() {
-                Ok(result) => Some(Ok(result)),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Metadata fetch worker stopped")),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                    None
+        if let Some(pending) = &self.fetching
+            && let Some(done) = pending.worker.poll(ctx, Duration::from_millis(120))
+        {
+            match done {
+                Ok(result)
+                    if accepts_fetch(
+                        pending.key,
+                        pending.key,
+                        &pending.request,
+                        &result.request,
+                    ) =>
+                {
+                    let mut preview = CappedText::default();
+                    preview.push(&result.text);
+                    let mut preview = preview.finish();
+                    preview.truncated |= result.text_truncated;
+                    self.fetched = Some(Fetched {
+                        key: pending.key,
+                        result,
+                        preview,
+                    });
                 }
-            };
-            if let Some(result) = result {
-                match result {
-                    Ok(result)
-                        if accepts_fetch(
-                            pending.key,
-                            pending.key,
-                            &pending.request,
-                            &result.request,
-                        ) =>
-                    {
-                        let mut preview = CappedText::default();
-                        preview.push(&result.text);
-                        let mut preview = preview.finish();
-                        preview.truncated |= result.text_truncated;
-                        self.fetched = Some(Fetched {
-                            key: pending.key,
-                            result,
-                            preview,
-                        });
-                    }
-                    Ok(_) => {} // mismatched echoed request; never adopt foreign evidence
-                    Err(message) => {
-                        self.notice = Some(message.to_owned());
-                    }
-                }
-                self.fetching = None;
+                Ok(_) => {} // mismatched echoed request; never adopt foreign evidence
+                Err(Gone) => self.notice = Some("Metadata fetch worker stopped".to_owned()),
             }
+            self.fetching = None;
         }
     }
 
@@ -332,17 +375,14 @@ impl ExecutionUi {
                 .expect("output requires loaded action")
                 .reader
                 .clone();
-            let (tx, rx) = mpsc::channel();
-            let started = std::thread::Builder::new()
-                .name("retrace-output-preview".into())
-                .spawn(move || {
-                    let result = reader
-                        .preview(reference, execution::PREVIEW_BYTES)
-                        .map_err(|error| format!("{error:#}"));
-                    drop(tx.send(result));
-                });
+            let started = Worker::spawn("retrace-output-preview", move |tx, _| {
+                let result = reader
+                    .preview(reference, execution::PREVIEW_BYTES)
+                    .map_err(|error| format!("{error:#}"));
+                drop(tx.send(result));
+            });
             match started {
-                Ok(_) => self.pending = Some(PendingPreview { key, rx }),
+                Ok(worker) => self.pending = Some(PendingPreview { key, worker }),
                 Err(e) => {
                     self.preview = Some((key, Err(format!("cannot start preview worker: {e}"))))
                 }
@@ -414,12 +454,18 @@ impl ExecutionUi {
             ui.label(error);
         }
         self.ensure_preview();
-        let has_command = self.command().is_some();
-        if self.tab != Tab::Command || has_command {
+        // a test with no command line has none to show, to copy or to save
+        let no_command_line = self.test_with_no_command_line();
+        let has_command = self.command().is_some() && no_command_line.is_none();
+        let no_line_to_show = no_command_line.is_some() && self.tab == Tab::Command;
+        // the row of a test is made of the report of its process: there is no other source
+        if self.test_output.is_none() && (self.tab != Tab::Command || has_command) {
             ui.weak(self.source());
         }
         if self.tab == Tab::Command {
-            if !has_command {
+            if let Some(why) = no_command_line {
+                ui.label(why);
+            } else if !has_command {
                 ui.label("Command arguments were not recorded, or cannot be associated unambiguously with this report.");
             } else if self
                 .command()
@@ -427,13 +473,16 @@ impl ExecutionUi {
             {
                 ui.label("Recorded command argument list is empty.");
             }
-            ui.weak(
-                "Shell-quoted arguments only; environment and working directory are not applied.",
-            );
+            if no_command_line.is_none() {
+                ui.weak(
+                    "Shell-quoted arguments only; environment and working directory are not applied.",
+                );
+            }
         } else {
-            let message = match self.output() {
-                Some(output) => output_message(self.tab, output.state),
-                None => "No output is attributed to this selection. Select a recorded command report when available.".to_owned(),
+            let message = match (self.output(), &self.test_output) {
+                (Some(output), _) => output_message(self.tab, output.state),
+                (None, Some(kept_elsewhere)) => kept_elsewhere.clone(),
+                (None, None) => "No output is attributed to this selection. Select a recorded command report when available.".to_owned(),
             };
             ui.label(message);
             if let Some(note) = self.output().and_then(|output| output.note.as_deref()) {
@@ -449,7 +498,7 @@ impl ExecutionUi {
             }
         }
         if let Some((key, result)) = &self.preview {
-            if *key == self.key() {
+            if *key == self.key() && !no_line_to_show {
                 match result {
                     Err(error) => {
                         ui.label(format!("Preview unavailable: {error}"));
@@ -461,8 +510,9 @@ impl ExecutionUi {
                 }
             }
         }
-        let can_copy = self.tab == Tab::Command && has_command
-            || self.preview.as_ref().is_some_and(|(_, p)| p.is_ok());
+        let can_copy = !no_line_to_show
+            && (self.tab == Tab::Command && has_command
+                || self.preview.as_ref().is_some_and(|(_, p)| p.is_ok()));
         let truncated = self
             .preview
             .as_ref()
@@ -507,7 +557,7 @@ impl ExecutionUi {
                 .clicked()
             {
                 if let Some(payload) = self.save_payload() {
-                    self.start_save(payload);
+                    self.start_save(ui.ctx(), payload);
                 }
             }
             if self.saving.is_some() { ui.spinner(); ui.weak("Save in progress…"); }
@@ -597,8 +647,14 @@ impl ExecutionUi {
         })
     }
 
-    fn start_fetch(&mut self, request: FetchRequest) {
+    fn start_fetch(&mut self, ctx: &egui::Context, request: FetchRequest) {
         if self.fetching.is_some() {
+            return;
+        }
+        // Looking a command up where it ran is a person's to ask for: a window in the hands of
+        // a program that drives it looks nothing up.
+        if let Err(refused) = driver::may(ctx, Outside::LookUp) {
+            self.notice = Some(refused.to_string());
             return;
         }
         if FETCH_BUSY
@@ -611,30 +667,25 @@ impl ExecutionUi {
             );
             return;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
         let worker_request = request.clone();
-        let (tx, rx) = mpsc::channel();
         let permit = FetchPermit;
-        let worker = std::thread::Builder::new()
-            .name("retrace-execution-fetch".into())
-            .spawn(move || {
-                let _permit = permit;
-                drop(tx.send(execution_fetch::run(&worker_request, &worker_cancel)));
-            });
-        if let Err(error) = worker {
-            self.notice = Some(format!("Could not start metadata fetch: {error}"));
-            return;
-        }
-        self.fetching = Some(PendingFetch {
-            key: self.key(),
-            request,
-            cancel,
-            rx,
+        let worker = Worker::spawn("retrace-execution-fetch", move |tx, cancel| {
+            let _permit = permit;
+            drop(tx.send(execution_fetch::run(&worker_request, cancel)));
         });
-        self.fetched = None;
-        self.fetch_search.clear();
-        self.notice = None;
+        match worker {
+            Ok(worker) => {
+                self.fetching = Some(PendingFetch {
+                    key: self.key(),
+                    request,
+                    worker,
+                });
+                self.fetched = None;
+                self.fetch_search.clear();
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(format!("Could not start metadata fetch: {error}")),
+        }
     }
 
     fn fetch_ui(&mut self, ui: &mut egui::Ui) -> Option<&'static str> {
@@ -647,7 +698,8 @@ impl ExecutionUi {
                     | OutputState::ProducerNotice
             ) || output.state == OutputState::Recorded && output.content.is_none()
         });
-        if self.tab == Tab::Command || unavailable {
+        // what a test printed is not in the store that the request reads
+        if self.tab == Tab::Command || (unavailable && self.test_output.is_none()) {
             let request = self.fetch_request();
             let label = if self.tab == Tab::Command {
                 "Fetch command metadata (no inputs)"
@@ -664,11 +716,11 @@ impl ExecutionUi {
                     })
                     .clicked()
                 {
-                    if let Some(request) = request { self.start_fetch(request); }
+                    if let Some(request) = request { self.start_fetch(ui.ctx(), request); }
                 }
                 if let Some(pending) = &self.fetching {
                     ui.spinner();
-                    if ui.small_button("Cancel fetch").clicked() { pending.cancel.store(true, Ordering::Relaxed); }
+                    if ui.small_button("Cancel fetch").clicked() { pending.worker.cancel(); }
                 }
             });
             if self.tab != Tab::Command {
@@ -746,56 +798,51 @@ impl ExecutionUi {
             }
         }
         if let Some(payload) = save {
-            self.start_save(payload);
+            self.start_save(ui.ctx(), payload);
         }
         copied
     }
 
-    fn start_save(&mut self, payload: SavePayload) {
+    fn start_save(&mut self, ctx: &egui::Context, payload: SavePayload) {
+        // A file dialog is a person's to ask for, and so is the file it saves.
+        if let Err(refused) = driver::may(ctx, Outside::ChooseFile) {
+            self.notice = Some(refused.to_string());
+            return;
+        }
         let file_name = if matches!(&payload, SavePayload::Metadata(_)) {
             "retrace-fetched-metadata.txt".to_owned()
         } else {
             format!("retrace-{}.txt", self.tab.label().to_ascii_lowercase())
         };
-        let (tx, rx) = mpsc::channel();
-        let started = std::thread::Builder::new()
-            .name("retrace-save-evidence".into())
-            .spawn(move || {
-                let result = (|| {
-                    let Some(path) = rfd::FileDialog::new()
-                        .set_title("Save execution evidence")
-                        .set_file_name(file_name)
-                        .save_file()
-                    else {
-                        return Ok(None);
-                    };
-                    match payload {
-                        SavePayload::Stored(reader, reference) => reader.copy_to(reference, &path),
-                        SavePayload::Text(text) | SavePayload::Metadata(text) => {
-                            execution::write_new_file(&path, |file| {
-                                Ok(file.write_all(text.as_bytes())?)
-                            })
-                        }
+        let started = Worker::spawn("retrace-save-evidence", move |tx, _| {
+            let result = (|| {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save execution evidence")
+                    .set_file_name(file_name)
+                    .save_file()
+                else {
+                    return Ok(None);
+                };
+                match payload {
+                    SavePayload::Stored(reader, reference) => reader.copy_to(reference, &path),
+                    SavePayload::Text(text) | SavePayload::Metadata(text) => {
+                        execution::write_new_file(
+                            &path,
+                            |file| Ok(file.write_all(text.as_bytes())?),
+                        )
                     }
-                    .map_err(|error| format!("{}: {error:#}", path.display()))?;
-                    Ok(Some(path))
-                })();
-                drop(tx.send(result));
-            });
+                }
+                .map_err(|error| format!("{}: {error:#}", path.display()))?;
+                Ok(Some(path))
+            })();
+            drop(tx.send(result));
+        });
         match started {
-            Ok(_) => {
-                self.saving = Some(rx);
+            Ok(saving) => {
+                self.saving = Some(saving);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(format!("cannot start save worker: {e}")),
-        }
-    }
-}
-
-impl Drop for ExecutionUi {
-    fn drop(&mut self) {
-        if let Some(pending) = &self.fetching {
-            pending.cancel.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -1009,6 +1056,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_test_with_no_command_line_is_told_what_its_report_says_of_its_command() {
+        // no report of the test's process: neither a digest nor where the command ran
+        assert_eq!(
+            no_command_line_of_a_test(Ran::Unknown, false),
+            NO_TEST_REPORT
+        );
+        // the report of a command that ran on another machine has its digest
+        assert_eq!(
+            no_command_line_of_a_test(Ran::Remote, true),
+            TEST_RAN_ELSEWHERE
+        );
+        // a digest with no command line says nothing of another machine by itself
+        for ran in [Ran::CacheHit, Ran::Local, Ran::Unknown] {
+            let says = no_command_line_of_a_test(ran, true);
+            assert_eq!(says, TEST_DIGEST_ONLY, "{ran:?}");
+        }
+        // with no digest, the log has nothing of the command, wherever it ran
+        for ran in [Ran::Remote, Ran::CacheHit, Ran::Local] {
+            let says = no_command_line_of_a_test(ran, false);
+            assert_eq!(says, NO_TEST_REPORT, "{ran:?}");
+        }
+    }
+
+    #[test]
     fn command_preview_matches_copy_quoting_and_preserves_empty_arguments() {
         for words in [
             vec![],
@@ -1072,6 +1143,42 @@ mod tests {
         assert!(error.starts_with(&preview.text));
         assert!(preview.text.starts_with("important error: "));
         assert_eq!(preview.total_bytes, error.len() as u64);
+    }
+
+    /// The check that no lookup is under way comes after the refusal, and this test goes by
+    /// that: it says that one is under way, so that nothing is looked up whatever it finds.
+    #[test]
+    fn a_window_in_a_programs_hands_looks_no_command_up() {
+        use crate::drive::Refused;
+        use crate::gui::driver::Driver;
+
+        let trace = crate::parse::parse(&crate::testdata("smoke-trace.json")).unwrap();
+        let mut execution = ExecutionUi::new(&trace, &serde_json::json!({}));
+        let request = FetchRequest {
+            kind: FetchKind::ActionMetadata {
+                action_digest: "abc:12".into(),
+            },
+            use_case: None,
+        };
+        let ctx = egui::Context::default();
+        let driver = Driver::holding(&ctx);
+        FETCH_BUSY.store(true, Ordering::Release);
+
+        execution.start_fetch(&ctx, request.clone());
+        assert_eq!(
+            execution.notice,
+            Some(Refused(Outside::LookUp).to_string()),
+            "the refusal is said where the lookup's result would be"
+        );
+        assert!(execution.fetching.is_none());
+
+        // Out of the program's hands, a lookup gets as far as the check that none is under way.
+        driver.let_go();
+        execution.start_fetch(&ctx, request);
+        let said = execution.notice.as_deref().unwrap_or_default();
+        assert!(said.starts_with("Another metadata fetch"), "{said}");
+        assert!(execution.fetching.is_none());
+        FETCH_BUSY.store(false, Ordering::Release);
     }
 
     #[test]

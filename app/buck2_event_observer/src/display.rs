@@ -540,6 +540,12 @@ pub fn display_event(
             Data::ComputeDetailedAggregatedMetrics(..) => {
                 Ok(EventDisplay::bare("Computing detailed aggregated metrics"))
             }
+            Data::ComputeActionGraphSketch(..) => {
+                Ok(EventDisplay::bare("Computing action graph sketches"))
+            }
+            Data::ComputeArtifactPathSketch(..) => {
+                Ok(EventDisplay::bare("Computing artifact path sketches"))
+            }
         };
 
         // This shouldn't really be necessary, but that's how try blocks work :(
@@ -1263,6 +1269,15 @@ impl<'a> CriticalPathEntryDisplay<'a> {
                     _ => "analysis",
                 };
                 (kind, name, None, None, None)
+            }
+            Entry::AnalysisQuery(query) => {
+                let name = match &query.configuration {
+                    Some(cfg) if opts.with_configuration => {
+                        format!("{} ({})", query.query, cfg.full_name)
+                    }
+                    _ => query.query.clone(),
+                };
+                ("analysis_query", name, None, None, None)
             }
             Entry::AnonAnalysis(anon_analysis) => {
                 let name = match &anon_analysis.anon_target {

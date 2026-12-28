@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 @file:OptIn(
     com.facebook.DeprecatedForRemovalCompilerApiCompat::class,
     com.facebook.DirectDeclarationsAccessCompat::class,
@@ -17,6 +17,7 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
+import java.util.IdentityHashMap
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
@@ -32,6 +33,7 @@ import org.jetbrains.kotlin.ir.builders.irDelegatingConstructorCall
 import org.jetbrains.kotlin.ir.declarations.*
 import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrGetObjectValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrInstanceInitializerCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
@@ -39,10 +41,15 @@ import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrReturnTargetSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.*
+import org.jetbrains.kotlin.ir.util.companionObject
 import org.jetbrains.kotlin.ir.util.constructors
+import org.jetbrains.kotlin.ir.util.defaultType
+import org.jetbrains.kotlin.ir.util.isObject
+import org.jetbrains.kotlin.ir.util.isSubclassOf
 import org.jetbrains.kotlin.ir.util.kotlinFqName
 import org.jetbrains.kotlin.ir.util.parentAsClass
 import org.jetbrains.kotlin.ir.util.primaryConstructor
+import org.jetbrains.kotlin.ir.util.substitute
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtFile
 
@@ -50,7 +57,10 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     private val sourceFiles: List<KtFile>,
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
+    private val onMustKeepComputed: (Set<String>) -> Unit = {},
 ) : IrGenerationExtension {
+
+  private val shouldStripAnnotationCache = IdentityHashMap<IrClass, Boolean>()
 
   private companion object {
     // ACC_SYNTHETIC (ClassCodegen, FunctionCodegen), ACC_STRICT and ACC_SYNCHRONIZED
@@ -66,48 +76,39 @@ internal class NonAbiDeclarationsStrippingIrExtension(
 
   private fun shouldStripAnnotation(annotation: IrConstructorCall): Boolean {
     val annotationClass = annotation.symbol.owner.parent as? IrClass ?: return false
-    val annotationFqName = annotationClass.kotlinFqName.asString()
+    return shouldStripAnnotationCache.getOrPut(annotationClass) {
+      val annotationFqName = annotationClass.kotlinFqName.asString()
 
-    // Keep @Throws annotation in IR to generate bytecode throws clause for Java interop.
-    // The JVM backend (FunctionCodegen.getThrownExceptions) reads @Throws from IR annotations
-    // to generate the method's throws clause. If we strip it here, Java code cannot catch
-    // checked exceptions because the throws clause won't be in bytecode.
-    // Note: K2 JVM backend writes @Throws to both throws clause AND RuntimeInvisibleAnnotations.
-    // We strip it from RuntimeInvisibleAnnotations via bytecode post-processing (see
-    // ThrowsAnnotationStripper) to match K1 behavior and prevent Safe Kotlin errors.
-    if (annotationFqName == "kotlin.jvm.Throws" || annotationFqName == "kotlin.Throws") {
-      return false
-    }
-
-    // Keep @Transient and @Volatile in IR: the JVM backend (ClassCodegen.computeFieldFlags)
-    // derives ACC_TRANSIENT/ACC_VOLATILE from these IR annotations. The retention-based strip
-    // below cannot be trusted for them: deserialized stdlib annotation classes (origin
-    // IR_EXTERNAL_DECLARATION_STUB) report @Retention(SOURCE) for kotlin.jvm.Transient, so the
-    // SOURCE check misfires and the field loses its flag (location-style compare failure:
-    // access 1 vs 129). Proven by fixture compare/parcelableTransient.
-    if (annotationFqName == "kotlin.jvm.Transient" || annotationFqName == "kotlin.jvm.Volatile") {
-      return false
-    }
-
-    // Keep SOURCE-retention annotations that the JVM backend reads to shape bytecode; the
-    // retention strip below would otherwise change the emitted ABI.
-    if (annotationFqName in BACKEND_READ_SOURCE_ANNOTATIONS) {
-      return false
-    }
-
-    // Strip SOURCE retention annotations (not needed in ABI)
-    for (retentionAnnotation in annotationClass.annotations) {
-      val retentionClass = retentionAnnotation.symbol.owner.parent as? IrClass ?: continue
-      if (retentionClass.kotlinFqName.asString() == "kotlin.annotation.Retention") {
-        if (retentionAnnotation.valueArgumentsCountCompat > 0) {
-          val arg = retentionAnnotation.getValueArgumentCompat(0)
-          if (arg is IrGetEnumValue && arg.symbol.owner.name.asString() == "SOURCE") {
-            return true
-          }
-        }
+      // Keep @Throws annotation in IR to generate bytecode throws clause for Java interop.
+      // The JVM backend (FunctionCodegen.getThrownExceptions) reads @Throws from IR annotations
+      // to generate the method's throws clause. If we strip it here, Java code cannot catch
+      // checked exceptions because the throws clause won't be in bytecode.
+      // Note: K2 JVM backend writes @Throws to both throws clause AND RuntimeInvisibleAnnotations.
+      // We strip it from RuntimeInvisibleAnnotations via bytecode post-processing (see
+      // ThrowsAnnotationStripper) to match K1 behavior and prevent Safe Kotlin errors.
+      if (annotationFqName == "kotlin.jvm.Throws" || annotationFqName == "kotlin.Throws") {
+        return@getOrPut false
       }
+
+      // Keep @Transient and @Volatile in IR: the JVM backend (ClassCodegen.computeFieldFlags)
+      // derives ACC_TRANSIENT/ACC_VOLATILE from these IR annotations. The retention-based strip
+      // below cannot be trusted for them: deserialized stdlib annotation classes (origin
+      // IR_EXTERNAL_DECLARATION_STUB) report @Retention(SOURCE) for kotlin.jvm.Transient, so the
+      // SOURCE check misfires and the field loses its flag (location-style compare failure:
+      // access 1 vs 129). Proven by fixture compare/parcelableTransient.
+      if (annotationFqName == "kotlin.jvm.Transient" || annotationFqName == "kotlin.jvm.Volatile") {
+        return@getOrPut false
+      }
+
+      // Keep SOURCE-retention annotations that the JVM backend reads to shape bytecode; the
+      // retention strip below would otherwise change the emitted ABI.
+      if (annotationFqName in BACKEND_READ_SOURCE_ANNOTATIONS) {
+        return@getOrPut false
+      }
+
+      // Strip SOURCE retention annotations (not needed in ABI)
+      annotation.hasSourceRetention()
     }
-    return false
   }
 
   // Check if an annotation contains error types in its arguments.
@@ -173,39 +174,73 @@ internal class NonAbiDeclarationsStrippingIrExtension(
           }
 
           override fun visitClass(declaration: IrClass) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             super.visitClass(declaration)
           }
 
           override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
-            declaration.compatValueParameters.forEach { param ->
-              param.annotations =
-                  param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
+            declaration.forEachCompatValueParameter { param ->
+              if (param.annotations.isNotEmpty()) {
+                param.annotations =
+                    param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              }
             }
             super.visitSimpleFunction(declaration)
           }
 
           override fun visitField(declaration: IrField) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             super.visitField(declaration)
           }
 
           override fun visitProperty(declaration: IrProperty) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  if (declaration.origin == IrDeclarationOrigin.DELEGATED_MEMBER) {
+                    // A property delegated with `by` gets no annotations in the full compile:
+                    // fir2ir
+                    // drops them when it generates its accessor bodies
+                    // (Fir2IrDelegatedMembersGenerationStrategy.generateDelegatedPropertyBody),
+                    // which
+                    // it skips under SKIP_BODIES. The backend would otherwise write a
+                    // `$annotations`
+                    // method.
+                    emptyList()
+                  } else {
+                    // The JVM backend writes a `get<Name>$annotations` holder for every property
+                    // that has annotations left in IR (JvmPropertiesLowering), and codegen leaves
+                    // the
+                    // SOURCE ones out of the class file: a property annotated only with `@Suppress`
+                    // gets an empty holder in the full compile. Keep its SOURCE annotations so the
+                    // ABI has it too.
+                    declaration.annotations
+                        .filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+                        .ifEmpty { declaration.annotations.filter { !hasErrorType(it) } }
+                  }
+            }
             super.visitProperty(declaration)
           }
 
           override fun visitConstructor(declaration: IrConstructor) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
-            declaration.compatValueParameters.forEach { param ->
-              param.annotations =
-                  param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
+            declaration.forEachCompatValueParameter { param ->
+              if (param.annotations.isNotEmpty()) {
+                param.annotations =
+                    param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              }
             }
             super.visitConstructor(declaration)
           }
@@ -243,6 +278,8 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     // the annotation class's @Retention policy.
     stripSourceRetentionAnnotations(moduleFragment)
 
+    val mustKeepPrivateClassNames = collectMustKeepPrivateClassNames(moduleFragment)
+    onMustKeepComputed(mustKeepPrivateClassNames)
     moduleFragment.transform(
         NonAbiDeclarationsStrippingIrVisitor(
             pluginContext.irFactory,
@@ -250,8 +287,8 @@ internal class NonAbiDeclarationsStrippingIrExtension(
             pluginContext,
             repairLog,
             keptInlineBodies,
-            collectMustKeepPrivateClassNames(moduleFragment),
-            privateFileMembersReachedFrom(keptInlineBodies),
+            mustKeepPrivateClassNames,
+            dependenciesOfKeptInlineBodies(keptInlineBodies),
         ),
         null,
     )
@@ -266,7 +303,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
     private val mustKeepPrivateClassNames: Set<String>,
-    private val privateFileMembersReachedFromKeptBodies: Set<IrDeclaration>,
+    private val inlineBodyDependencies: KeptInlineBodyDependencies,
 ) : IrElementTransformerVoidCompat() {
 
   override fun visitFile(declaration: IrFile): IrFile {
@@ -590,6 +627,17 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     return defaultValue
   }
 
+  /**
+   * The type arguments that fir2ir passes in a call to a constructor of [irClass] for [type], one
+   * per type parameter. A call cannot take a star projection, so one becomes the parameter's bound.
+   */
+  private fun typeArgumentsOf(type: IrSimpleType, irClass: IrClass): List<IrType> =
+      irClass.typeParameters.mapIndexed { index, parameter ->
+        type.arguments.getOrNull(index)?.typeOrNull
+            ?: parameter.superTypes.firstOrNull()
+            ?: irBuiltins.anyNType
+      }
+
   // Build a default value for a non-null value/inline class over a primitive, whose `<fn>$default`
   // slot is the *unboxed* primitive. Returns null (leaving the caller's ACONST_NULL fallback) for a
   // non-value class or a nullable value class -- which is boxed, so its slot is a reference and
@@ -610,15 +658,20 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     if (!irClass.isValue) return null
     if (type.isNullable()) return null
     val constructor = irClass.primaryConstructor ?: irClass.constructors.singleOrNull()
+    val typeArguments = typeArgumentsOf(type, irClass)
     val underlyingType =
-        irClass.inlineClassRepresentationCompat?.underlyingType
-            ?: constructor?.compatValueParameters?.singleOrNull()?.type
-            ?: return null
+        (irClass.inlineClassRepresentationCompat?.underlyingType
+                ?: constructor?.compatValueParameters?.singleOrNull()?.type
+                ?: return null)
+            .substitute(irClass.typeParameters, typeArguments)
     val underlyingDefault = generateDefaultValue(underlyingType) ?: return null
     return if (constructor != null && constructor.compatValueParameters.size == 1) {
       DeclarationIrBuilder(pluginContext, constructor.symbol)
-          .irCallConstructor(constructor.symbol, emptyList())
-          .apply { putValueArgumentCompat(0, underlyingDefault) }
+          .irCallConstructor(constructor.symbol, typeArguments)
+          .also {
+            it.type = type
+            it.putValueArgumentCompat(0, underlyingDefault)
+          }
     } else {
       underlyingDefault
     }
@@ -709,19 +762,24 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       }
 
       // A kept inline body reaches it through a synthetic accessor in the file facade.
-      if (declaration in privateFileMembersReachedFromKeptBodies) return@removeAll false
+      if (declaration in inlineBodyDependencies.privateFileMembers) return@removeAll false
+
+      // A private inline function whose body a kept inline body inlines: the backend compiles it
+      // from its place in the class.
+      if (declaration in keptInlineBodies) return@removeAll false
+
+      // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
+      // Remove private/local members only (NOT internal - K1 kept internal in ABI)
+      if (!declaration.isPrivateOrLocal()) return@removeAll false
 
       // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
       // stub.
-      if (declaration.isMustKeepPrivateClass()) return@removeAll false
-
-      // Remove private/local members only (NOT internal - K1 kept internal in ABI)
-      declaration.isPrivateOrLocal()
+      !declaration.isMustKeepPrivateClass()
     }
   }
 
   private fun IrDeclaration.isMustKeepPrivateClass(): Boolean {
-    if (this !is IrClass) return false
+    if (this !is IrClass || mustKeepPrivateClassNames.isEmpty()) return false
     // A must-keep private class must stay (as a stub): dropping it breaks consumers.
     return mustKeepPrivateClassNames.contains(this.kotlinFqName.asString())
   }
@@ -844,6 +902,25 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       }
       // handles default values in functions like fun foo(x: Int = Something.SomeValue)
       regenerateDefaultParameterValues(declaration)
+      val parentClass = declaration.parent as? IrClass
+      if (
+          declaration in inlineBodyDependencies.copyCallsWithOmittedArguments &&
+              parentClass?.isData == true &&
+              declaration.compatValueParameters.any { it.defaultValue == null } &&
+              parentClass.declarations.none {
+                it is IrSimpleFunction && it.name.asString() == "copy\$default"
+              }
+      ) {
+        // Under SKIP_BODIES, fir2ir leaves data-class `copy` parameters without defaultValue.
+        // Every `copy` parameter has a default in Kotlin; restoring fabricated defaults lets
+        // JvmDefaultParameterStubLowering generate `copy$default` and rewrite calls with omitted
+        // arguments inside kept inline bodies.
+        declaration.compatValueParameters.forEach { parameter ->
+          if (parameter.defaultValue == null) {
+            generateDefaultExpressionBody(parameter.type)?.let { parameter.defaultValue = it }
+          }
+        }
+      }
     } else if (declaration.body?.containsErrorExpression() == true) {
       // Synthetic dispatchers -- most commonly the `<fn>$default` overload generated for a
       // function/data-class member with default parameters -- keep a when/IrErrorExpression
@@ -916,7 +993,8 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
               }
       if (!isBodyWellFormed) {
         declaration.body =
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
       }
       return super.visitConstructor(declaration)
     }
@@ -936,22 +1014,57 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
             createValueClassDelegatingConstructorBody(declaration)
                 ?: irFactory.createBlockBody(-1, -1)
           } else {
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
           }
     }
     return super.visitConstructor(declaration)
   }
 
   /**
+   * The stub body of a constructor whose superclass has no constructor (see
+   * [AbiGenRepairLog.undelegatableConstructors]): a delegation to `kotlin.Any` with an instance
+   * initializer. An empty body would be a bare RETURN, or crash InnerClassesLowering for an inner
+   * class; this one is well formed for both.
+   */
+  private fun createUndelegatableConstructorBody(constructor: IrConstructor): IrBody {
+    val ownerClass = constructor.parentAsClass
+    val superClass =
+        ownerClass.superTypes.firstNotNullOfOrNull { superType ->
+          superType.classOrNull?.owner?.takeIf { it.kind == ClassKind.CLASS }
+        }
+    repairLog.recordUndelegatableConstructor(
+        ownerClass.kotlinFqName.asString(),
+        superClass?.kotlinFqName?.asString() ?: "kotlin.Any",
+    )
+    val anyConstructor = irBuiltins.anyClass.owner.constructors.first()
+    val delegatingCall =
+        DeclarationIrBuilder(pluginContext, constructor.symbol)
+            .irDelegatingConstructorCall(
+                anyConstructor,
+            )
+    return irFactory.createBlockBody(-1, -1).apply {
+      statements.add(delegatingCall)
+      statements.add(
+          IrInstanceInitializerCallImpl(-1, -1, ownerClass.symbol, irBuiltins.unitType),
+      )
+    }
+  }
+
+  /**
    * Builds a body that delegates a value-class secondary constructor to its primary constructor.
    * Kotlin 2.3 lowers a super-delegating stub to a STATIC_INLINE_CLASS_CONSTRUCTOR containing an
    * INSTANCE_INITIALIZER_CALL, which JVM codegen cannot emit. A this()-delegation lowers to the
-   * expected constructor-impl that returns the underlying value.
+   * expected constructor-impl that returns the underlying value. The call passes the class's own
+   * type parameters, as fir2ir does for `this(...)`: JvmInlineClassLowering substitutes them.
    */
   private fun createValueClassDelegatingConstructorBody(constructor: IrConstructor): IrBody? {
     val primaryConstructor = constructor.parentAsClass.primaryConstructor ?: return null
     val builder = DeclarationIrBuilder(pluginContext, constructor.symbol)
     val delegatingCall = builder.irDelegatingConstructorCall(primaryConstructor)
+    constructor.parentAsClass.typeParameters.forEachIndexed { index, typeParameter ->
+      delegatingCall.typeArguments[index] = typeParameter.defaultType
+    }
     primaryConstructor.compatValueParameters.forEachIndexed { index, parameter ->
       val defaultArgument =
           generateDefaultValue(parameter.type)
@@ -973,33 +1086,35 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
   @OptIn(org.jetbrains.kotlin.DeprecatedForRemovalCompilerApi::class)
   private fun createSuperDelegatingConstructorBody(constructor: IrConstructor): IrBody? {
     val ownerClass = constructor.parentAsClass
-    val superClass =
-        ownerClass.superTypes
-            .mapNotNull { it.classOrNull?.owner }
-            .firstOrNull { it.kind == ClassKind.CLASS } ?: irBuiltins.anyClass.owner
+    val superType =
+        ownerClass.superTypes.firstOrNull { it.classOrNull?.owner?.kind == ClassKind.CLASS }
+            as? IrSimpleType
+    val superClass = superType?.classOrNull?.owner ?: irBuiltins.anyClass.owner
     val superConstructor = superClass.primaryConstructor ?: superClass.constructors.firstOrNull()
     if (superConstructor == null) {
       return null
     }
     val builder = DeclarationIrBuilder(pluginContext, constructor.symbol)
     val delegatingCall = builder.irDelegatingConstructorCall(superConstructor)
-    // If the superclass is itself an inner class, its constructor is invoked on the enclosing
-    // instance, so the delegating call carries a dispatch-receiver slot for it.
+    val superTypeArguments = superType?.let { typeArgumentsOf(it, superClass) }.orEmpty()
+    superTypeArguments.forEachIndexed { index, typeArgument ->
+      delegatingCall.typeArguments[index] = typeArgument
+    }
+    // If the superclass is itself an inner class, its constructor is invoked on an instance of its
+    // outer class, so the delegating call carries a dispatch-receiver slot for it.
     // InnerClassesLowering only threads the outer `this` for this()-delegations (not
-    // super-delegations), so populate it here with the current inner class's enclosing `this`;
-    // otherwise codegen sees a null dispatch receiver ("Null argument ... kind:DispatchReceiver").
+    // super-delegations), so populate it here; otherwise codegen sees a null dispatch receiver
+    // ("Null argument ... kind:DispatchReceiver").
     if (superClass.isInner) {
-      ownerClass.parentAsClass.thisReceiver?.let { outerThis ->
-        delegatingCall.dispatchReceiver = IrGetValueImpl(-1, -1, outerThis.type, outerThis.symbol)
-      }
+      delegatingCall.dispatchReceiver = outerInstanceForInnerSuperclass(ownerClass, superClass)
     }
     // Pass fabricated default arguments for any superclass constructor value parameters. For a
     // compile-classpath-only ABI stub the values are irrelevant; codegen only needs a well-formed
     // delegating call (an arg-less one leaves null slots / trips assertions).
     superConstructor.compatValueParameters.forEachIndexed { index, param ->
+      val paramType = param.type.substitute(superClass.typeParameters, superTypeArguments)
       val defaultArg =
-          generateDefaultValue(param.type)
-              ?: IrConstImpl.constNull(-1, -1, param.type.makeNullable())
+          generateDefaultValue(paramType) ?: IrConstImpl.constNull(-1, -1, paramType.makeNullable())
       delegatingCall.putValueArgumentCompat(index, defaultArg)
     }
     // InnerClassesLowering distinguishes a super-delegation from a this()-delegation by whether
@@ -1015,6 +1130,51 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       statements.add(delegatingCall)
       statements.add(instanceInitializer)
     }
+  }
+
+  /**
+   * The outer instance that the super call of [ownerClass] passes to the constructor of the inner
+   * class [superClass], resolved as the frontend resolves the implicit receiver: walking outward
+   * from [ownerClass], the first object, companion object, or enclosing class instance whose class
+   * is a subclass of [superClass]'s outer class. An enclosing class instance is reachable only
+   * through a chain of inner classes; [ownerClass]'s own instance does not exist yet. A null
+   * constant stands in when no receiver resolves (for example, through a stubbed supertype), as the
+   * other arguments of this stub call do.
+   */
+  private fun outerInstanceForInnerSuperclass(
+      ownerClass: IrClass,
+      superClass: IrClass,
+  ): IrExpression {
+    val outerClass = superClass.parent as? IrClass
+    fun objectInstance(irClass: IrClass?): IrExpression? =
+        irClass
+            ?.takeIf { outerClass != null && it.isSubclassOf(outerClass) }
+            ?.let { IrGetObjectValueImpl(-1, -1, it.defaultType, it.symbol) }
+    objectInstance(ownerClass.companionObject())?.let {
+      return it
+    }
+    var instanceReachable = ownerClass.isInner
+    var enclosing = ownerClass.parent
+    while (enclosing is IrClass) {
+      if (enclosing.isObject) {
+        objectInstance(enclosing)?.let {
+          return it
+        }
+      } else if (instanceReachable && outerClass != null && enclosing.isSubclassOf(outerClass)) {
+        val outerThis = enclosing.thisReceiver!!
+        return IrGetValueImpl(-1, -1, outerThis.type, outerThis.symbol)
+      }
+      objectInstance(enclosing.companionObject())?.let {
+        return it
+      }
+      instanceReachable = instanceReachable && enclosing.isInner
+      enclosing = enclosing.parent
+    }
+    return IrConstImpl.constNull(
+        -1,
+        -1,
+        (outerClass?.defaultType ?: irBuiltins.anyType).makeNullable(),
+    )
   }
 
   override fun visitAnonymousInitializer(

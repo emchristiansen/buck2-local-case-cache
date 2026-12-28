@@ -98,7 +98,6 @@ load(
     "LinkableGraph",
     "create_linkable_graph",
     "get_linkable_graph_node_map_func",
-    "get_runtime_shared_libraries",
     "reduce_linkable_graph",
 )
 load(
@@ -199,10 +198,10 @@ load(
     "find_relevant_roots",
     "get_filtered_labels_to_links_map",
     "get_filtered_links",
-    "get_filtered_targets",
     "get_link_group",
-    "get_link_group_map_json",
+    "get_link_group_map_providers",
     "get_link_group_preferred_linkage",
+    "get_linked_labels",
     "get_public_link_group_nodes",
     "get_transitive_deps_matching_labels",
 )
@@ -240,7 +239,7 @@ CxxExecutableOutput = record(
     # or executed as a host tool. They become hidden= arguments when executing
     # the executable via RunInfo().
     runtime_files = list[ArgLike],
-    sub_targets = dict[str, list[DefaultInfo]],
+    sub_targets = dict[str, list[Provider]],
     # The LinkArgs used to create the final executable in 'binary'.
     link_args = list[LinkArgs],
     # External components needed to debug the executable.
@@ -679,7 +678,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
             )
 
         filtered_links = get_filtered_links(labels_to_links.map, set(public_nodes))
-        filtered_targets = get_filtered_targets(labels_to_links.map)
+        linked_labels = get_linked_labels(labels_to_links.map)
 
         link_execution_preference = (
             LinkExecutionPreference("remote")
@@ -695,7 +694,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
             filtered_links.append(additional_links)
 
         dep_links = LinkArgs(infos = filtered_links)
-        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [get_link_group_map_json(ctx, filtered_targets)]
+        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = get_link_group_map_providers(ctx, linked_labels)
 
     gnu_use_link_groups = cxx_is_gnu(ctx) and len(link_group_mappings) > 0
     shlib_deps = _get_shared_library_symlink_deps(
@@ -1186,7 +1185,14 @@ def _get_shared_library_symlink_deps(
         # Do not create a shared library symlink tree alongside the executable.
         pass
     elif impl_params.runtime_dependency_handling == RuntimeDependencyHandling("symlink"):
-        shlib_deps = get_runtime_shared_libraries(ctx.actions, linkable_graph, link_strategy)
+        # Include all transitive runtime shared library deps in a symlink tree.
+        for linkable_node in linkable_graph.nodes.traverse():
+            if linkable_node.linkable == None:
+                continue
+            preferred_linkage = linkable_node.linkable.preferred_linkage
+            output_style = get_lib_output_style(link_strategy, preferred_linkage, PicBehavior("supported"))
+            if output_style == LibOutputStyle("shared_lib") and not linkable_node.linkable.stub:
+                shlib_deps.append(merge_shared_libraries(ctx.actions, node = linkable_node.linkable.shared_libs))
     elif impl_params.runtime_dependency_handling == RuntimeDependencyHandling("symlink_single_level_only"):
         # Include only first-level (direct) runtime shared library deps in a symlink tree.
         for d in link_deps + impl_params.extra_link_roots:

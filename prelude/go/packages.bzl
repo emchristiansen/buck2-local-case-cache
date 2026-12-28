@@ -20,7 +20,7 @@ load(
 )
 
 # Information about a package for GOPACKAGESDRIVER
-GoPackageInfo = provider(
+GoPkgDriverInfo = provider(
     fields = {
         "build_out": provider_field(Artifact),
         "cgo_gen_dir": provider_field(Artifact),
@@ -34,6 +34,22 @@ GoPackageInfo = provider(
     },
 )
 
+# The packages a target exposes to its dependents; rules that re-export their deps' packages must forward these too.
+GoPkgDriverInfos = provider(
+    fields = {
+        "infos": provider_field(dict[str, GoPkgDriverInfo], default = {}),
+    },
+)
+
+def get_inherited_driver_infos(deps: list[Dependency]) -> dict[str, GoPkgDriverInfo]:
+    infos = {}
+    for d in deps:
+        if GoPkgDriverInfos in d:
+            infos.update(d[GoPkgDriverInfos].infos)
+    return infos
+
+GoPkgDynamicValue = provider(fields = {"imports": provider_field(set[str])})
+
 GoPkg = record(
     # We have to produce allways shared (PIC) and non-shared (non-PIC) archives
     archive_file = field(Artifact),
@@ -43,10 +59,12 @@ GoPkg = record(
     export_file = field(Artifact),
     export_file_shared = field(Artifact),
     coverage_instrumented = field(bool),
+    dynamic_value = field(DynamicValue),  # GoPkgDynamicValue inside
 )
 
 GoStdlibDynamicValue = provider(
     fields = {
+        "dep_graph": provider_field(dict[str, list[str]]),
         "pkgs": provider_field(dict[str, GoPkg]),
     },
 )
@@ -99,16 +117,18 @@ _cgo_syscall_exclude = set([
     "runtime/asan",
 ])
 
+def cgo_implicit_imports(pkg_import_path: str, standard: bool) -> set[str]:
+    imports = set()
+    if not standard or pkg_import_path != "runtime/cgo":
+        imports.add("runtime/cgo")
+    if not standard or pkg_import_path not in _cgo_syscall_exclude:
+        imports.add("syscall")
+    return imports
+
 def implicit_imports(
     pkg_name: str, pkg_import_path: str, standard: bool, has_cgo_files: bool, coverage_enabled: bool, coverage_mode: GoCoverageMode | None
 ) -> set[str]:
-    imports = set()
-    if has_cgo_files:
-        if not standard or pkg_import_path != "runtime/cgo":
-            imports.add("runtime/cgo")
-
-        if not standard or pkg_import_path not in _cgo_syscall_exclude:
-            imports.add("syscall")
+    imports = cgo_implicit_imports(pkg_import_path, standard) if has_cgo_files else set()
 
     if pkg_name == "main":
         if coverage_enabled and coverage_mode != None:
@@ -176,7 +196,7 @@ def make_link_importcfg(actions: AnalysisActions, deps: dict[str, GoPkg], shared
     return importcfg.with_associated_artifacts(a_files)
 
 # Return "_cgo_export.h" to expose exported C declarations to non-Go rules
-def cgo_exported_preprocessor(ctx: AnalysisContext, pkg_info: GoPackageInfo) -> CPreprocessor:
+def cgo_exported_preprocessor(ctx: AnalysisContext, pkg_info: GoPkgDriverInfo) -> CPreprocessor:
     cxx_toolchain_info = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
     return CPreprocessor(
         args = CPreprocessorArgs(

@@ -9,6 +9,7 @@
  */
 
 use std::fs::File;
+use std::io;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
@@ -248,9 +249,9 @@ fn verify_buck_out_dir(paths: &InvocationPaths) -> buck2_error::Result<()> {
 #    http://www.brynosaurus.com/cachedir/
 "#;
 
-    if let Some(mut file) =
-        fs_util::create_file_if_not_exists(path.join(ForwardRelativePath::new("CACHEDIR.TAG")?))?
-    {
+    if let Some(mut file) = fs_util::create_file_if_not_exists(
+        path.join(ForwardRelativePath::unchecked_new("CACHEDIR.TAG")),
+    )? {
         file.write_all(CACHEDIR_TAG_CONTENTS.as_bytes())?;
     }
 
@@ -386,6 +387,7 @@ impl DaemonCommand {
                 version: BuckVersion::get()?.unique_id().to_owned(),
                 auth_token,
                 pid_start_time: recorded_start_time(),
+                daemon_id: self.daemon_id.clone(),
             };
 
             // TODO(nga): this code is executed after server daemonization,
@@ -410,6 +412,7 @@ impl DaemonCommand {
                 version: BuckVersion::get()?.unique_id().to_owned(),
                 auth_token,
                 pid_start_time: recorded_start_time(),
+                daemon_id: self.daemon_id.clone(),
             };
 
             write_process_info(&daemon_dir, &process_info)?;
@@ -610,7 +613,8 @@ impl DaemonCommand {
                 }
                 reason = shutdown_future => {
                     let reason = reason.as_deref().unwrap_or("no reason available");
-                    eprintln!("server forced shutdown: {}", reason);
+                    let _ignored =
+                        writeln!(io::stderr().lock(), "server forced shutdown: {}", reason);
                     Ok(())
                 },
             }
@@ -769,15 +773,9 @@ impl DaemonCommand {
             fs_util::create_dir_all(&daemon_dir.path)?;
         }
 
-        let namespace_state = unidaemon
-            .then(|| -> buck2_error::Result<_> {
-                Ok(vec![
-                    paths.forkserver_state_dir()?,
-                    paths.shared_stash_state_dir()?,
-                    paths.re_logs_dir()?,
-                ])
-            })
-            .transpose()?;
+        let namespace_state = key
+            .as_ref()
+            .map(|key| paths.unidaemon_namespace_state_dirs(key));
         let res = (move || {
             if let Some(key) = &key {
                 // Released by the kernel when the process exits, and only then; see
@@ -968,6 +966,7 @@ mod tests {
             version: "13.17.19".to_owned(),
             auth_token: "abc".to_owned(),
             pid_start_time: 0,
+            daemon_id: String::new(),
         };
 
         let daemon_id = DaemonId::new();

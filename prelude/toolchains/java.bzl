@@ -211,6 +211,7 @@ def _java_toolchain_impl(ctx):
             gen_class_to_source_map = ctx.attrs.gen_class_to_source_map,
             gen_class_to_source_map_include_sourceless_compiled_packages = ctx.attrs.gen_class_to_source_map_include_sourceless_compiled_packages,
             gen_class_to_source_map_debuginfo = None,
+            gen_sources_jar = ctx.attrs.gen_sources_jar,
             fat_jar = ctx.attrs.fat_jar,
             is_bootstrap_toolchain = ctx.attrs.is_bootstrap_toolchain,
             jar = ctx.attrs.jar[RunInfo] if ctx.attrs.jar else None,
@@ -280,6 +281,10 @@ _java_toolchain = rule(
                 "androidx.databinding",
             ],
         ),
+        "gen_sources_jar": attrs.exec_dep(
+            default = "prelude//java/tools:gen_sources_jar",
+            providers = [RunInfo],
+        ),
         "is_bootstrap_toolchain": attrs.bool(default = False),
         "jar": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
         "jar_builder": attrs.exec_dep(default = "prelude//toolchains/android/src/com/facebook/buck/util/zip:jar_builder"),
@@ -299,8 +304,9 @@ _java_toolchain = rule(
         ),
         # `run_proguard` passes `-Xmx<value>`; same key and default as Meta's toolchain.
         "proguard_max_heap_size": attrs.string(default = read_root_config("tools", "proguard-max-heap-size", "1024M")),
-        "source_level": attrs.string(default = "8"),
-        "target_level": attrs.string(default = "8"),
+        # As `java_version`, or `source` and `target`, on each target that sets none.
+        "source_level": attrs.string(default = read_root_config("java", "source_level", "8")),
+        "target_level": attrs.string(default = read_root_config("java", "target_level", "8")),
         "track_class_usage": attrs.bool(default = False),
         "zip_scrubber": attrs.exec_dep(default = "prelude//toolchains/android/src/com/facebook/buck/util/zip:zip_scrubber"),
     },

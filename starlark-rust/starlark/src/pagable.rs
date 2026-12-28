@@ -48,16 +48,13 @@ pub(crate) mod vtable_registry_stub;
 #[cfg(feature = "pagable")]
 pub(crate) use vtable_registry::DeserTypeId;
 #[cfg(feature = "pagable")]
+pub(crate) use vtable_registry::VtableRegistration;
+#[cfg(feature = "pagable")]
 pub(crate) use vtable_registry::lookup_vtable;
 #[cfg(not(feature = "pagable"))]
 pub(crate) use vtable_registry_stub::DeserTypeId;
 #[cfg(not(feature = "pagable"))]
 pub(crate) use vtable_registry_stub::lookup_vtable;
-
-/// Runtime-registration marker trait for vtable lookup at deserialize time.
-pub mod vtable_register;
-
-pub use vtable_register::VtableRegistered;
 
 pub(crate) mod static_value;
 pub use static_value::StaticHeapEntry;
@@ -77,17 +74,16 @@ pub(crate) mod starlark_serialize_context;
 mod starlark_pagable_impls;
 
 // Re-export public types
+pub use pagable::DeferredFieldReadsEnabled;
 pub use starlark_deserialize::StarlarkDeserialize;
 pub use starlark_deserialize::StarlarkDeserializeAt;
 pub use starlark_deserialize::StarlarkDeserializeContext;
 pub use starlark_deserialize::starlark_deserialize_field;
-pub use starlark_deserialize_context::DeferredFieldReadsEnabled;
 pub use starlark_deserialize_context::PartialDeserStats;
 #[doc(hidden)]
 pub use starlark_deserialize_context::starlark_deserialization_state_retained_bytes;
 pub use starlark_deserialize_context::starlark_partial_deser_stats;
 pub use starlark_pagable::StarlarkPagable;
-pub use starlark_pagable_impls::SmallMapKeyDeserialize;
 pub use starlark_serialize::StarlarkSerialize;
 pub use starlark_serialize::StarlarkSerializeContext;
 #[doc(hidden)]

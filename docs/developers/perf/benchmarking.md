@@ -46,7 +46,8 @@ buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
   e.g. `audit providers --quiet @fbcode//mode/opt-mac-arm64 <target>`. `--unicastle-size` is
   Linux-only.
 - `--release` builds every row the way a Linux release is built, with ThinLTO and a PGO profile
-  trained for that row, instead of in opt mode.
+  trained for that row, instead of in opt mode. If your change is likely to interact with LTO or
+  PGO, see `release_builds.fb.md`.
 - Scheduling prints the workflow URL; `analyze` waits for the workflow, so it can be run
   immediately after.
 - Start with the default `--samples 100 --shards 50`. All shards run at once and each runs its
@@ -54,6 +55,26 @@ buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
   samples' worth of time. Raise `--shards` when the command is slow. Intervals are computed across
   shards, so if the reported interval is wider than the effect you're hunting, more shards help
   there too.
+
+### Builds without a benchmark
+
+A measurement made by hand (a profile, instruction counts, `debug allocative`) often needs Buck at
+several revisions. `abtest build` schedules a workflow that only builds them, each in its own job,
+the way `abtest` builds its rows, and `abtest fetch-builds` downloads the executables:
+
+```sh
+buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
+  build --remote --release -b DBASE -b DCHANGED
+
+# Waits for the workflow, then prints the path and revision of each executable
+buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
+  fetch-builds --workflow-run-id <id-or-url> -o /tmp/bucks
+```
+
+Prefer this to building each revision for release builds primarily: the builds run at
+once instead of one after another, and the machine and its checkouts stay free meanwhile.
+`fetch-builds` also takes the workflow of an `abtest` run, so the executables an A/B measured can
+be looked at afterwards without building them again.
 
 ## Metrics and `--daemon-lifecycle`
 

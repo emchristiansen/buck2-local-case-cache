@@ -18,6 +18,10 @@
 //! Round-trip serialize/deserialize tests for Starlark values.
 
 mod cycle_readiness;
+// Lists get helper threads in this build only. The helpers park, and `parking_lot_core`'s
+// wait queue casts integers to pointers, which Miri rejects.
+#[cfg(all(fbcode_build, not(miri)))]
+mod listed_arcs;
 
 use std::sync::Arc;
 
@@ -32,6 +36,7 @@ use starlark_derive::NoSerialize;
 use starlark_derive::ProvidesStaticType;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::StarlarkPagableUnsupported;
+use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_syntax::codemap::CodeMap;
 use starlark_syntax::codemap::FileSpan;
@@ -50,6 +55,7 @@ use crate::pagable::starlark_serialization_state_retained_bytes;
 use crate::pagable::starlark_serialize_context::StarlarkSerState;
 use crate::singleton_heap_name;
 use crate::starlark_simple_value;
+use crate::typing::Ty;
 use crate::values::AllocFrozenValue;
 use crate::values::Deferred;
 use crate::values::FrozenHeap;
@@ -63,10 +69,11 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::any::StarlarkAny;
-use crate::values::any::StarlarkAnyRegistered;
+use crate::values::any::StarlarkAnyBound;
 use crate::values::any_complex::StarlarkAnyComplex;
 use crate::values::dict::globals::register_dict;
 use crate::values::layout::avalue::AValueSimpleBound;
+use crate::values::layout::heap::sealed::FrozenHeapPtr;
 use crate::values::layout::heap::sealed::HeapAllocationOrigin;
 use crate::values::layout::typed::AtomicFrozenValueTypedOption;
 use crate::values::list::AllocList;
@@ -74,7 +81,6 @@ use crate::values::list::globals::register_list;
 use crate::values::none::NoneType;
 use crate::values::tuple::AllocTuple;
 use crate::values::tuple::value::VALUE_EMPTY_TUPLE;
-use crate::values::types::any_array::AnyArrayRegistered;
 
 pagable::static_str!(TEST_EVAL_HEAP_NAME = "test_eval");
 pagable::static_str!(TESTING_GLOBALS_HEAP_NAME = "testing");
@@ -155,12 +161,17 @@ impl ErasingHeap {
         })
     }
 
-    fn alloc_any_value<T: StarlarkAnyRegistered>(&self, x: T) -> Value<'static> {
+    fn alloc_any_value<T: StarlarkAnyBound>(&self, x: T) -> Value<'static> {
         self.alloc_simple(StarlarkAny::new(x))
     }
 
     fn alloc_any_array_value<
-        T: AnyArrayRegistered + for<'fv> crate::pagable::StarlarkPagable<'fv> + Send + Sync + Clone,
+        T: std::fmt::Debug
+            + for<'fv> crate::pagable::StarlarkPagable<'fv>
+            + Send
+            + Sync
+            + Clone
+            + 'static,
     >(
         &self,
         xs: &[T],
@@ -423,6 +434,7 @@ a.append(a)
             .page_out_item(data, arcs, &finished, storage_ctx)
             .map_err(|e| match e {
                 PageOutError::Failed(e) => crate::Error::new_other(e),
+                PageOutError::Cancelled => panic!("unexpected Cancelled"),
                 PageOutError::AlreadyFailed => {
                     crate::Error::new_other(anyhow::anyhow!("page out reported AlreadyFailed"))
                 }
@@ -514,7 +526,7 @@ fn test_heap_allocated_value_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
-/// A branded test type: it is its own frozen form, so `frozen_vtable` registers it.
+/// A branded test type that is its own frozen form.
 #[derive(
     Debug,
     Display,
@@ -529,11 +541,11 @@ struct BrandedData<'v> {
     inner: Value<'v>,
 }
 
-#[starlark_value(type = "BrandedData", frozen_vtable)]
+#[starlark_value(type = "BrandedData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for BrandedData<'v> {}
 
 #[test]
-fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
+fn test_branded_value_round_trip() -> crate::Result<()> {
     let heap = ErasingHeap::new();
     let root = heap.with(|heap| {
         let inner = heap.alloc("inner").to_value();
@@ -542,7 +554,7 @@ fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
             inner,
         }))
     });
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_frozen_vtable_flag"));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_branded_value"));
 
     let restored = round_trip_owned(heap_ref, root)?;
     let data: &BrandedData = restored
@@ -552,6 +564,62 @@ fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
         .unwrap();
     assert_eq!(data.label, "branded");
     assert_eq!(data.inner.unpack_str(), Some("inner"));
+
+    Ok(())
+}
+
+/// A value type whose block is generic over a Rust type. No line registers the frozen vtable of
+/// an instantiation: it is registered because the instantiation is allocated. The block names
+/// no instantiation and nothing is written per instantiation.
+#[derive(
+    Debug,
+    Display,
+    Allocative,
+    ProvidesStaticType,
+    NoSerialize,
+    StarlarkPagable
+)]
+#[display("GenericData({:?})", self.0)]
+struct GenericData<T: GenericPayload>(T);
+
+trait GenericPayload: std::fmt::Debug + Allocative + Send + Sync + 'static {}
+
+impl GenericPayload for u32 {}
+
+#[starlark_value(type = "GenericData")]
+impl<'v, T: GenericPayload> StarlarkValue<'v> for GenericData<T> where
+    Self: crate::any::ProvidesStaticType<'v>
+{
+}
+
+#[test]
+fn test_generic_value_round_trip() -> crate::Result<()> {
+    let heap = ErasingHeap::new();
+    let root = heap.alloc_simple(GenericData(17u32));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_generic_value"));
+
+    let restored = round_trip_owned(heap_ref, root)?;
+    let data: &GenericData<u32> = restored.as_ref().value().downcast_ref().unwrap();
+    assert_eq!(data.0, 17);
+
+    Ok(())
+}
+
+/// Nor does a line register the typing vtable of an instantiation: it is registered because
+/// it is in the binary.
+#[test]
+fn test_generic_value_type_round_trip() -> crate::Result<()> {
+    use crate::typing::starlark_value::TyStarlarkValue;
+
+    let ty = TyStarlarkValue::new::<GenericData<u32>>();
+    let mut ser = pagable::testing::TestingSerializer::new();
+    ty.pagable_serialize(&mut ser)
+        .map_err(crate::Error::new_other)?;
+    let bytes = ser.finish();
+    let mut de = pagable::testing::TestingDeserializer::new(&bytes);
+    let restored =
+        TyStarlarkValue::pagable_deserialize(&mut de).map_err(crate::Error::new_other)?;
+    assert_eq!(ty, restored);
 
     Ok(())
 }
@@ -571,7 +639,7 @@ struct RefData<'v> {
     target: Value<'v>,
 }
 
-#[starlark_value(type = "RefData", frozen_vtable)]
+#[starlark_value(type = "RefData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for RefData<'v> {}
 
 #[test]
@@ -610,7 +678,7 @@ struct DropRefData<'v> {
     target: Value<'v>,
 }
 
-#[starlark_value(type = "DropRefData", frozen_vtable)]
+#[starlark_value(type = "DropRefData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for DropRefData<'v> {}
 
 #[test]
@@ -1026,6 +1094,56 @@ fn test_heap_registration_supports_different_ser_states() {
         .expect("register heap in a different state");
 }
 
+/// The chunk index is in shards by 1 MiB address range. A chunk is found from every range it
+/// overlaps, whether that is one, a few, or more than there are shards, and from none of them
+/// once it is removed.
+#[test]
+fn test_chunk_index_finds_a_chunk_from_every_range_it_overlaps() {
+    const MIB: usize = 1 << 20;
+    let state = StarlarkSerState::new();
+    let heap_id = HeapRefId::from_heap_name(&TestHeapName::heap_name("chunk_index_ranges"));
+    let heap_ptr = FrozenHeapPtr::testing_new(1);
+    let chunks: [(usize, usize); 3] = [
+        (16 * MIB + 4096, 8192),
+        (32 * MIB + MIB / 2, 2 * MIB),
+        (1024 * MIB + 7, 300 * MIB),
+    ];
+    // Every MiB of a chunk, and its last byte.
+    let offsets = |size: usize| (0..size).step_by(MIB).chain([size - 1]);
+
+    for (base, size) in chunks {
+        state.index_chunk_for_test(heap_id, heap_ptr, base, size as u32);
+    }
+    for (base, size) in chunks {
+        let entry = state.chunk_entry_identity_for_ptr(base);
+        assert!(entry.is_some(), "the chunk at {base:#x} is not found");
+        for offset in offsets(size) {
+            assert_eq!(
+                state.chunk_entry_identity_for_ptr(base + offset),
+                entry,
+                "byte {offset:#x} of the chunk at {base:#x} is not found in it"
+            );
+        }
+        assert_eq!(state.chunk_entry_identity_for_ptr(base - 1), None);
+        assert_eq!(state.chunk_entry_identity_for_ptr(base + size), None);
+    }
+
+    for (base, size) in chunks {
+        // Another heap's chunk is not at this address.
+        state.unindex_chunk_for_test(base, FrozenHeapPtr::testing_new(2));
+        assert!(state.chunk_entry_identity_for_ptr(base).is_some());
+
+        state.unindex_chunk_for_test(base, heap_ptr);
+        for offset in offsets(size) {
+            assert_eq!(
+                state.chunk_entry_identity_for_ptr(base + offset),
+                None,
+                "byte {offset:#x} of the removed chunk at {base:#x} is still found"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_ser_state_retained_bytes_tracks_registered_heap_memory() {
     let storage = StorageContext::new();
@@ -1251,7 +1369,7 @@ struct SmallMapData<'v> {
     entries: starlark_map::small_map::SmallMap<String, Value<'v>>,
 }
 
-#[starlark_value(type = "SmallMapData", frozen_vtable)]
+#[starlark_value(type = "SmallMapData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for SmallMapData<'v> {}
 
 /// A test type with `SmallMap<Value, Value>`.
@@ -1268,7 +1386,7 @@ struct SmallMapFvData<'v> {
     entries: starlark_map::small_map::SmallMap<Value<'v>, Value<'v>>,
 }
 
-#[starlark_value(type = "SmallMapFvData", frozen_vtable)]
+#[starlark_value(type = "SmallMapFvData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for SmallMapFvData<'v> {}
 
 #[test]
@@ -1966,8 +2084,8 @@ fn test_frozen_record_round_trip() -> crate::Result<()> {
         let typ = ErasingHeap::restore_one(heap, record_type_fv);
         let values = ErasingHeap::restore(heap, &[x, y]);
         (
-            erase(heap.alloc_record(typ, &values)),
-            erase(heap.alloc_record(typ, &values[..1].repeat(2))),
+            erase(heap.alloc_record_with(typ, 2, |fields| fields.copy_from_slice(&values))),
+            erase(heap.alloc_record_with(typ, 2, |fields| fields.fill(values[0]))),
         )
     });
     let root = heap.alloc_tuple(&[first, second]);
@@ -2132,20 +2250,78 @@ fn test_globals_static_heap_value_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
-/// The object that `type_symbol` sets for a type is the one that the type's block registered
-/// as a static value.
+/// A record that is declared in Rust: its type lives in a static heap.
+#[derive(crate::values::record::Record)]
+struct PagableTestPoint<'v> {
+    x: ValueOf<'v, crate::values::int::IntView<'v>>,
+    y: ValueOf<'v, crate::values::string::StarlarkStr>,
+}
+
+/// A record whose type lives in a static heap comes back from a page as a record of that
+/// type object, not of a copy of it.
 #[test]
-fn test_type_symbol_round_trip() -> crate::Result<()> {
-    let globals = GlobalsBuilder::new()
-        .with(|globals| globals.type_symbol_as::<SimpleData>("SimpleData"))
-        .build();
-    let symbol = erase(
-        globals
-            .get_ref("SimpleData")
-            .expect("the symbol should be set")
-            .value(),
+fn test_record_of_a_type_in_a_static_heap_round_trip() -> crate::Result<()> {
+    use crate::values::layout::avalue::TrailingValues;
+    use crate::values::record::DeclaredRecord;
+    use crate::values::record::Record;
+    use crate::values::record::record_type::FrozenRecordType;
+
+    let heap = ErasingHeap::new();
+    let record = heap.with(|heap| {
+        erase(
+            heap.alloc(PagableTestPoint {
+                x: ValueOf::alloc_frozen(heap, 7),
+                y: ValueOf::alloc_frozen(heap, "seven"),
+            })
+            .to_value(),
+        )
+    });
+
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name(
+        "test_record_of_a_type_in_a_static_heap",
+    ));
+    // SAFETY: heap_ref owns the arena hosting record.
+    let owned = unsafe { OwnedFrozen::from_erased(heap_ref, record) };
+    let restored = round_trip_owned_pagable_ser_de_impl(owned)?;
+
+    let typ: Value = PagableTestPoint::type_static().function();
+    let record = Record::from_value(restored.as_ref().value()).expect("a record comes back");
+    assert_eq!(
+        record.typ.ptr_value().ptr_value_untagged(),
+        typ.ptr_value().ptr_value_untagged(),
     );
-    assert_static_value_round_trip(symbol, 10)?;
+    assert!(record.typ.downcast_ref::<FrozenRecordType>().is_some());
+    assert_eq!(record.content()[0].unpack_i32(), Some(7));
+    assert_eq!(record.content()[1].unpack_str(), Some("seven"));
+    assert_eq!(
+        restored.as_ref().value().to_repr(),
+        "record[PagableTestPoint](x=7, y=\"seven\")"
+    );
+    Ok(())
+}
+
+/// An enum that is declared in Rust: its type and its values live in a static heap.
+#[derive(crate::values::enumeration::Enum)]
+enum PagableTestColor {
+    Red,
+    Green,
+}
+
+/// A value of an enum type that lives in a static heap comes back from a page as that value
+/// object, not as a copy of it.
+#[test]
+fn test_value_of_an_enum_type_in_a_static_heap_round_trip() -> crate::Result<()> {
+    for (label, color) in [PagableTestColor::Red, PagableTestColor::Green]
+        .into_iter()
+        .enumerate()
+    {
+        let value = crate::values::enumeration::declared::value(&color).to_value();
+        let restored = assert_static_value_round_trip(value, label)?;
+        assert_eq!(
+            restored.to_repr(),
+            ["PagableTestColor(\"red\")", "PagableTestColor(\"green\")"][label]
+        );
+    }
     Ok(())
 }
 
@@ -2266,43 +2442,6 @@ fn test_static_heap_paging_does_not_poison_inline_serialization() -> crate::Resu
     Ok(())
 }
 
-/// Phantom type used only as the `T` of `StarlarkValueAsType<T>` in the
-/// round-trip test below. Never allocated on a heap.
-#[derive(
-    Debug,
-    Display,
-    Allocative,
-    ProvidesStaticType,
-    NoSerialize,
-    StarlarkPagable
-)]
-#[display("AsTypeRoundTripTestType")]
-struct AsTypeRoundTripTestType;
-
-#[starlark_value(type = "AsTypeRoundTripTestType")]
-impl<'v> StarlarkValue<'v> for AsTypeRoundTripTestType {}
-
-crate::declare_starlark_value_as_type!(AS_TYPE_RT_STATIC, AsTypeRoundTripTestType);
-
-#[test]
-fn test_starlark_value_as_type_round_trip() -> crate::Result<()> {
-    let heap = ErasingHeap::new();
-    let static_fv = AS_TYPE_RT_STATIC.to_value();
-    let root = heap.alloc_ref_data(7, static_fv);
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name(
-        "test_starlark_value_as_type_round_trip",
-    ));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let ref_data: &RefData = restored.as_ref().value().downcast_ref::<RefData>().unwrap();
-    assert_eq!(ref_data.label, 7);
-    assert_eq!(
-        ref_data.target.ptr_value().ptr_value_untagged(),
-        static_fv.ptr_value().ptr_value_untagged(),
-    );
-    Ok(())
-}
-
 // ============================================================================
 // Arc<T> blanket: starlark-only T, plain `Arc<T>` field — round-trips through
 // the `Arc<T>: StarlarkSerialize` blanket, no manual bridge.
@@ -2387,16 +2526,12 @@ fn test_arc_blanket_round_trip() -> crate::Result<()> {
 // ============================================================================
 
 /// Pure-data payload for `StarlarkAny` tests. `StarlarkPagable` derive so the
-/// inner data round-trips; `register_starlark_any!` registers the typing
-/// vtable entry needed for `StarlarkAny<AnyPayload>` to participate in ser/de.
+/// inner data round-trips.
 #[derive(Debug, Clone, PartialEq, Eq, StarlarkPagable)]
 struct AnyPayload {
     name: String,
     count: u32,
 }
-
-crate::register_starlark_any!(AnyPayload);
-crate::register_any_array!(AnyPayload);
 
 #[test]
 fn test_starlark_any_round_trip() -> crate::Result<()> {
@@ -2533,7 +2668,7 @@ impl std::fmt::Debug for AtomicHost<'_> {
     }
 }
 
-#[starlark_value(type = "AtomicHost", frozen_vtable)]
+#[starlark_value(type = "AtomicHost", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for AtomicHost<'v> {}
 
 #[test]
@@ -2614,8 +2749,6 @@ struct FrozenComplexPayload {
     numbers: Vec<u32>,
 }
 
-crate::register_starlark_any_complex!(frozen FrozenComplexPayload);
-
 #[test]
 fn test_starlark_any_complex_round_trip() -> crate::Result<()> {
     let heap = ErasingHeap::new();
@@ -2638,131 +2771,38 @@ fn test_starlark_any_complex_round_trip() -> crate::Result<()> {
 
     Ok(())
 }
+/// A compiled type is written out with its matcher and read back as one that says the same.
 #[test]
-fn test_type_compiled_impl_as_starlark_value_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::DummyTypeMatcher;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
+fn test_compiled_type_round_trip() -> crate::Result<()> {
+    use crate::values::Heap;
+    use crate::values::dict::AllocDict;
+    use crate::values::typing::type_compiled::compiled::CompiledType;
 
     let heap = ErasingHeap::new();
-    let original_ty = Ty::any();
-    let root = heap.alloc_simple(
-        TypeCompiledImplAsStarlarkValue::<DummyTypeMatcher>::new_for_test(
-            DummyTypeMatcher,
-            original_ty.clone(),
-        ),
-    );
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name(
-        "test_type_compiled_impl_round_trip",
-    ));
+    let ty = Ty::union2(Ty::none(), Ty::dict(Ty::string(), Ty::list(Ty::int())));
+    let root = heap.alloc_simple(CompiledType::of(&ty));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_compiled_type"));
 
     let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<DummyTypeMatcher> = restored
+    let got: &CompiledType = restored
         .as_ref()
         .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<DummyTypeMatcher>>()
+        .downcast_ref::<CompiledType>()
         .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    let _: &DummyTypeMatcher = got.impl_for_test();
-
-    Ok(())
-}
-
-#[test]
-fn test_type_compiled_impl_with_is_str_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matchers::IsStr;
-
-    let heap = ErasingHeap::new();
-    let original_ty = Ty::string();
-    let root = heap.alloc_simple(TypeCompiledImplAsStarlarkValue::<IsStr>::new_for_test(
-        IsStr,
-        original_ty.clone(),
-    ));
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_type_compiled_is_str"));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<IsStr> = restored
-        .as_ref()
-        .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<IsStr>>()
-        .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    assert!(
-        got.impl_for_test()
-            .matches(const_frozen_string!("hi").at().to_value())
-    );
-    assert!(!got.impl_for_test().matches(Value::new_bool(true)));
-
-    Ok(())
-}
-
-#[test]
-fn test_type_compiled_impl_with_is_int_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matchers::IsInt;
-
-    let heap = ErasingHeap::new();
-    let original_ty = Ty::int();
-    let root = heap.alloc_simple(TypeCompiledImplAsStarlarkValue::<IsInt>::new_for_test(
-        IsInt,
-        original_ty.clone(),
-    ));
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_type_compiled_is_int"));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<IsInt> = restored
-        .as_ref()
-        .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<IsInt>>()
-        .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    assert!(got.impl_for_test().matches(Value::testing_new_int(42)));
-    assert!(
-        !got.impl_for_test()
-            .matches(const_frozen_string!("x").at().to_value())
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_type_compiled_impl_with_is_any_of_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matchers::IsAnyOf;
-    use crate::values::typing::type_compiled::matchers::IsInt;
-    use crate::values::typing::type_compiled::matchers::IsStr;
-
-    let inners = vec![TypeMatcherBox::new(IsStr), TypeMatcherBox::new(IsInt)];
-    let heap = ErasingHeap::new();
-    let original_ty = Ty::union2(Ty::string(), Ty::int());
-    let root = heap.alloc_simple(TypeCompiledImplAsStarlarkValue::<IsAnyOf>::new_for_test(
-        IsAnyOf(inners),
-        original_ty.clone(),
-    ));
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_type_compiled_is_any_of"));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<IsAnyOf> = restored
-        .as_ref()
-        .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<IsAnyOf>>()
-        .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    assert_eq!(got.impl_for_test().0.len(), 2);
-    assert!(
-        got.impl_for_test()
-            .matches(const_frozen_string!("s").at().to_value())
-    );
-    assert!(got.impl_for_test().matches(Value::testing_new_int(1)));
-    assert!(!got.impl_for_test().matches(Value::new_bool(true)));
+    assert_eq!(got.ty(), &ty);
+    Heap::temp(|heap| {
+        let ints = heap.alloc(AllocList([1i32]));
+        let strs = heap.alloc(AllocList(["b"]));
+        assert!(got.matcher().matches(Value::new_none()));
+        assert!(
+            got.matcher()
+                .matches(heap.alloc(AllocDict([("a", ints)])).to_value())
+        );
+        assert!(
+            !got.matcher()
+                .matches(heap.alloc(AllocDict([("a", strs)])).to_value())
+        );
+    });
 
     Ok(())
 }
@@ -2774,6 +2814,7 @@ fn test_type_compiled_impl_with_is_any_of_round_trip() -> crate::Result<()> {
 /// The derive on an uninhabited enum: deserializing one is an error, so this must compile
 /// even though no value can be built.
 #[derive(Debug, StarlarkPagable)]
+#[allow(clippy::empty_enums)]
 enum Uninhabited {}
 
 #[test]
@@ -2934,6 +2975,19 @@ fn page_in_heap_with_a_failed_slot() -> crate::Result<(
     assert!(
         failed.is_err(),
         "the second root's value fails to deserialize by construction"
+    );
+
+    // The value stays failed. A later read reports its type and the first error.
+    let mut de = handle.root_deserializer(key, &data);
+    OwnedFrozen::<Value>::pagable_deserialize(&mut de).map_err(crate::Error::new_other)?;
+    let again = OwnedFrozen::<Value>::pagable_deserialize(&mut de)
+        .err()
+        .map(|e| format!("{e:#}"))
+        .expect("a failed value is not read again");
+    assert!(
+        again.contains("type `DropFieldErrorTestData`")
+            && again.contains("intentional test failure"),
+        "got: {again}"
     );
     Ok((backing, good))
 }
@@ -3521,34 +3575,50 @@ fn round_trip_owned_pagable_ser_de_impl(
     <OwnedFrozen<Value>>::pagable_deserialize(&mut de).map_err(crate::Error::new_other)
 }
 
-/// A function's module contains a dictionary keyed by that same function.
+/// A function's module contains a dictionary keyed by that same function. While the module is
+/// paged in for the function, the function is a key that is not built yet: the dictionary takes
+/// the key's stored hash and does not read the key.
 #[test]
-fn test_unfinished_function_dict_key_is_rejected() -> crate::Result<()> {
+fn test_unfinished_function_dict_key_pages_in() -> crate::Result<()> {
     use crate::environment::Module;
     use crate::eval::Evaluator;
     use crate::syntax::AstModule;
     use crate::syntax::Dialect;
+    use crate::values::dict::Dict;
+    use crate::values::types::dict::value::DictGen;
 
-    let ast = AstModule::parse(
-        "key_cycle.star",
-        "def f():\n    return 0\nd = {f: 1}\n".to_owned(),
-        &Dialect::Extended,
-    )?;
     let globals = GlobalsBuilder::new().build_named(GlobalFrozenHeapName {
         name: TEST_EVAL_HEAP_NAME,
     });
-    let module = Module::with_temp_heap(|module| {
-        Evaluator::new(&module).eval_module(ast, &globals).unwrap();
-        module.freeze_named(TestHeapName::heap_name("unfinished_function_dict_key"))
-    })?;
-    let root = module.get("f")?;
-    drop(module);
-    let error = round_trip_owned_pagable_ser_de_impl(root)
-        .expect_err("hashing an unfinished dictionary key must fail closed");
-    assert!(
-        format!("{error:#}").contains("depends on its unfinished constructor"),
-        "{error:#}"
-    );
+    // Each round trip pages out of a fresh module: a page-out binds the rows it wrote to the
+    // live values, and a second page-out of the same values into another storage would reference
+    // rows that storage never wrote.
+    let root = |name: &str| -> crate::Result<OwnedFrozen<Value<'static>>> {
+        let ast = AstModule::parse(
+            "key_cycle.star",
+            "def f():\n    return 0\nd = {f: 1}\n".to_owned(),
+            &Dialect::Extended,
+        )?;
+        let module = Module::with_temp_heap(|module| {
+            Evaluator::new(&module).eval_module(ast, &globals).unwrap();
+            module.freeze_named(TestHeapName::heap_name("unfinished_function_dict_key"))
+        })?;
+        Ok(module.get(name)?)
+    };
+    round_trip_owned_pagable_ser_de_impl(root("f")?)
+        .expect("a dict keyed by an unfinished value pages in on its stored hash");
+
+    let restored = round_trip_owned_pagable_ser_de_impl(root("d")?)?;
+    let dict = restored
+        .as_ref()
+        .value()
+        .downcast_ref::<DictGen<Dict>>()
+        .unwrap();
+    assert_eq!(dict.0.content.len(), 1);
+    let (key, _) = dict.0.content.iter().next().unwrap();
+    assert_eq!(key.get_type(), "function");
+    // A lookup hashes the key again, and finds the entry only under the hash that was stored.
+    assert_eq!(dict.0.get(*key)?.map(|v| v.unpack_i32()), Some(Some(1)));
     Ok(())
 }
 
@@ -4123,8 +4193,6 @@ struct DeferredRef<'v> {
     target: Deferred<Value<'v>>,
 }
 
-crate::register_starlark_any_complex!(frozen DeferredRef<'_>);
-
 /// Storage whose rows can be made unreadable one key at a time.
 #[cfg(fbcode_build)]
 struct FailingRowStorage {
@@ -4315,6 +4383,22 @@ fn test_unreadable_dependency_heap_is_recorded_as_a_deferred_read_failure() -> c
         "the field stays unread"
     );
     Ok(())
+}
+
+/// While a thread holds a claim, a list of arcs it reads gets no helper threads: it would
+/// wait for them where the wait graph does not see it.
+#[cfg(fbcode_build)]
+#[test]
+fn test_a_claim_is_held_as_waited_for() {
+    use crate::pagable::starlark_deserialize_context::DeserWaitKey;
+    use crate::pagable::starlark_deserialize_context::StarlarkDeserWaitGraph;
+
+    let graph = Arc::new(StarlarkDeserWaitGraph::default());
+    assert!(!pagable::storage::WaitedFor::is_held());
+    let claim = graph.claim(DeserWaitKey::Field(1), std::thread::current().id());
+    assert!(pagable::storage::WaitedFor::is_held());
+    drop(claim);
+    assert!(!pagable::storage::WaitedFor::is_held());
 }
 
 #[cfg(fbcode_build)]
@@ -4771,6 +4855,167 @@ fn deser_owned_frozen_value_with_scope_from_storage(
         .get::<StarlarkDeserScope>()
         .expect("OwnedFrozen page-in should initialize a Starlark scope");
     Ok((value, scope))
+}
+
+#[cfg(fbcode_build)]
+#[test]
+fn test_purged_heap_row_reload_is_retryable_and_preserves_identity() -> crate::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use pagable::DataKey;
+    use pagable::arc_erase::ArcEraseDyn;
+    use pagable::storage::data::PagableData;
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+    use pagable::storage::traits::DeserializedArcCache;
+    use pagable::storage::traits::PagableStorage;
+
+    struct ReloadStorage {
+        inner: Arc<dyn PagableStorage>,
+        reads: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+
+    // Written out by hand because `async_trait` is not a dependency of this crate.
+    impl PagableStorage for ReloadStorage {
+        fn arc_cache(&self) -> &DeserializedArcCache {
+            self.inner.arc_cache()
+        }
+
+        fn associate_arc_with_data_key(&self, arc: &dyn ArcEraseDyn, key: DataKey) {
+            self.inner.associate_arc_with_data_key(arc, key)
+        }
+
+        fn fetch_data_blocking(&self, key: &DataKey) -> pagable::Result<Arc<PagableData>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("injected row reload failure"));
+            }
+            self.inner.fetch_data_blocking(key)
+        }
+
+        fn fetch_data<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 DataKey,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = pagable::Result<Arc<PagableData>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.fetch_data_blocking(key) })
+        }
+
+        fn schedule_for_paging(&self, arc: Box<dyn ArcEraseDyn>) {
+            self.inner.schedule_for_paging(arc)
+        }
+
+        fn storage_context(&self) -> &StorageContext {
+            self.inner.storage_context()
+        }
+
+        fn store_data(&self, data: PagableData) -> pagable::Result<DataKey> {
+            self.inner.store_data(data)
+        }
+
+        fn store_data_ticketed(
+            &self,
+            data: PagableData,
+        ) -> anyhow::Result<(DataKey, pagable::storage::traits::WriteTicket)> {
+            self.inner.store_data_ticketed(data)
+        }
+
+        fn commit_frontier(&self) -> pagable::storage::traits::CommitFrontier {
+            self.inner.commit_frontier()
+        }
+
+        fn discard_unwritten(&self) {
+            self.inner.discard_unwritten()
+        }
+    }
+
+    let heap = ErasingHeap::new();
+    let first = heap.alloc_simple(SimpleData {
+        flag: true,
+        count: 1,
+    });
+    let second = heap.alloc_simple(SimpleData {
+        flag: false,
+        count: 2,
+    });
+    let owner = heap.into_ref_named(TestHeapName::heap_name("purged_row"));
+    // SAFETY: both values were allocated in `owner`, which each OFV retains.
+    let (first, second) = unsafe {
+        (
+            OwnedFrozen::from_erased(owner.clone(), first),
+            OwnedFrozen::from_erased(owner, second),
+        )
+    };
+    let backing = InMemoryPagableStorage::new();
+    let first_key = ser_owned_frozen_value_into_storage(&backing, &first)?;
+    let second_key = ser_owned_frozen_value_into_storage(&backing, &second)?;
+    drop((first, second));
+    backing.handle().arc_cache().clear();
+    let storage = Arc::new(ReloadStorage {
+        inner: backing.handle(),
+        reads: AtomicUsize::new(0),
+        fail_next: AtomicBool::new(false),
+    });
+    let handle = PagableStorageHandle::new(storage.clone());
+    let first = deser_owned_frozen_from_storage(&backing, &handle, &first_key)?;
+    assert_eq!(storage.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 1);
+
+    let again = deser_owned_frozen_from_storage(&backing, &handle, &first_key)?;
+    assert_eq!(first.owner(), again.owner());
+    assert_eq!(
+        first.as_ref().value().ptr_value(),
+        again.as_ref().value().ptr_value()
+    );
+    assert_eq!(
+        storage.reads.load(Ordering::SeqCst),
+        1,
+        "ready slots need no row"
+    );
+
+    storage.fail_next.store(true, Ordering::SeqCst);
+    let error = deser_owned_frozen_from_storage(&backing, &handle, &second_key).unwrap_err();
+    assert!(format!("{error:#}").contains("injected row reload failure"));
+    assert_eq!(
+        first
+            .owner()
+            .heap_arc()
+            .collect_undrop_headers_ordered()
+            .len(),
+        1
+    );
+    let second = deser_owned_frozen_from_storage(&backing, &handle, &second_key)?;
+    assert_eq!(first.owner(), second.owner());
+    assert_eq!(
+        second
+            .as_ref()
+            .value()
+            .downcast_ref::<SimpleData>()
+            .unwrap()
+            .count,
+        2
+    );
+    assert_eq!(
+        storage.reads.load(Ordering::SeqCst),
+        3,
+        "failed reload then successful retry"
+    );
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 1);
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 0);
+    Ok(())
 }
 
 /// Two heaps sealed under one name, read back in one page-in. Each pointer
@@ -5326,6 +5571,9 @@ fn test_multi_ofv_shared_heap_incremental_partial_deser() -> crate::Result<()> {
 
     let d1_ptr_after_1 = dep_undrop_after_1[0] as *const _ as usize;
 
+    #[cfg(fbcode_build)]
+    assert!(!handle.purge_decoded_rows().is_empty());
+
     // ---- 4. Step 2: deser OFV2 from the SAME storage. ----
     let restored_ofv2 = deser_owned_frozen_from_storage(&backing, &handle, &key2)?;
     let b_data: &RefData = restored_ofv2
@@ -5386,6 +5634,8 @@ fn test_multi_ofv_shared_heap_incremental_partial_deser() -> crate::Result<()> {
     assert_eq!(b_target.count, 2);
 
     // ---- 5. Step 3: deser OFV3 — strict subset of OFV1's materialization. ----
+    #[cfg(fbcode_build)]
+    assert!(!handle.purge_decoded_rows().is_empty());
     let restored_ofv3 = deser_owned_frozen_from_storage(&backing, &handle, &key3)?;
     // OFV3's value points directly at d1 in dep_heap.
     let d3_target: &SimpleData = restored_ofv3
@@ -5958,14 +6208,14 @@ fn bench_pagable_ser_deser_by_value_type() -> crate::Result<()> {
 }
 
 // ============================================================================
-// Regression: concurrent page-in must not hash a not-yet-deserialized value.
+// Regression: a concurrent page-in must wait for a value another thread is
+// still building.
 //
 // A `SmallMapFvData` is keyed by a `GateKey` whose deserialization blocks on a
 // global gate. Thread A claims the key and blocks mid-deserialization; thread B
-// then deserializes the map, which must hash that key. Before the fix, B got the
-// not-yet-materialized (sentinel) pointer and hashing it panicked with
-// "accessing a frozen value that has not been deserialized yet". With the fix B
-// blocks until the key is materialized, then hashes the real value.
+// then deserializes the map. B must not finish before the key is built: until
+// then the key is a (sentinel) pointer, and reading it panics with "accessing a
+// frozen value that has not been deserialized yet".
 //
 // The gate makes the cross-thread collision deterministic: B is only started
 // once A has signalled it is blocked inside the key's deser, so the key is
@@ -5985,8 +6235,8 @@ struct GateChannels {
 static GATE: std::sync::Mutex<Option<GateChannels>> = std::sync::Mutex::new(None);
 
 /// A unit field whose deserialization blocks on [`GATE`] (one-shot). Embedding it
-/// in `GateKey` keeps that key's slot in-progress while another thread races to
-/// hash it.
+/// in `GateKey` keeps that key's slot in-progress while another thread pages in
+/// a map keyed by it.
 #[derive(Debug, Allocative)]
 struct GateField;
 
@@ -6049,14 +6299,13 @@ impl<'v> StarlarkValue<'v> for GateKey {
 
 /// Cross-thread regression. Thread A claims a `GateKey` and blocks inside its
 /// deserialization (via the gate), so the key's slot stays in-progress. Thread B
-/// then deserializes a `SmallMapFvData` keyed by it, which must hash that key.
-/// Pre-fix B took the not-yet-materialized (sentinel) key and panicked hashing
-/// it; with the fix B waits for the slot, then hashes the real value. The
+/// then deserializes a `SmallMapFvData` keyed by it, and has to wait for the
+/// slot: a map handed back earlier has a key that is not built yet. The
 /// `started`/`release` channels make the collision deterministic: B starts only
 /// after A is confirmed blocked, and A is released only after B has reached the
 /// key.
 #[test]
-fn test_concurrent_page_in_does_not_hash_sentinel_key() {
+fn test_concurrent_page_in_waits_for_in_progress_key() {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -6144,19 +6393,22 @@ fn test_concurrent_page_in_does_not_hash_sentinel_key() {
         .recv_timeout(Duration::from_secs(10))
         .expect("key deser never started");
 
-    // Thread B: deserialize the map, which must hash the (in-progress) key.
+    // Thread B: deserialize the map, whose key is in progress on thread A.
     let h_b = deser_one(map_data, handle.clone(), storage.clone());
 
-    // Give B time to reach the key — pre-fix it hashes the sentinel and panics
-    // here; post-fix it blocks on the slot — then release A so the key
-    // materializes (waking a post-fix waiter).
+    // Give B time to reach the key, where it has to wait for the slot. Then
+    // release A so the key materializes, which wakes B.
     std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !h_b.is_finished(),
+        "the map was paged in while its key was still being built"
+    );
     release_tx.send(()).ok();
 
     h_a.join().expect("thread A panicked").unwrap();
     match h_b.join() {
         Ok(r) => r.unwrap_or_else(|e| panic!("map deser failed: {e:#}")),
-        // Pre-fix: B panicked hashing the sentinel key — re-raise so the test fails.
+        // B read the key before it was built: re-raise so the test fails.
         Err(panic) => std::panic::resume_unwind(panic),
     }
 
@@ -6360,6 +6612,9 @@ def use_list_method():
 def use_native():
     return len([10, 20, 30, 40])
 
+def use_type_object(xs):
+    return list(xs)
+
 def use_loop(n):
     total = 0
     for i in range(n):
@@ -6436,6 +6691,16 @@ def many_locals():
             "use_string_method()"
         );
 
+        // BcNativeFunction: a type object, which is called as its type's constructor. It is in
+        // the heap of the globals, which is paged out with the module.
+        let pair = eval.heap().alloc((1, 2)).to_value();
+        assert_eq!(
+            eval.eval_function(get_fn("use_type_object")?, &[pair], &[])?
+                .to_string(),
+            "[1, 2]",
+            "use_type_object((1, 2))"
+        );
+
         // Remaining zero-arg fns, compared via Display.
         for (name, expected) in [
             ("call_named", "42"),             // BcCallArgsFull: named args
@@ -6449,6 +6714,363 @@ def many_locals():
             assert_eq!(got.to_string(), expected, "calling restored `{name}`");
         }
 
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+pagable::static_str!(TEST_TYPE_OBJECT_HEAP_NAME = "test_type_object");
+
+/// Pages out the heap of a `Globals` that `set` sets a type's symbol in, drops it, and reads
+/// the type object called `name` back. It is a type object that is equal to the one of other
+/// globals and is not that object.
+fn round_trip_type_object<R>(
+    set: fn(&mut GlobalsBuilder),
+    name: &str,
+    then: impl for<'v> FnOnce(Value<'v>, &mut crate::eval::Evaluator<'v, '_, '_>) -> crate::Result<R>,
+) -> crate::Result<R> {
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+
+    let globals = GlobalsBuilder::new()
+        .with(set)
+        .build_named(GlobalFrozenHeapName {
+            name: TEST_TYPE_OBJECT_HEAP_NAME,
+        });
+    let object = globals.get_owned(name).unwrap();
+    drop(globals);
+    let restored = round_trip_owned_pagable_ser_de_impl(object)?;
+    let other = GlobalsBuilder::new()
+        .with(set)
+        .build()
+        .get_owned(name)
+        .unwrap();
+
+    Module::with_temp_heap(|module| -> crate::Result<R> {
+        let mut eval = Evaluator::new(&module);
+        let heap = eval.heap();
+        let restored = restored.as_ref().add_to_heap(heap);
+        let other = other.as_ref().add_to_heap(heap);
+
+        assert_eq!(restored.get_type(), "type");
+        assert!(!restored.ptr_eq(other));
+        assert!(restored.equals(other)?);
+        assert_eq!(restored.get_hash()?, other.get_hash()?);
+        then(restored, &mut eval)
+    })
+}
+
+/// The type object of a type with a constructor is paged as its type: the one that is read
+/// back is the type and is called as its constructor.
+#[test]
+fn test_type_object_round_trip() -> crate::Result<()> {
+    round_trip_type_object(register_list, "list", |list, eval| {
+        assert_eq!(list.to_string(), "list");
+        let items = eval.heap().alloc((1, 2)).to_value();
+        assert_eq!(
+            eval.eval_function(list, &[items], &[])?.to_string(),
+            "[1, 2]"
+        );
+        Ok(())
+    })
+}
+
+/// The type object of a type without a constructor is paged as its type.
+#[test]
+fn test_type_object_without_constructor_round_trip() -> crate::Result<()> {
+    round_trip_type_object(
+        |globals| globals.type_symbol_as::<SimpleData>("Simple"),
+        "Simple",
+        |simple, _eval| {
+            assert_eq!(simple.to_string(), "SimpleData");
+            Ok(())
+        },
+    )
+}
+
+/// What a value of the predicate type of the paging tests is used through.
+trait PagableTestMarkedLike<'v> {}
+
+crate::starlark_predicate_type! {
+    /// A predicate type for the paging tests.
+    PagableTestMarked<'v>;
+    name "PagableTestMarked";
+    get &'v dyn PagableTestMarkedLike<'v>;
+}
+
+crate::starlark_recursive_type! {
+    /// A recursive type for the paging tests.
+    PagableTestNested<'v>;
+    name "PagableTestNested";
+    is either::Either<bool, crate::values::list::StarlarkList<'v, PagableTestNested>>;
+}
+
+/// The type object of a predicate type and of a recursive type is paged as the type.
+#[test]
+fn test_type_object_of_a_declared_type_round_trip() -> crate::Result<()> {
+    round_trip_type_object(
+        |globals| globals.type_symbol::<PagableTestMarked>(),
+        "PagableTestMarked",
+        |marked, _eval| {
+            assert_eq!(marked.to_string(), "PagableTestMarked");
+            Ok(())
+        },
+    )?;
+    round_trip_type_object(
+        |globals| globals.type_symbol::<PagableTestNested>(),
+        "PagableTestNested",
+        |nested, _eval| {
+            assert_eq!(nested.to_string(), "PagableTestNested");
+            Ok(())
+        },
+    )
+}
+
+pagable::static_str!(TEST_BOUND_METHOD_HEAP_NAME = "test_bound_method");
+
+/// Bound methods in the globals of a module are paged out and back, and called.
+#[test]
+fn test_bound_method_round_trip_via_module() -> crate::Result<()> {
+    use crate::environment::LibraryExtension;
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+    use crate::syntax::AstModule;
+    use crate::syntax::Dialect;
+
+    let code = r#"
+xs = [3, 1, 2]
+# Bound to a value in the module's heap.
+index = xs.index
+# Bound to a static: a string of one character is one.
+join = ",".join
+# Bound to a static that is not a string: a compiled type.
+matches = eval_type(int).matches
+# Held by the value it is bound to.
+cycle = []
+cycle.append(cycle.index)
+"#;
+
+    let ast = AstModule::parse(
+        "test_bound_method.star",
+        code.to_owned(),
+        &Dialect::Extended,
+    )?;
+    let globals = GlobalsBuilder::extended_by(&[LibraryExtension::Typing]).build_named(
+        GlobalFrozenHeapName {
+            name: TEST_BOUND_METHOD_HEAP_NAME,
+        },
+    );
+    let frozen_module = Module::with_temp_heap(|module| {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).unwrap();
+        }
+        module.freeze_named(TestHeapName::heap_name("test_bound_method_round_trip"))
+    })?;
+
+    let restored = page_out_in_module(&frozen_module)?;
+
+    Module::with_temp_heap(|call_module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&call_module);
+        let heap = eval.heap();
+
+        let get = |name: &str| {
+            let value = restored.get(name)?;
+            crate::Result::Ok(
+                call_module
+                    .frozen_heap(|fh, edge| edge.rebrand(value.as_ref().add_to_frozen_heap(fh))),
+            )
+        };
+
+        let one = heap.alloc(1i32).to_value();
+        assert_eq!(
+            eval.eval_function(get("index")?, &[one], &[])?.unpack_i32(),
+            Some(1),
+            "xs.index(1)"
+        );
+
+        let parts = heap.alloc(AllocList(["a", "b"])).to_value();
+        assert_eq!(
+            eval.eval_function(get("join")?, &[parts], &[])?
+                .unpack_str(),
+            Some("a,b"),
+            "\",\".join([\"a\", \"b\"])"
+        );
+
+        assert_eq!(
+            eval.eval_function(get("matches")?, &[one], &[])?
+                .unpack_bool(),
+            Some(true),
+            "eval_type(int).matches(1)"
+        );
+
+        let cycle = get("cycle")?;
+        let held = cycle.at(heap.alloc(0i32).to_value(), heap)?;
+        assert_eq!(
+            eval.eval_function(held, &[held], &[])?.unpack_i32(),
+            Some(0),
+            "cycle[0](cycle[0])"
+        );
+
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+/// A type that nothing names to the typechecker: its block says another type for it. A bound
+/// method of it is paged all the same, as its type and the name of the method, because the
+/// vtable of a value names the type.
+#[derive(
+    Debug,
+    Display,
+    Allocative,
+    ProvidesStaticType,
+    NoSerialize,
+    StarlarkPagable
+)]
+#[display("Untyped")]
+struct Untyped;
+
+#[starlark_value(type = "Untyped")]
+impl<'v> StarlarkValue<'v> for Untyped {
+    fn starlark_type_repr() -> Ty {
+        Ty::any()
+    }
+
+    #[starlark(method)]
+    fn seven(this: &Self) -> starlark::Result<i32> {
+        let Untyped = this;
+        Ok(7)
+    }
+}
+
+#[starlark_module]
+fn untyped_globals(globals: &mut GlobalsBuilder) {
+    fn untyped() -> starlark::Result<Untyped> {
+        Ok(Untyped)
+    }
+}
+
+pagable::static_str!(TEST_UNTYPED_BOUND_METHOD_HEAP_NAME = "test_untyped_bound_method");
+
+#[test]
+fn test_bound_method_of_type_without_typing_round_trip() -> crate::Result<()> {
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+    use crate::syntax::AstModule;
+    use crate::syntax::Dialect;
+
+    let ast = AstModule::parse(
+        "test_untyped_bound_method.star",
+        "seven = untyped().seven".to_owned(),
+        &Dialect::Extended,
+    )?;
+    let globals = GlobalsBuilder::standard()
+        .with(untyped_globals)
+        .build_named(GlobalFrozenHeapName {
+            name: TEST_UNTYPED_BOUND_METHOD_HEAP_NAME,
+        });
+    let frozen_module = Module::with_temp_heap(|module| {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).unwrap();
+        }
+        module.freeze_named(TestHeapName::heap_name("test_untyped_bound_method"))
+    })?;
+
+    let restored = page_out_in_module(&frozen_module)?;
+
+    Module::with_temp_heap(|call_module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&call_module);
+        let seven = restored.get("seven")?;
+        let seven =
+            call_module.frozen_heap(|fh, edge| edge.rebrand(seven.as_ref().add_to_frozen_heap(fh)));
+        assert_eq!(eval.eval_function(seven, &[], &[])?.unpack_i32(), Some(7));
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+pagable::static_str!(TEST_USER_TYPE_CHECK_HEAP_NAME = "test_user_type_check");
+
+/// The run-time check of a record type and of an enum type, in a function's signature, is
+/// paged out and back: it still takes a value of the type and still refuses another.
+#[test]
+fn test_check_of_user_defined_type_round_trip_via_module() -> crate::Result<()> {
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+    use crate::syntax::AstModule;
+    use crate::syntax::Dialect;
+
+    let code = r#"
+Rec = record(a = int)
+Other = record(a = int)
+Color = enum("red", "green")
+
+def takes_record(r: Rec):
+    return r.a
+
+def takes_enum(c: Color):
+    return c.index
+
+rec = Rec(a = 7)
+other = Other(a = 8)
+green = Color("green")
+"#;
+
+    let ast = AstModule::parse(
+        "test_user_type_check.star",
+        code.to_owned(),
+        &Dialect::Extended,
+    )?;
+    let globals = GlobalsBuilder::extended().build_named(GlobalFrozenHeapName {
+        name: TEST_USER_TYPE_CHECK_HEAP_NAME,
+    });
+    let frozen_module = Module::with_temp_heap(|module| {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).unwrap();
+        }
+        module.freeze_named(TestHeapName::heap_name("test_user_type_check"))
+    })?;
+
+    let restored = page_out_in_module(&frozen_module)?;
+
+    Module::with_temp_heap(|call_module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&call_module);
+        let get = |name: &str| {
+            let value = restored.get(name)?;
+            crate::Result::Ok(
+                call_module
+                    .frozen_heap(|fh, edge| edge.rebrand(value.as_ref().add_to_frozen_heap(fh))),
+            )
+        };
+
+        let takes_record = get("takes_record")?;
+        let takes_enum = get("takes_enum")?;
+        assert_eq!(
+            eval.eval_function(takes_record, &[get("rec")?], &[])?
+                .unpack_i32(),
+            Some(7)
+        );
+        assert_eq!(
+            eval.eval_function(takes_enum, &[get("green")?], &[])?
+                .unpack_i32(),
+            Some(1)
+        );
+        // A record of another record type with the same fields, and a value of another type.
+        assert!(
+            eval.eval_function(takes_record, &[get("other")?], &[])
+                .is_err()
+        );
+        assert!(
+            eval.eval_function(takes_record, &[get("green")?], &[])
+                .is_err()
+        );
+        assert!(eval.eval_function(takes_enum, &[get("rec")?], &[]).is_err());
         Ok(())
     })?;
 

@@ -63,23 +63,24 @@ load(
     "@prelude//linking:link_info.bzl",
     "Archive",
     "ArchiveLinkable",
-    "LibOutputStyle",  # @unused Used as a type
+    "LibOutputStyle",
     "LinkArgs",
     "LinkInfo",
     "LinkInfos",  # @unused Used as a type
     "LinkStrategy",
     "LinkedObject",  # @unused Used as a type
     "create_merged_link_info",
+    "get_lib_output_style",
     "get_link_args_for_strategy",
     "set_link_info_link_whole",
+    "unpack_external_debug_info",
 )
-load("@prelude//linking:lto.bzl", "LtoMode")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "merge_shared_libraries",
 )
 load("@prelude//linking:strip.bzl", "strip_debug_info")
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:types.bzl", "Linkage", "LtoMode")
 load("@prelude//os_lookup:defs.bzl", "OsLookup")
 load("@prelude//rust/tools:attrs.bzl", "RustInternalToolsInfo")
 load("@prelude//utils:argfile.bzl", "at_argfile")
@@ -195,10 +196,9 @@ def generate_rustdoc(
     )
 
     subdir = common_args.subdir + ("-rustdoc-json" if json else "-rustdoc")
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    output = ctx.actions.declare_output(subdir, has_content_based_path = use_cbp)
+    output = ctx.actions.declare_output(subdir, has_content_based_path = True)
 
-    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustdoc_env | ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustdoc_env | attr_compile_env(ctx))
     plain_env["RUSTDOC_BUCK_TARGET"] = cmd_args(str(ctx.label.raw_target()))
 
     # The toolchain's `rustdoc_flags` may rely on unstable functionality, e.g.
@@ -238,7 +238,7 @@ def generate_rustdoc(
             exe = compile_ctx.internal_tools_info.rustc_action,
             args = cmd_args(rustdoc_common, toolchain_info.rustdoc, "--rustc-action-separator", rustdoc_args, hidden = toolchain_info.rustdoc),
             argfile_name = "{}.args".format(subdir),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
     else:
         arch_commands = {}
@@ -260,7 +260,7 @@ def generate_rustdoc(
                     name = "{}-{}.args".format(subdir, arch),
                     args = args,
                     allow_args = True,
-                    has_content_based_path = use_cbp,
+                    has_content_based_path = True,
                 ),
             )
         rustdoc_cmd = rust_arch_action(
@@ -307,10 +307,9 @@ def generate_rustdoc_coverage(
     )
 
     file = common_args.subdir + "-rustdoc-coverage"
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    output = ctx.actions.declare_output(file, has_content_based_path = use_cbp)
+    output = ctx.actions.declare_output(file, has_content_based_path = True)
 
-    plain_env, path_env = process_env(compile_ctx, ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, attr_compile_env(ctx))
     plain_env["RUSTDOC_BUCK_TARGET"] = cmd_args(str(ctx.label.raw_target()))
 
     if toolchain_info.rust_target_path != None:
@@ -338,7 +337,7 @@ def generate_rustdoc_coverage(
             exe = compile_ctx.internal_tools_info.rustc_action,
             args = cmd_args(rustdoc_common, toolchain_info.rustdoc, "--rustc-action-separator", rustdoc_args),
             argfile_name = "{}.args".format(file),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
     else:
         arch_commands = {}
@@ -355,9 +354,7 @@ def generate_rustdoc_coverage(
             )
             arch_commands[arch] = RustArchCommand(
                 wrapper = compile_ctx.internal_tools_info.rustc_action,
-                wrapper_argfile = at_argfile(
-                    actions = ctx.actions, name = "{}-{}.args".format(file, arch), args = args, allow_args = True, has_content_based_path = use_cbp
-                ),
+                wrapper_argfile = at_argfile(actions = ctx.actions, name = "{}-{}.args".format(file, arch), args = args, allow_args = True, has_content_based_path = True),
             )
         rustdoc_cmd = rust_arch_action(actions = ctx.actions, path = "{}-arch-action".format(file), arch_commands = arch_commands)
 
@@ -446,41 +443,49 @@ def generate_rustdoc_test(
         profile_mode = None,
     )
 
+    links = [
+        LinkArgs(flags = executable_args.extra_link_args),
+        get_link_args_for_strategy(
+            ctx.actions,
+            ctx.label,
+            compile_ctx.cxx_toolchain_info.linker_info,
+            # Since we pass the rlib in and treat it as a dependency to the rustdoc test harness,
+            # we need to ensure that the rlib's link info is added to the linker, otherwise we may
+            # end up with missing symbols that are defined within the crate.
+            [
+                create_merged_link_info(
+                    ctx,
+                    compile_ctx.cxx_toolchain_info.pic_behavior,
+                    link_infos,
+                    deps = doc_crate_deps.merged_link_infos,
+                    preferred_linkage = Linkage("static"),
+                )
+            ]
+            + doc_crate_deps.merged_link_infos,
+            params.dep_link_strategy,
+            prefer_stripped = False,
+            transformation_spec_context = None,
+        ),
+    ]
     link_args_output = make_link_args(
         ctx,
         ctx.actions,
         compile_ctx.cxx_toolchain_info,
-        [
-            LinkArgs(flags = executable_args.extra_link_args),
-            get_link_args_for_strategy(
-                ctx.actions,
-                ctx.label,
-                compile_ctx.cxx_toolchain_info.linker_info,
-                # Since we pass the rlib in and treat it as a dependency to the rustdoc test harness,
-                # we need to ensure that the rlib's link info is added to the linker, otherwise we may
-                # end up with missing symbols that are defined within the crate.
-                [
-                    create_merged_link_info(
-                        ctx,
-                        compile_ctx.cxx_toolchain_info.pic_behavior,
-                        link_infos,
-                        deps = doc_crate_deps.merged_link_infos,
-                        preferred_linkage = Linkage("static"),
-                    )
-                ]
-                + doc_crate_deps.merged_link_infos,
-                params.dep_link_strategy,
-                prefer_stripped = False,
-                transformation_spec_context = None,
-            ),
-        ],
+        links,
     )
 
     link_args_output.link_args.add(ctx.attrs.doc_linker_flags or [])
 
+    separate_debug_info_args = _rewrite_dwo_paths_args(
+        ctx,
+        compile_ctx,
+        "{}/__{}_dwo_paths.txt".format(common_args.subdir, common_args.tempfile),
+        project_artifacts(ctx.actions, [unpack_external_debug_info(ctx.actions, link) for link in links]),
+    )
+
     linker_argsfile, _ = ctx.actions.write(
         "{}/__{}_linker_args.txt".format(common_args.subdir, common_args.tempfile),
-        link_args_output.link_args,
+        cmd_args(link_args_output.link_args, separate_debug_info_args),
         allow_args = True,
         has_content_based_path = False,
     )
@@ -490,7 +495,7 @@ def generate_rustdoc_test(
     else:
         runtool = ["--test-runtool=/usr/bin/env"]
 
-    plain_env, path_env = process_env(compile_ctx, ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, attr_compile_env(ctx))
     doc_plain_env, doc_path_env = process_env(compile_ctx, ctx.attrs.doc_env)
     for k, v in doc_plain_env.items():
         path_env.pop(k, None)
@@ -539,10 +544,10 @@ def generate_rustdoc_test(
         ),
         hidden = [
             link_args_output.hidden,
+            separate_debug_info_args,
             executable_args.runtime_files,
         ],
     )
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
     if compile_ctx.arch_toolchain_info == None:
         return _long_command(
             ctx = ctx,
@@ -555,7 +560,7 @@ def generate_rustdoc_test(
                 rustdoc_args,
             ),
             argfile_name = "{}.args".format(common_args.subdir),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
 
     arch_commands = {}
@@ -578,7 +583,7 @@ def generate_rustdoc_test(
                 name = "{}-doctest-{}.args".format(common_args.subdir, arch),
                 args = args,
                 allow_args = True,
-                has_content_based_path = use_cbp,
+                has_content_based_path = True,
             ),
         )
     return rust_arch_action(
@@ -685,7 +690,7 @@ def miri_command(
 
     # Compile-time env processed like normal rustc actions, so `env!` matches.
     # The wrapper sets it on the driver process, absolutizing paths.
-    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustc_env | ctx.attrs.env | cargo_bin_exe_compile_env(ctx))
+    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustc_env | attr_compile_env(ctx))
     if toolchain_info.nightly_features and "RUSTC_BOOTSTRAP" not in plain_env:
         plain_env["RUSTC_BOOTSTRAP"] = cmd_args("1")
     if toolchain_info.rust_target_path != None:
@@ -754,7 +759,7 @@ def miri_command(
         exe = internal_tools_info.rustc_action,
         args = miri_cmd,
         argfile_name = "{}.args".format(common_args.subdir),
-        has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+        has_content_based_path = True,
     )
 
     # The boundary stays outside the response file (`_long_command` always
@@ -832,8 +837,7 @@ def rust_compile(
         if predeclared_output != None:
             fail("extraction produces no linked output; the caller owns the linked artifact and must produce it via `rust_link_binary`")
 
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    emit_cbp = use_cbp if predeclared_output == None else predeclared_output_has_content_based_path
+    emit_cbp = predeclared_output == None or predeclared_output_has_content_based_path
 
     rustc_cmd = cmd_args(
         # Lints go first to allow other args to override them.
@@ -927,7 +931,7 @@ def rust_compile(
             clippy_conf_dir = ctx.actions.symlinked_dir(
                 common_args.subdir + "-clippy-configuration",
                 {"clippy.toml": clippy_toml},
-                has_content_based_path = use_cbp,
+                has_content_based_path = True,
             )
             emit_op.env["CLIPPY_CONF_DIR"] = clippy_conf_dir
 
@@ -1003,33 +1007,16 @@ def rust_compile(
             external_debug_infos = project_artifacts(ctx.actions, inherited_debug_info)
             dwp_inputs.extend(external_debug_infos)
 
-            # Pass to the link wrapper the paths to the .dwo/.o files to rewrite, if we are
-            # using split debug with content-based paths.
-            if (
-                compile_ctx.cxx_toolchain_info.cxx_compiler_info.supports_content_based_paths
-                and
-                # Darwin does not embed paths in object files themselves, but rather
-                # the linker writes those paths based on the location of object files passed
-                # to the link.
-                compile_ctx.cxx_toolchain_info.linker_info.type != LinkerType("darwin")
-            ):
-                # Note: Unlike in C++, Rust does binary linking and object code generation in the same
-                # action. As a result, the .dwo files generated by that action are missing from the
-                # inputs here and so do not participate in the re-writing. Right now that doesn't matter
-                # anyway because Rust doesn't have content addressed artifacts. In the future that may
-                # be a source of bugs though.
-                separate_debug_info_path_file, _ = ctx.actions.write(
-                    "{}/__{}_dwo_paths.txt".format(subdir, tempfile),
-                    external_debug_infos,
-                    allow_args = True,
-                    has_content_based_path = False,
-                )
-                separate_debug_info_args = cmd_args(
-                    "--rewrite-content-based-dwo-paths",
-                    separate_debug_info_path_file,
-                    "--content-based-dwo-suffix",
-                    ".dwo" if split_debug_mode == SplitDebugMode("split") else ".o",
-                )
+            # Note: Unlike in C++, Rust does binary linking and object code generation in the same
+            # action. As a result, the .dwo files generated by that action are missing from the
+            # inputs here and so do not participate in the re-writing. That is why their
+            # directory is not content-based (see `_out_dir_has_content_based_path`).
+            separate_debug_info_args = _rewrite_dwo_paths_args(
+                ctx,
+                compile_ctx,
+                "{}/__{}_dwo_paths.txt".format(subdir, tempfile),
+                external_debug_infos,
+            )
 
         linker_argsfile, _ = ctx.actions.write(
             "{}/__{}_linker_args.txt".format(subdir, tempfile),
@@ -1129,7 +1116,7 @@ def rust_compile(
                 ),
                 filtered_output,
                 compile_ctx.cxx_toolchain_info,
-                has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+                has_content_based_path = True,
             )
         else:
             stripped_output = None
@@ -1179,18 +1166,13 @@ def rust_compile(
 # -Ldependency=<dir> for all dependencies, direct and transitive
 # For native dependencies, we use -Clink-arg=@argsfile
 #
-# Second element of returned tuple is an @argsfile containing the -Ldependency=<dir> flags.
-# It is separate from the first element because some commands (e.g., rustc) do NOT support nested @argsfiles.
-#
-# Third element of returned tuple is a mapping from crate names back to target
+# Second element of returned tuple is a mapping from crate names back to target
 # label, needed for applying autofixes for rustc's unused_crate_dependencies
 # lint by tracing Rust crate names in the compiler diagnostic back to which
 # dependency entry in the BUCK file needs to be removed.
 #
 # The `compile_ctx` may be omitted if there are no dependencies with dynamic
 # crate names.
-#
-# cwd: Optional directory the @argsfiles contents will be relative to (e.g., relative -Ldependency paths for rustc).
 def dependency_args(
     ctx: AnalysisContext,
     internal_tools_info: RustInternalToolsInfo,
@@ -1200,13 +1182,13 @@ def dependency_args(
     subdir: str,
     dep_link_strategy: LinkStrategy,
     dep_metadata_kind: MetadataKind,
+    has_content_based_path: bool,
     arch: str | None = None,
-    cwd: Artifact | None = None,
     # Whether the dependencies' sources are inputs along with their artifacts. Compiles need
     # that (https://github.com/rust-lang/rust/issues/153898). Without it, every artifact is
     # an input of its own, which only suits a small graph.
     sources: bool = True,
-) -> (cmd_args, cmd_args, list[(CrateName, Label)]):
+) -> (cmd_args, list[(CrateName, Label)]):
     projection = crate_artifacts_projection(toolchain_info, dep_link_strategy, dep_metadata_kind)
     if sources:
         args = cmd_args(hidden = crate_deps.graph.project_as_args(projection.args))
@@ -1298,19 +1280,21 @@ def dependency_args(
             proc_macros.append(RustArtifact(artifact = arch_info.arch_variants[arch].dylib, crate = arch_info.crate))
 
     prefix = "{}-{}-deps{}".format(subdir, arch, dep_metadata_kind.value)
-    argsfile = symlinked_dirs(
-        ctx,
-        internal_tools_info,
-        transitive_dependency_dirs,
-        prefix,
-        crate_deps.graph,
-        projection,
-        proc_macros,
-        arch,
-        cwd,
+    args.add(
+        symlinked_dirs(
+            ctx,
+            internal_tools_info,
+            transitive_dependency_dirs,
+            prefix,
+            crate_deps.graph,
+            projection,
+            proc_macros,
+            arch,
+            has_content_based_path,
+        )
     )
 
-    return (args, argsfile, crate_targets)
+    return (args, crate_targets)
 
 def symlinked_dirs(
     ctx: AnalysisContext,
@@ -1323,11 +1307,11 @@ def symlinked_dirs(
     projection: CrateArtifactsProjection,
     proc_macros: list[RustArtifact],
     arch: str | None,
-    cwd: Artifact | None,
+    has_content_based_path: bool,
 ) -> cmd_args:
     name = "{}-symlinked_dirs".format(prefix)
 
-    transitive_dependency_dir = ctx.actions.declare_output(name, dir = True, has_content_based_path = False)
+    transitive_dependency_dir = ctx.actions.declare_output(name, dir = True, has_content_based_path = has_content_based_path)
 
     # Pass the list of rlibs to transitive_dependency_symlinks.py through a file
     # because there can be a lot of them. This avoids running out of command
@@ -1339,13 +1323,14 @@ def symlinked_dirs(
             "proc_macros": [(proc_macro.artifact, proc_macro.crate.dynamic) for proc_macro in proc_macros],
         },
         pretty = True,
-        has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+        has_content_based_path = has_content_based_path,
     )
 
     arguments = [
         internal_tools_info.transitive_dependency_symlinks_tool,
         cmd_args(ctx.label.name, format = "--name={}"),
         cmd_args(transitive_dependency_dir.as_output(), format = "--out-dir={}"),
+        "--flat",
         cmd_args(
             artifacts_json,
             format = "--artifacts={}",
@@ -1359,15 +1344,6 @@ def symlinked_dirs(
         ),
     ]
 
-    if cwd:
-        arguments.append(
-            cmd_args(
-                transitive_dependency_dir.as_output(),
-                format = "--out-dir-relative-to-cwd={}",
-                relative_to = cwd,
-            )
-        )
-
     ctx.actions.run(
         arguments,
         category = "deps",
@@ -1377,9 +1353,8 @@ def symlinked_dirs(
     transitive_dependency_dirs.add(transitive_dependency_dir)
 
     return cmd_args(
-        # Reference the directory Artifact (not the dirs file), so all of its children are included.
         transitive_dependency_dir,
-        format = "@{}/dirs",
+        format = "-Ldependency={}",
         hidden = [proc_macro.artifact for proc_macro in proc_macros],
     )
 
@@ -1428,7 +1403,7 @@ def _check_restricted_rustc_flags(flags: list[str | ResolvedStringWithMacros | A
                         + "If you have a legitimate need, set `uses_restricted_rustc_flags = True` on your target.",
                     )
 
-def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact], i: int) -> str | None:
+def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact | cmd_args], i: int) -> str | None:
     flag = str(flags[i]).strip('"')
     if flag in ("-C", "--codegen"):
         return str(flags[i + 1]).strip('"') if i + 1 < len(flags) else None
@@ -1438,7 +1413,9 @@ def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact], i: i
         return flag.removeprefix("-C")
     return None
 
-def _rustc_flags(flags: list[str | ResolvedStringWithMacros | Artifact], toolchain_info: RustToolchainInfo) -> list[str | ResolvedStringWithMacros | Artifact]:
+def _rustc_flags(
+    flags: list[str | ResolvedStringWithMacros | Artifact | cmd_args], toolchain_info: RustToolchainInfo
+) -> list[str | ResolvedStringWithMacros | Artifact | cmd_args]:
     # Rustc's "-g" flag is documented as being exactly equivalent to
     # "-Cdebuginfo=2". Rustdoc supports the latter, it just doesn't have the
     # "-g" shorthand for it.
@@ -1635,7 +1612,7 @@ def _compute_common_args(
     if cached_dependency_args == None:
         arch_args = None
         if compile_ctx.arch_toolchain_info == None:
-            dep_args, dep_argsfiles, crate_map = dependency_args(
+            dep_args, crate_map = dependency_args(
                 ctx = ctx,
                 internal_tools_info = compile_ctx.internal_tools_info,
                 transitive_dependency_dirs = compile_ctx.transitive_dependency_dirs,
@@ -1644,9 +1621,9 @@ def _compute_common_args(
                 subdir = subdir,
                 dep_link_strategy = params.dep_link_strategy,
                 dep_metadata_kind = dep_metadata_kind,
+                has_content_based_path = True,
             )
             dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
-            dep_args.add(dep_argsfiles)
             if crate_type == CrateType("proc-macro"):
                 dep_args.add("--extern=proc_macro")
         else:
@@ -1654,7 +1631,7 @@ def _compute_common_args(
             arch_args = {}
             crate_map = None
             for arch in compile_ctx.arch_toolchain_info.arch_variants:
-                arch_dep_args, arch_dep_argsfiles, arch_crate_map = dependency_args(
+                arch_dep_args, arch_crate_map = dependency_args(
                     ctx = ctx,
                     internal_tools_info = compile_ctx.internal_tools_info,
                     transitive_dependency_dirs = compile_ctx.transitive_dependency_dirs,
@@ -1663,9 +1640,10 @@ def _compute_common_args(
                     subdir = subdir,
                     dep_link_strategy = params.dep_link_strategy,
                     dep_metadata_kind = dep_metadata_kind,
+                    has_content_based_path = True,
                     arch = arch,
                 )
-                arch_dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs), arch_dep_argsfiles)
+                arch_dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
                 if crate_type == CrateType("proc-macro"):
                     arch_dep_args.add("--extern=proc_macro")
                 if crate_map != None and crate_map != arch_crate_map:
@@ -2000,6 +1978,77 @@ EmitOperation = record(
     profile_out = field(Artifact | None),
 )
 
+# Arguments for the link wrapper: the `.dwo` files, and the directories of them, that are linked
+# in, so that it rewrites the placeholder paths of the content-based ones in its output.
+def _rewrite_dwo_paths_args(
+    ctx: AnalysisContext,
+    compile_ctx: CompileContext,
+    paths_file_name: str,
+    external_debug_infos: list[TransitiveSetArgsProjection],
+) -> cmd_args:
+    cxx_toolchain_info = compile_ctx.cxx_toolchain_info
+    split_debug_mode = cxx_toolchain_info.split_debug_mode or SplitDebugMode("none")
+    if (
+        split_debug_mode == SplitDebugMode("none")
+        or not cxx_toolchain_info.cxx_compiler_info.supports_content_based_paths
+        or
+        # Darwin does not embed paths in object files themselves, but rather
+        # the linker writes those paths based on the location of object files passed
+        # to the link.
+        cxx_toolchain_info.linker_info.type == LinkerType("darwin")
+    ):
+        return cmd_args()
+
+    paths_file, _ = ctx.actions.write(
+        paths_file_name,
+        external_debug_infos,
+        allow_args = True,
+        has_content_based_path = False,
+    )
+    return cmd_args(
+        "--rewrite-content-based-dwo-paths",
+        paths_file,
+        "--content-based-dwo-suffix",
+        ".dwo" if split_debug_mode == SplitDebugMode("split") else ".o",
+    )
+
+# Whether the `--out-dir` of a compile has a content-based path.
+#
+# Under split DWARF, rustc writes the crate's `.dwo` files there and records the path of each in
+# the object it belongs to. For a content-based directory that path is a placeholder, which is
+# only right once a link has rewritten it (`--rewrite-content-based-dwo-paths`). The C++ rules
+# link that way, and the objects of `Emit("rlib")` are only linked by them when
+# `advanced_unstable_linking` is on. The objects of `Emit("link")` are never rewritten: rustc
+# links them in the action that compiles them, or copies them into a `staticlib`.
+def _out_dir_has_content_based_path(
+    ctx: AnalysisContext,
+    compile_ctx: CompileContext,
+    emit: Emit,
+    incremental_enabled: bool,
+) -> bool:
+    if incremental_enabled:
+        return False
+
+    cxx_toolchain_info = compile_ctx.cxx_toolchain_info
+    if (cxx_toolchain_info.split_debug_mode or SplitDebugMode("none")) == SplitDebugMode("none"):
+        return True
+    if emit == Emit("link"):
+        return False
+    if emit != Emit("rlib"):
+        # Nothing that is linked.
+        return True
+    if ctx.attrs.metadata_disambiguator or "/" in ctx.label.name:
+        # A link knows the directory by the path that it was written to. That is one path for
+        # the two crates that a target with a disambiguator is, and a name with a `/` in it
+        # does not give a path that is the target's own.
+        return False
+
+    # Darwin has no `.dwo` files: the debug info stays in the objects, and a link records the
+    # paths that it is given them at.
+    return cxx_toolchain_info.linker_info.type == LinkerType("darwin") or (
+        compile_ctx.toolchain_info.advanced_unstable_linking and cxx_toolchain_info.cxx_compiler_info.supports_content_based_paths
+    )
+
 # Take a desired output and work out how to convince rustc to generate it
 def _rustc_emit(
     ctx: AnalysisContext,
@@ -2018,12 +2067,11 @@ def _rustc_emit(
     emit_env = {}
     extra_out = None
     profile_out = None
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
 
     # When a predeclared_output is used (e.g. from rust_binary), all related
     # outputs must match its content-based path setting (False) so that
     # side-effect outputs like PDB are consistent with the binary.
-    emit_cbp = use_cbp if predeclared_output == None else False
+    emit_cbp = predeclared_output == None
 
     if predeclared_output:
         emit_output = predeclared_output
@@ -2100,7 +2148,11 @@ def _rustc_emit(
         # Strip file extension from directory name.
         base, _ext = paths.split_extension(output_filename(compile_ctx, simple_crate, emit, params))
         extra_dir = subdir + "/extras/" + base
-        extra_out = ctx.actions.declare_output(extra_dir, dir = True, has_content_based_path = False)
+        extra_out = ctx.actions.declare_output(
+            extra_dir,
+            dir = True,
+            has_content_based_path = _out_dir_has_content_based_path(ctx, compile_ctx, emit, incremental_enabled),
+        )
         emit_args.add(cmd_args(extra_out.as_output(), format = "--out-dir={}"))
 
         if incremental_enabled:
@@ -2227,9 +2279,8 @@ def _rustc_invoke(
 
     # Save diagnostic outputs
     diag = "clippy" if is_clippy else "diag"
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    diag_json = ctx.actions.declare_output("{}-{}.json".format(prefix, diag), has_content_based_path = use_cbp)
-    diag_txt = ctx.actions.declare_output("{}-{}.txt".format(prefix, diag), has_content_based_path = use_cbp)
+    diag_json = ctx.actions.declare_output("{}-{}.json".format(prefix, diag), has_content_based_path = True)
+    diag_txt = ctx.actions.declare_output("{}-{}.txt".format(prefix, diag), has_content_based_path = True)
 
     compile_cmd = cmd_args(
         cmd_args(diag_json.as_output(), format = "--diag-json={}"),
@@ -2250,7 +2301,7 @@ def _rustc_invoke(
     build_status = None
     if infallible_diagnostics:
         # Build status for fail filter
-        build_status = ctx.actions.declare_output("{}_build_status-{}.json".format(prefix, diag), has_content_based_path = use_cbp)
+        build_status = ctx.actions.declare_output("{}_build_status-{}.json".format(prefix, diag), has_content_based_path = True)
         compile_cmd.add(cmd_args(build_status.as_output(), format = "--failure-filter={}"))
         for out in required_outputs:
             compile_cmd.add("--required-output", out.short_path, out.as_output())
@@ -2266,7 +2317,7 @@ def _rustc_invoke(
             exe = compile_ctx.internal_tools_info.rustc_action,
             args = compile_cmd,
             argfile_name = "{}-{}.args".format(prefix, diag),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
     else:
         arch_commands = {}
@@ -2306,7 +2357,7 @@ def _rustc_invoke(
                     name = "{}-{}-{}.args".format(prefix, diag, arch),
                     args = args,
                     allow_args = True,
-                    has_content_based_path = use_cbp,
+                    has_content_based_path = True,
                 ),
             )
         compile_cmd = rust_arch_action(
@@ -2444,6 +2495,16 @@ def _env_value_needs_escape(value: str) -> bool:
             return True
     return False
 
+def attr_compile_env(ctx: AnalysisContext) -> dict[str, typing.Any]:
+    """The target's environment variables for rustc and rustdoc.
+
+    This is `env` plus `compile_env`, which may not both be set.
+    """
+    compile_env = getattr(ctx.attrs, "compile_env", {})
+    if ctx.attrs.env and compile_env:
+        fail("Cannot combine `env` with `compile_env`: set the variables in `compile_env`")
+    return ctx.attrs.env | compile_env | cargo_bin_exe_compile_env(ctx)
+
 def process_env(
     compile_ctx: CompileContext, env: dict[str, str | ResolvedStringWithMacros | Artifact | cmd_args], escape_for_rustc_action: bool = True
 ) -> (dict[str, cmd_args | str | ResolvedStringWithMacros], dict[str, cmd_args]):
@@ -2537,7 +2598,7 @@ def _dist_thinlto_enabled(ctx: AnalysisContext, compile_ctx: CompileContext) -> 
 def _base_rustc_env(ctx: AnalysisContext, compile_ctx: CompileContext) -> (dict[str, cmd_args | str], dict[str, cmd_args]):
     cached = compile_ctx.processed_env.get("rustc")
     if cached == None:
-        cached = process_env(compile_ctx, compile_ctx.toolchain_info.rustc_env | ctx.attrs.env | cargo_bin_exe_compile_env(ctx))
+        cached = process_env(compile_ctx, compile_ctx.toolchain_info.rustc_env | attr_compile_env(ctx))
         compile_ctx.processed_env["rustc"] = cached
 
     # Fresh dicts for the caller to extend with emit-specific values.
@@ -2595,6 +2656,77 @@ def inherited_external_debug_info(ctx: AnalysisContext, compile_ctx: CompileCont
         children = inherited_debug_infos,
     )
 
+def global_allocator_scan(ctx: AnalysisContext, compile_ctx: CompileContext, metadata: Artifact) -> Artifact | None:
+    """
+    A file that is empty unless the crate whose `metadata` it reads declares a
+    `#[global_allocator]`. None without shared libraries, which no link checks.
+    """
+    if not compile_ctx.cxx_toolchain_info.linker_info.supports_shared_libraries:
+        return None
+    out = ctx.actions.declare_output("global_allocator_scan", has_content_based_path = True)
+    ctx.actions.run(
+        cmd_args(
+            compile_ctx.internal_tools_info.check_global_allocator,
+            "scan",
+            cmd_args(out.as_output(), format = "--out={}"),
+            cmd_args(metadata, format = "--metadata={}"),
+            compile_ctx.toolchain_info.compiler,
+        ),
+        # For the unstable `-Zls`.
+        env = {"RUSTC_BOOTSTRAP": "1"},
+        category = "rust_global_allocator_scan",
+    )
+    return out
+
+def _scan_arg(flag: str, label: TargetLabel, scan: Artifact) -> cmd_args:
+    return cmd_args(flag, str(label), scan)
+
+# What a link that `_check_global_allocator` checks produces.
+_ModuleKind = enum("binary", "library", "extension")
+
+# Fails the link if the module gets a `#[global_allocator]` that other modules
+# with Rust code would not use, or more than one. On ELF, every module's
+# fallbacks forward to the executable's (see `allocator_shim.rs`). `own_scan` is
+# that of the crate being linked into a shared library; a bin crate has no
+# metadata to scan.
+def _check_global_allocator(
+    ctx: AnalysisContext,
+    compile_ctx: CompileContext,
+    name: str,
+    kind: _ModuleKind,
+    dep_link_strategy: LinkStrategy,
+    own_scan: Artifact | None = None,
+) -> LinkArgs | None:
+    pic_behavior = compile_ctx.cxx_toolchain_info.pic_behavior
+    static_libs = [_scan_arg("--static-lib", ctx.label.raw_target(), own_scan)] if own_scan else []
+    shared_libs = []
+    for crate in graph_crates(compile_ctx.crate_deps.graph):
+        if not crate.global_allocator_scan:
+            continue
+        if get_lib_output_style(dep_link_strategy, crate.preferred_linkage, pic_behavior) == LibOutputStyle("shared_lib"):
+            shared_libs.append(_scan_arg("--shared-lib", crate.label.raw_target(), crate.global_allocator_scan))
+        else:
+            static_libs.append(_scan_arg("--static-lib", crate.label.raw_target(), crate.global_allocator_scan))
+    if not shared_libs:
+        return None
+
+    stamp = ctx.actions.declare_output(name + ".global_allocator_check", has_content_based_path = True)
+    ctx.actions.run(
+        cmd_args(
+            compile_ctx.internal_tools_info.check_global_allocator,
+            "check",
+            cmd_args(stamp.as_output(), format = "--out={}"),
+            cmd_args(str(ctx.label.raw_target()), format = "--label={}"),
+            "--kind=" + kind.value,
+            ["--forwarded"] if kind == _ModuleKind("binary") and compile_ctx.cxx_toolchain_info.linker_info.type == LinkerType("gnu") else [],
+            static_libs,
+            shared_libs,
+        ),
+        category = "rust_global_allocator_check",
+        identifier = name,
+    )
+    return LinkArgs(flags = [cmd_args(hidden = stamp)])
+
 def _windows_export_def(ctx: AnalysisContext, compile_ctx: CompileContext, static_lib: LinkInfo) -> Artifact:
     deffile = ctx.actions.declare_output("{}.def".format(compile_ctx.soname), has_content_based_path = True)
     ctx.actions.run(
@@ -2622,6 +2754,8 @@ def rust_link_shared(
     compile_ctx: CompileContext,
     dep_link_style: LinkStrategy,
     static_lib: LinkInfo,
+    # What `global_allocator_scan` gave for `static_lib`.
+    allocator_scan: Artifact | None,
     # Defaults to `shared/<soname>`, carrying the soname as `DT_SONAME`.
     # A Python extension is loaded by file path and has no soname.
     output: str | None = None,
@@ -2662,10 +2796,14 @@ def rust_link_shared(
 
     if compile_ctx.cxx_toolchain_info.linker_info.type == LinkerType("windows"):
         link_args.append(LinkArgs(flags = [cmd_args(_windows_export_def(ctx, compile_ctx, static_lib), format = "/DEF:{}")]))
+    output = output or "shared/" + compile_ctx.soname
+    allocator_check = _check_global_allocator(ctx, compile_ctx, output, _ModuleKind("library" if set_soname else "extension"), dep_link_style, allocator_scan)
+    if allocator_check:
+        link_args.append(allocator_check)
 
     return cxx_link_shared_library(
         ctx = ctx,
-        output = output or "shared/" + compile_ctx.soname,
+        output = output,
         opts = link_options(
             links = link_args,
             link_execution_preference = LinkExecutionPreference("any"),
@@ -2795,12 +2933,14 @@ def rust_link_binary(
             # very large binaries overflow the 32-bit `.debug_str` offsets in
             # `.debug_names`.
             "-Wl,-O1",
+        ]
+
+        if compile_ctx.cxx_toolchain_info.linker_info.supports_pie_linker_flags:
             # The objects were codegened at the relocation model chosen in
             # `_get_reloc_model`, which the toolchain's link flags cannot know
             # about. Pin the PIE-ness of the executable to match, as rustc does
             # for links it drives.
-            "-no-pie" if reloc_model == RelocModel("static") else "-pie",
-        ]
+            flags.append("-no-pie" if reloc_model == RelocModel("static") else "-pie")
 
         # On ELF, rustc-instrumented objects carry no reference to the
         # profile runtime's registration object (clang-instrumented ones
@@ -2812,6 +2952,10 @@ def rust_link_binary(
             flags.append("-Wl,-u,__llvm_profile_runtime")
 
         links.append(LinkArgs(flags = flags))
+
+    allocator_check = _check_global_allocator(ctx, compile_ctx, output.short_path, _ModuleKind("binary"), dep_link_strategy)
+    if allocator_check:
+        links.append(allocator_check)
 
     links += [
         rust_objects,
@@ -2831,6 +2975,7 @@ def rust_link_binary(
         opts = link_options(
             binary_links = [LinkArgs(flags = binary_link_args)] if binary_link_args else [],
             links = links,
+            link_weight = compile_ctx.cxx_toolchain_info.linker_info.link_weight,
             link_execution_preference = link_execution_preference,
             # The link is local only so the fbcode linker wrapper can stamp
             # build info from the repo (D115067153); dwp needs no repo and is

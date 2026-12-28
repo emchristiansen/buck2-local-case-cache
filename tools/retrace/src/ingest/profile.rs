@@ -22,6 +22,7 @@ use buck2_event_log::stream_value::StreamValue;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
+use super::scan::configured_label;
 use crate::command_profile::BuckCriticalPath;
 use crate::command_profile::CommandProfile;
 use crate::command_profile::CriticalPathEntry;
@@ -29,7 +30,13 @@ use crate::command_profile::ObservedInterval;
 use crate::command_profile::PhaseSummary;
 use crate::command_profile::SnapshotSample;
 
-const MAX_OPEN_PHASES: usize = 131_072;
+/// The most phases followed while they are open at once. A large build has more than a
+/// hundred thousand materializations under way at a time. Memory is taken for the phases
+/// that are open, not for the limit. One open phase takes an entry of 64 bytes in a table
+/// that is up to half empty, and its label. A label is cut to `MAX_LABEL` bytes, and one
+/// that was cut holds twice that. That is about 1.2 KB a phase at the most: a log that opens
+/// as many phases as the limit and ends none takes about 1.2 GB.
+const MAX_OPEN_PHASES: usize = 1_048_576;
 const MAX_OPEN_LIFECYCLE: usize = 4_096;
 const MAX_LIFECYCLE: usize = 4_096;
 const MAX_UNION: usize = 4_096;
@@ -242,6 +249,12 @@ impl Collector {
         self.warn("A missing or invalid event timestamp was rejected; any open profile interval with that span ID was invalidated, not closed by a later end.");
     }
 
+    /// How the command ended, in the words of its recorded result, once [`Self::result`] has
+    /// been given one that says.
+    pub(super) fn result_outcome(&self) -> Option<&str> {
+        self.profile.result_outcome.as_deref()
+    }
+
     pub(super) fn result(&mut self, value: &StreamValue) {
         use buck2_cli_proto::command_result::Result;
         let StreamValue::Result(result) = value else {
@@ -332,9 +345,15 @@ impl Collector {
                     | InstantKind::TransitiveSetProjectionDef
                     | InstantKind::ActionGraphStructureDef
                     | InstantKind::ActionGraphAlias
+                    | InstantKind::ActionGraphLambdaInputs
                     | InstantKind::ActionGraphStart
                     | InstantKind::ActionGraphFooter
                     | InstantKind::ConcurrentCommands
+                    | InstantKind::VersionControlRevision
+                    | InstantKind::TestResult
+                    | InstantKind::TestSession
+                    | InstantKind::EndOfTestResults
+                    | InstantKind::ResourceControl
                     | InstantKind::Ignored => false,
                 },
                 _ => false,
@@ -550,9 +569,15 @@ impl Collector {
                 | InstantKind::TransitiveSetProjectionDef
                 | InstantKind::ActionGraphStructureDef
                 | InstantKind::ActionGraphAlias
+                | InstantKind::ActionGraphLambdaInputs
                 | InstantKind::ActionGraphStart
                 | InstantKind::ActionGraphFooter
                 | InstantKind::ConcurrentCommands
+                | InstantKind::VersionControlRevision
+                | InstantKind::TestResult
+                | InstantKind::TestSession
+                | InstantKind::EndOfTestResults
+                | InstantKind::ResourceControl
                 | InstantKind::Ignored => {}
             },
             _ => {}
@@ -795,6 +820,12 @@ macro_rules! kinds {
             D::ConnectToInstaller(_) => ("ConnectToInstaller", false),
             D::InstallEventInfo(_) => ("InstallEventInfo", false),
             D::CreateOutputSymlinks(_) => ("CreateOutputSymlinks", false),
+            // the log calls the span `LocalResources`: its start is a `SetupLocalResourcesStart`
+            D::LocalResources(_) => ("SetupLocalResources", false),
+            D::ReleaseLocalResources(_) => ("ReleaseLocalResources", false),
+            D::BxlExecution(_) => ("BxlExecution", false),
+            D::BxlEnsureArtifacts(_) => ("BxlEnsureArtifacts", false),
+            D::CqueryUniverseBuild(_) => ("CqueryUniverseBuild", false),
             D::Load(_) => ("Load", true),
             D::LoadPackage(_) => ("LoadPackage", true),
             D::Analysis(_) => ("Analysis", true),
@@ -866,14 +897,6 @@ fn command_kind(command: &buck2_data::CommandStart) -> Option<&'static str> {
     })
 }
 
-fn configured(label: &buck2_data::ConfiguredTargetLabel) -> String {
-    label
-        .label
-        .as_ref()
-        .map(|l| format!("{}:{}", l.package, l.name))
-        .unwrap_or_default()
-}
-
 fn start_label(data: &buck2_data::span_start_event::Data) -> Option<String> {
     use buck2_data::span_start_event::Data;
     match data {
@@ -884,12 +907,14 @@ fn start_label(data: &buck2_data::span_start_event::Data) -> Option<String> {
             p.rule,
             super::scan::analysis_detail(p.target.clone())
         )),
-        Data::AnalysisResolveQueries(p) => p.standard_target.as_ref().map(configured),
+        Data::AnalysisResolveQueries(p) => p.standard_target.as_ref().map(configured_label),
         Data::Materialization(p) => p.action_digest.clone(),
         Data::InstallEventInfo(p) => Some(format!("{} {}", p.artifact_name, p.file_path)),
         Data::ConnectToInstaller(p) => Some(format!("localhost:{}", p.tcp_port)),
         Data::ExclusiveCommandWait(p) => p.command_name.clone(),
         Data::DiceBlockConcurrentCommand(p) => Some(p.current_active_trace_id.clone()),
+        Data::LocalResources(p) => p.target_label.as_ref().map(configured_label),
+        Data::BxlExecution(p) => Some(p.name.clone()),
         _ => None,
     }
 }
@@ -901,11 +926,12 @@ fn cp_label(entry: &buck2_data::CriticalPathEntry2) -> (&'static str, String) {
             "Analysis",
             match &p.target {
                 Some(buck2_data::critical_path_entry2::analysis::Target::StandardTarget(t)) => {
-                    configured(t)
+                    configured_label(t)
                 }
                 None => String::new(),
             },
         ),
+        Some(Entry::AnalysisQuery(p)) => ("AnalysisQuery", p.query.clone()),
         Some(Entry::ActionExecution(p)) => (
             "ActionExecution",
             p.name
@@ -938,7 +964,10 @@ fn cp_label(entry: &buck2_data::CriticalPathEntry2) -> (&'static str, String) {
         Some(Entry::PageIn(p)) => ("PageIn", p.key_type.clone()),
         Some(Entry::Install(p)) => (
             "Install",
-            p.target_labels.first().map(configured).unwrap_or_default(),
+            p.target_labels
+                .first()
+                .map(configured_label)
+                .unwrap_or_default(),
         ),
         None => ("Unknown", String::new()),
     }
@@ -951,6 +980,8 @@ mod tests {
     use buck2_data::span_start_event::Data as Start;
 
     use super::*;
+    use crate::ingest::testlog;
+    use crate::ingest::testlog::dur as duration;
 
     #[test]
     fn command_results_preserve_failure_and_bound_diagnostics() {
@@ -1050,13 +1081,6 @@ mod tests {
         }
     }
 
-    fn duration(us: i64) -> prost_types::Duration {
-        prost_types::Duration {
-            seconds: us / 1_000_000,
-            nanos: (us % 1_000_000) as i32 * 1_000,
-        }
-    }
-
     fn event(sid: u64, us: i64, data: Data) -> buck2_data::BuckEvent {
         buck2_data::BuckEvent {
             span_id: sid,
@@ -1070,11 +1094,7 @@ mod tests {
     }
 
     fn start(sid: u64, us: i64, data: Start) -> buck2_data::BuckEvent {
-        event(
-            sid,
-            us,
-            Data::SpanStart(buck2_data::SpanStartEvent { data: Some(data) }),
-        )
+        event(sid, us, testlog::span_start(data))
     }
 
     fn end(sid: u64, us: i64, dur: Option<i64>, data: End) -> buck2_data::BuckEvent {
@@ -1096,6 +1116,86 @@ mod tests {
             duration_us: duration,
             ..Default::default()
         }
+    }
+
+    /// What a test needs set up before it runs, what a BXL script does and the universe of
+    /// a query are steps of the command, kept on the list of what it did with what the log
+    /// says of each.
+    #[test]
+    fn the_steps_of_tests_of_bxl_and_of_queries_are_kept_with_what_the_log_says_of_them() {
+        let target = buck2_data::ConfiguredTargetLabel {
+            label: Some(buck2_data::TargetLabel {
+                package: "cell//demo".to_owned(),
+                name: "alpha_test".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let set_up = buck2_data::SetupLocalResourcesStart {
+            target_label: Some(target),
+        };
+        let script = buck2_data::BxlExecutionStart {
+            name: "demo.bxl:main".to_owned(),
+        };
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for e in [
+            start(1, 10, Start::Command(Default::default())),
+            start(2, 20, Start::LocalResources(set_up)),
+            end(2, 50, Some(30), End::LocalResources(Default::default())),
+            start(3, 60, Start::ReleaseLocalResources(Default::default())),
+            end(
+                3,
+                70,
+                Some(10),
+                End::ReleaseLocalResources(Default::default()),
+            ),
+            start(4, 80, Start::BxlExecution(script)),
+            start(5, 90, Start::BxlEnsureArtifacts(Default::default())),
+            end(5, 95, Some(5), End::BxlEnsureArtifacts(Default::default())),
+            end(4, 99, Some(19), End::BxlExecution(Default::default())),
+            start(6, 100, Start::CqueryUniverseBuild(Default::default())),
+            end(
+                6,
+                140,
+                Some(40),
+                End::CqueryUniverseBuild(Default::default()),
+            ),
+            end(1, 200, Some(190), End::Command(Default::default())),
+        ] {
+            c.event(&e);
+        }
+        let p = c.finish(false).unwrap();
+        let kept: Vec<(&str, Option<&str>, i64, i64)> = p
+            .lifecycle
+            .iter()
+            .map(|i| {
+                (
+                    i.kind.as_str(),
+                    i.label.as_deref(),
+                    i.start_offset_us,
+                    i.duration_us,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("Command", None, 10, 190),
+                ("SetupLocalResources", Some("cell//demo:alpha_test"), 20, 30),
+                ("ReleaseLocalResources", None, 60, 10),
+                ("BxlExecution", Some("demo.bxl:main"), 80, 19),
+                ("BxlEnsureArtifacts", None, 90, 5),
+                ("CqueryUniverseBuild", None, 100, 40),
+            ]
+        );
+        assert_eq!(
+            (
+                p.rejected_records,
+                p.dropped_lifecycle,
+                p.lifecycle_open_at_eof
+            ),
+            (0, 0, 0)
+        );
+        assert!(p.phases.is_empty());
     }
 
     #[test]
@@ -1197,6 +1297,10 @@ mod tests {
             Entry::Waiting(Default::default()),
             Entry::EnsureTransitiveSetProjection(Default::default()),
             Entry::PageIn(Default::default()),
+            Entry::AnalysisQuery(buck2_data::critical_path_entry2::AnalysisQuery {
+                query: "deps(:t)".to_owned(),
+                ..Default::default()
+            }),
         ];
         let mut c = Collector::new(Some(1_000), "run".to_owned());
         c.event(&start(1, 1_100, Start::Command(Default::default())));
@@ -1225,9 +1329,11 @@ mod tests {
         assert_eq!(cp.backend.as_deref(), Some("longest-path-graph"));
         assert_eq!(cp.command_start_offset_us, Some(100));
         assert!(cp.approximate_alignment);
-        assert_eq!(cp.entries.len(), 14);
+        assert_eq!(cp.entries.len(), 15);
         assert_eq!(cp.entries[0].kind, "Analysis");
         assert_eq!(cp.entries[13].kind, "PageIn");
+        assert_eq!(cp.entries[14].kind, "AnalysisQuery");
+        assert_eq!(cp.entries[14].label, "deps(:t)");
         for e in &cp.entries {
             assert_eq!(
                 (
@@ -1245,7 +1351,7 @@ mod tests {
             // interval for their original execution.
             assert_eq!(cp.positioned_start_us(e), Some(223));
         }
-        assert_eq!(p.rejected_records, 14);
+        assert_eq!(p.rejected_records, 15);
         assert_eq!(p.lifecycle_open_at_eof, 1);
     }
 
@@ -1496,6 +1602,33 @@ mod tests {
         assert_eq!(p.finish().retained_active_us(), Some(late + 1_765_055));
     }
 
+    /// A large build has more than a hundred thousand materializations under way at once:
+    /// every one of them is followed.
+    #[test]
+    fn two_hundred_thousand_phases_that_are_open_at_once_are_all_followed() {
+        const OPEN: u64 = 200_000;
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for sid in 0..OPEN {
+            c.event(&start(sid, 0, Start::Analysis(Default::default())));
+        }
+        assert_eq!(c.open_counts, [0, OPEN as usize]);
+        for sid in 0..OPEN {
+            c.event(&end(sid, 10, Some(10), End::Analysis(Default::default())));
+        }
+        let p = c.finish(false).unwrap();
+        assert_eq!(p.rejected_records, 0);
+        assert_eq!(p.phases[0].count, OPEN);
+        assert_eq!(p.phases[0].rejected_intervals, 0);
+        assert_eq!(p.phases[0].open_at_eof, 0);
+        assert!(
+            !p.warnings
+                .iter()
+                .any(|said| said.contains("open-span limit")),
+            "{:?}",
+            p.warnings
+        );
+    }
+
     #[test]
     fn phase_open_limit_reserves_lifecycle_and_releases_replaced_cancelled_slots() {
         let mut c = Collector::new(Some(0), "run".to_owned());
@@ -1572,11 +1705,8 @@ mod tests {
                 assert_eq!(p.phases[0].rejected_intervals, 2);
                 assert_eq!(p.phases[0].unmatched_ends, 2);
                 assert!(!p.phases[0].union_complete);
-                if let Some(expected) = &expected {
-                    assert_eq!(&p, expected);
-                } else {
-                    expected = Some(p);
-                }
+                let which = format!("compact={compact}, phases={phases}");
+                testlog::assert_same(&mut expected, p, &which);
             }
         }
     }

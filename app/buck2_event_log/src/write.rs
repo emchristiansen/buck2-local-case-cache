@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use buck2_cli_proto::*;
 use buck2_common::argv::SanitizedArgv;
+use buck2_core::soft_error;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
 use buck2_events::BuckEvent;
@@ -44,6 +45,8 @@ use crate::utils::Invocation;
 use crate::writer::EventLogType;
 use crate::writer::NamedEventLogWriter;
 use crate::writer::SerializeForLog;
+use crate::writer::ZSTD_LEVEL;
+use crate::writer::ZSTD_LEVEL_BEFORE_UPLOAD;
 use crate::writer_lock::WriterLock;
 
 /// The files that a `WriteEventLog` writes.
@@ -57,6 +60,9 @@ pub enum EventLogFiles {
         logdir: AbsNormPathBuf,
         command_name: String,
         retained_event_logs: usize,
+        /// Whether the log is uploaded by a process that compresses it again. It is then
+        /// written at a lower level of compression.
+        recompressed_for_upload: bool,
     },
     /// Copies of the event log at paths the user chose: of all of it, and of its user events.
     Copies {
@@ -184,6 +190,7 @@ impl WriteEventLog {
                 logdir,
                 command_name,
                 retained_event_logs,
+                recompressed_for_upload,
             } => {
                 tokio::fs::create_dir_all(logdir)
                     .await
@@ -200,7 +207,12 @@ impl WriteEventLog {
                 };
                 let lock = WriterLock::acquire(path.path.clone()).await?;
                 let counter = self.log_size_counter_bytes.clone();
-                match open_event_log_for_writing(path, counter, EventLogType::System).await {
+                let level = if *recompressed_for_upload {
+                    ZSTD_LEVEL_BEFORE_UPLOAD
+                } else {
+                    ZSTD_LEVEL
+                };
+                match open_event_log_for_writing(path, counter, EventLogType::System, level).await {
                     Ok(writer) => {
                         writer_lock = Some(lock);
                         vec![writer]
@@ -229,6 +241,7 @@ impl WriteEventLog {
                             }),
                             self.log_size_counter_bytes.clone(),
                             EventLogType::System,
+                            ZSTD_LEVEL,
                         )
                         .await?,
                     );
@@ -246,6 +259,7 @@ impl WriteEventLog {
                             }),
                             self.log_size_counter_bytes.clone(),
                             EventLogType::User,
+                            ZSTD_LEVEL,
                         )
                         .await?,
                     );
@@ -289,18 +303,41 @@ impl WriteEventLog {
 }
 
 /// Starts a process that uploads the event log at `path` of the command `trace_id` while its
-/// writer writes it. It reads the file until the writer releases the log's `WriterLock`, and
+/// writer writes it. It reads the log until the writer releases the log's `WriterLock`, and
 /// so does not end with the process that starts it.
 ///
+/// The process is given the log open, as its stdin, and does not open `path`: a log is
+/// removed to make room for newer ones once its writer is done with it, and the writer of a
+/// short command is done before the process has started.
+///
+/// `recompress` is whether the log was written to be compressed again for the upload: see
+/// `EventLogFiles::Command`.
+///
 /// Returns the process, for the caller to report its failure when the command ends. Starts
-/// none if event logs are not uploaded.
+/// none if event logs are not uploaded, or if the log cannot be opened, which is reported.
 pub fn start_event_log_uploader(
     path: &AbsPath,
     trace_id: &TraceId,
+    recompress: bool,
 ) -> buck2_error::Result<Option<FutureChildOutput>> {
     if !should_upload_log()? {
         return Ok(None);
     }
+    let log = std::fs::File::open(path).with_buck_error_context(|| {
+        format!(
+            "Failed to open the event log at `{}` to upload it",
+            path.display()
+        )
+    });
+    let log = match log {
+        Ok(log) => log,
+        Err(e) => {
+            // The command goes on without the upload, as it does without a log that cannot
+            // be written.
+            soft_error!("event_log_upload_open_failed", e);
+            return Ok(None);
+        }
+    };
     let current_exe = std::env::current_exe().buck_error_context("No current_exe")?;
     let mut command = buck2_util::process::async_background_command(current_exe);
     // @oss-disable: #[cfg(unix)]
@@ -316,7 +353,10 @@ pub fn start_event_log_uploader(
         .args(["--manifold-name", manifold_name])
         .args(["--local-path".as_ref(), path.as_os_str()])
         .args(["--trace-id", &trace_id.to_string()]);
-    command.stdin(Stdio::null()).stdout(Stdio::null());
+    if recompress {
+        command.arg("--recompress");
+    }
+    command.stdin(Stdio::from(log)).stdout(Stdio::null());
 
     let block = should_block_on_log_upload()?;
     if block {
@@ -338,6 +378,7 @@ async fn open_event_log_for_writing(
     path: EventLogPathBuf,
     bytes_written: Option<Arc<AtomicU64>>,
     event_log_type: EventLogType,
+    zstd_level: i32,
 ) -> buck2_error::Result<NamedEventLogWriter> {
     let file = OpenOptions::new()
         .create(true)
@@ -356,6 +397,7 @@ async fn open_event_log_for_writing(
         file,
         bytes_written,
         event_log_type,
+        zstd_level,
     ))
 }
 
@@ -397,6 +439,33 @@ impl WriteEventLog {
         self.write_ln(&[event]).await
     }
 
+    /// Writes the events of `records`, which holds them one after the other as a protobuf
+    /// event log does: see `StreamValueForWrite::encode_for_protobuf_log`. A file of
+    /// another format is written the events that `records` decodes to.
+    pub async fn write_encoded_events(&mut self, records: &[u8]) -> buck2_error::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let LogWriterState::Opened { writers, .. } = &mut self.state else {
+            return Err(internal_error!("Event log is not open"));
+        };
+        let mut decoded = None;
+        for writer in writers {
+            if writer.holds_protobuf_records() {
+                writer.write_all(records).await?;
+                continue;
+            }
+            let events = match &decoded {
+                Some(events) => events,
+                None => decoded.insert(decode_records(records)?),
+            };
+            let events: Vec<_> = events.iter().map(StreamValueForWrite::Event).collect();
+            self.buf.clear();
+            writer.write_events(&mut self.buf, &&events).await?;
+        }
+        Ok(())
+    }
+
     pub async fn flush_files(&mut self) -> buck2_error::Result<()> {
         let writers = match &mut self.state {
             LogWriterState::Opened { writers, .. } => writers,
@@ -409,6 +478,18 @@ impl WriteEventLog {
 
         Ok(())
     }
+}
+
+/// The events of `records`, which holds them as a protobuf event log does.
+fn decode_records(mut records: &[u8]) -> buck2_error::Result<Vec<buck2_data::BuckEvent>> {
+    let mut events = Vec::new();
+    while !records.is_empty() {
+        let progress = CommandProgress::decode_length_delimited(&mut records)?;
+        if let Some(command_progress::Progress::Event(event)) = progress.progress {
+            events.push(*event);
+        }
+    }
+    Ok(events)
 }
 
 impl SerializeForLog for Invocation {
@@ -518,7 +599,8 @@ where
             )
         })?;
 
-    let mut writer = NamedEventLogWriter::new(output_log, file, None, EventLogType::System);
+    let mut writer =
+        NamedEventLogWriter::new(output_log, file, None, EventLogType::System, ZSTD_LEVEL);
 
     let mut buf = Vec::new();
     writer.write_events(&mut buf, &[&invocation]).await?;
@@ -603,7 +685,8 @@ mod tests {
             Ok(Self {
                 state: LogWriterState::Opened {
                     writers: vec![
-                        open_event_log_for_writing(log, None, EventLogType::System).await?,
+                        open_event_log_for_writing(log, None, EventLogType::System, ZSTD_LEVEL)
+                            .await?,
                     ],
                     writer_lock: None,
                 },
@@ -639,6 +722,38 @@ mod tests {
                 )),
             }),
         )
+    }
+
+    /// A log that is not protobuf holds events that are given as a protobuf log holds
+    /// them just as it holds the events themselves.
+    #[tokio::test]
+    async fn test_encoded_events_in_a_json_log() -> buck2_error::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let events = [Arc::new(make_event()), Arc::new(make_event())];
+        let mut records = Vec::new();
+        for event in &events {
+            StreamValueForWrite::Event(event.event()).encode_for_protobuf_log(&mut records)?;
+        }
+
+        let mut written = Vec::new();
+        for encoded in [false, true] {
+            let log = EventLogPathBuf {
+                path: AbsPathBuf::try_from(tmp_dir.path().join(format!("log-{encoded}"))).unwrap(),
+                encoding: Encoding::JSON,
+            };
+            let mut write_event_log = WriteEventLog::new_test(log.clone()).await?;
+            if encoded {
+                write_event_log.write_encoded_events(&records).await?;
+            } else {
+                write_event_log.write_events(&events).await?;
+            }
+            write_event_log.exit().await;
+            written.push(std::fs::read_to_string(&log.path)?);
+        }
+
+        assert_eq!(written[0].lines().count(), 2);
+        assert_eq!(written[0], written[1]);
+        Ok(())
     }
 
     #[tokio::test]
@@ -911,6 +1026,50 @@ mod tests {
         Ok(())
     }
 
+    /// The size of the window of the zstd stream in `log`, as its power of two. A stream has a
+    /// larger window the higher the level it is compressed at.
+    fn zstd_window_log(log: &AbsPath) -> buck2_error::Result<u8> {
+        let log = std::fs::read(log)?;
+        // After the magic number and the frame header descriptor. A stream that is written
+        // without its size being known ahead says the size of its window.
+        Ok(10 + (log[5] >> 3))
+    }
+
+    /// A log that its uploader compresses again is written at a lower level of compression,
+    /// and holds the same events.
+    #[tokio::test]
+    async fn test_log_that_is_recompressed_for_upload() -> buck2_error::Result<()> {
+        let events: Vec<_> = (0..100).map(|_| Arc::new(make_event())).collect();
+        let mut windows = Vec::new();
+        for recompressed_for_upload in [false, true] {
+            let dir = TempDir::new()?;
+            let files = EventLogFiles::Command {
+                logdir: AbsNormPathBuf::try_from(dir.path().canonicalize()?)?,
+                command_name: "build".to_owned(),
+                retained_event_logs: 2,
+                recompressed_for_upload,
+            };
+            let mut log = WriteEventLog::new(
+                files,
+                AbsWorkingDir::current_dir()?,
+                sanitized_argv(),
+                SystemTime::UNIX_EPOCH,
+                None,
+            );
+            log.write_events(&events).await?;
+            let path = log.command_log().unwrap().to_owned();
+            log.exit().await;
+
+            windows.push(zstd_window_log(&path)?);
+            let (_invocation, read) = EventLogPathBuf::infer(path)?.unpack_stream().await?;
+            let read: Vec<StreamValue> = read.try_collect().await?;
+            assert_eq!(read.len(), events.len());
+        }
+
+        assert!(windows[1] < windows[0], "{windows:?}");
+        Ok(())
+    }
+
     /// The writer of a command's event log holds the log's writer lock from when it opens the
     /// log until it has written all of it.
     #[tokio::test]
@@ -920,6 +1079,7 @@ mod tests {
             logdir: AbsNormPathBuf::try_from(dir.path().canonicalize()?)?,
             command_name: "build".to_owned(),
             retained_event_logs: 2,
+            recompressed_for_upload: false,
         };
         let mut log = WriteEventLog::new(
             files,

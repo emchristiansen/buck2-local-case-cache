@@ -56,10 +56,10 @@ impl LabeledNode for TestTarget {
 impl QueryTarget for TestTarget {
     type Attr<'a> = TestTargetAttr;
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         _func: F,
-    ) -> Result<(), E> {
+    ) -> buck2_error::Result<()> {
         unimplemented!()
     }
 
@@ -80,19 +80,26 @@ impl QueryTarget for TestTarget {
     }
 
     fn exec_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn target_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn configuration_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
+    }
+
+    /// The deps stand in for the tests.
+    fn tests<'a>(
+        &'a self,
+    ) -> buck2_error::Result<Option<impl Iterator<Item = Self::Key> + Send + 'a>> {
+        Ok(Some(self.deps.iter().copied()))
     }
 
     fn toolchain_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn attr_any_matches(
@@ -153,6 +160,8 @@ impl QueryTarget for TestTarget {
 
 struct TestEnv {
     graph: BuckMutMap<TestTargetId, TestTarget>,
+    /// A node whose lookup finishes after the lookups that start with it.
+    slow: Option<TestTargetId>,
 }
 
 impl NodeLookup<TestTarget> for TestEnv {
@@ -185,6 +194,9 @@ impl QueryEnvironment for TestEnv {
         &self,
         node_ref: &<Self::Target as LabeledNode>::Key,
     ) -> buck2_error::Result<Self::Target> {
+        if self.slow == Some(*node_ref) {
+            tokio::task::yield_now().await;
+        }
         <Self as NodeLookup<TestTarget>>::get(self, node_ref)
     }
 
@@ -287,6 +299,7 @@ impl TestEnvBuilder {
                     (id, TestTarget { id, deps })
                 })
                 .collect(),
+            slow: None,
         }
     }
 }
@@ -471,6 +484,24 @@ async fn test_rdeps() -> buck2_error::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_testsof_keeps_the_order_of_the_tests() -> buck2_error::Result<()> {
+    let mut env = TestEnvBuilder::default();
+    env.edge(1, 2);
+    env.edge(1, 3);
+    let mut env = env.build();
+    env.slow = Some(TestTargetId(2));
+
+    let tests = env.testsof(&env.set("1")?).await?;
+    let tests: Vec<_> = tests.iter().map(|test| test.id.0).collect();
+    assert_eq!(
+        tests,
+        [2, 3],
+        "The lookup of 2 finishes after that of 3, and 2 is still the first test"
+    );
+    Ok(())
+}
+
 /// `TestEnv` with `allow_partial_graph` on, as `buck2 uquery --allow-partial-graph` sets it.
 struct PartialTestEnv(TestEnv);
 
@@ -552,6 +583,7 @@ fn env_with_dangling_deps(nodes: &[(u64, &[u64])]) -> TestEnv {
                 (id, TestTarget { id, deps })
             })
             .collect(),
+        slow: None,
     }
 }
 
@@ -890,4 +922,61 @@ mod query_function_args {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn native_dependency_filters_keep_healthy_siblings() -> buck2_error::Result<()> {
+    use buck2_query_parser::parse_expr;
+
+    use crate::query::syntax::simple::functions::DefaultQueryFunctions;
+    use crate::query::syntax::simple::functions::DefaultQueryFunctionsModule;
+    use crate::query::syntax::simple::functions::helpers::CapturedExpr;
+
+    let env = env_with_dangling_deps(&[(0, &[9, 1]), (1, &[2]), (2, &[])]);
+    let roots = env.set("0")?;
+    let partial = PartialTestEnv(env);
+    let partial_functions = DefaultQueryFunctionsModule::<PartialTestEnv>::new();
+    let strict_functions = DefaultQueryFunctionsModule::<TestEnv>::new();
+    for name in [
+        "first_order_deps",
+        "exec_deps",
+        "target_deps",
+        "configuration_deps",
+        "toolchain_deps",
+    ] {
+        let expression = format!("{name}()");
+        let filter = parse_expr(&expression)?;
+        for depth in [QueryValueDepth::Unbounded, QueryValueDepth::Bounded(1)] {
+            let result = DefaultQueryFunctions::<PartialTestEnv>::new()
+                .deps(
+                    &partial,
+                    &partial_functions,
+                    &roots,
+                    depth,
+                    Some(&CapturedExpr { expr: &filter }),
+                )
+                .await?;
+            assert_eq!(
+                sorted_ids(&result),
+                if matches!(depth, QueryValueDepth::Unbounded) {
+                    vec![0, 1, 2]
+                } else {
+                    vec![0, 1]
+                }
+            );
+        }
+        assert!(
+            DefaultQueryFunctions::<TestEnv>::new()
+                .deps(
+                    &partial.0,
+                    &strict_functions,
+                    &roots,
+                    QueryValueDepth::Unbounded,
+                    Some(&CapturedExpr { expr: &filter }),
+                )
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
 }

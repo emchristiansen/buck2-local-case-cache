@@ -9,9 +9,11 @@
  */
 
 #![feature(arbitrary_self_types)]
+#![feature(offset_of_slice)]
 
 use std::sync::Once;
 
+mod artifact_metadata;
 pub mod attrs;
 pub mod attrs_starlark;
 pub mod bxl;

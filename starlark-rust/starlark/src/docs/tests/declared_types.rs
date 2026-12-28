@@ -55,7 +55,6 @@ use crate::typing::TyUserParams;
 use crate::values::StarlarkValue;
 use crate::values::ValueOf;
 use crate::values::list::StarlarkList;
-use crate::values::starlark_value_as_type::StarlarkValueAsType;
 use crate::values::string::StarlarkStr;
 use crate::values::types::type_instance_id::TypeInstanceId;
 
@@ -79,7 +78,7 @@ starlark_recursive_type! {
     /// What a scale takes: something that can be weighed, or a list of these.
     StarlarkLoad<'v>;
     name "Load";
-    is Either<StarlarkWeighable, StarlarkList<'v, StarlarkLoad>>;
+    is Either<StarlarkList<'v, StarlarkLoad>, StarlarkWeighable>;
 }
 
 impl Weighs for StarlarkStr {
@@ -159,10 +158,10 @@ impl Weighs for Parcel {
 
 #[starlark_value(type = "parcel")]
 impl<'v> StarlarkValue<'v> for Parcel {
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         static TY: OnceLock<Ty> = OnceLock::new();
         TY.get_or_init(|| {
-            Ty::custom(
+            Ty::user(
                 TyUser::new(
                     "Parcel".to_owned(),
                     TyStarlarkValue::new::<Parcel>(),
@@ -199,9 +198,9 @@ impl<'v> StarlarkValue<'v> for Cloud {}
 
 #[starlark_module]
 fn scale(builder: &mut GlobalsBuilder) {
-    const Weighable: StarlarkValueAsType<StarlarkWeighable> = StarlarkWeighable::global();
+    builder.type_symbol::<StarlarkWeighable>();
 
-    const Load: StarlarkValueAsType<StarlarkLoad> = StarlarkLoad::global();
+    builder.type_symbol::<StarlarkLoad>();
 
     /// The weight of one thing.
     fn weigh<'v>(thing: ValueOf<'v, StarlarkWeighable>) -> starlark::Result<i32> {

@@ -23,16 +23,11 @@ use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
 use buck2_hash::BuckDashMap;
+use dashmap::mapref::entry::Entry;
 use derive_more::Display;
 use dupe::Dupe;
-use pagable::Pagable;
 use pagable::PagableDeserialize;
 use pagable::PagableSerialize;
-use pagable::arc_erase::ArcErase;
-use pagable::arc_erase::ArcEraseType;
-use pagable::arc_erase::ArcSerializeOutcome;
-use pagable::arc_erase::StdArcEraseType;
-use pagable::arc_erase::deserialize_arc;
 use parking_lot::RwLock;
 use strong_hash::StrongHash;
 use triomphe::Arc;
@@ -58,7 +53,7 @@ pub fn file_digest_interner_stats() -> DigestInternerStats {
 /// node serialized the way RE expects it (an `ActionDirectory` fingerprint; uploads ask about
 /// those the same way as about files). With it, when the CAS last said it would drop the blob.
 /// There is one of these per distinct digest in the process.
-#[derive(Allocative, Debug, Pagable)]
+#[derive(Allocative, Debug)]
 struct TrackedFileDigestInner {
     data: FileDigest,
     /// Seconds since the unix epoch at which the CAS last told us this blob expires; the epoch
@@ -66,8 +61,7 @@ struct TrackedFileDigestInner {
     /// [`DigestInterner`].
     expires: AtomicI64,
     /// The stash entry holding this blob, as [`StashRecord`] packs it; zero when there is none.
-    /// No pin: it leaves with the entry, or sooner, and is the stash's to collect then. Signed
-    /// only because that is what pages know how to carry.
+    /// No pin: it leaves with the entry, or sooner, and is the stash's to collect then.
     stash: AtomicI64,
 }
 
@@ -243,62 +237,16 @@ impl fmt::Debug for TrackedFileDigest {
 
 impl buck2_core::directory_digest::DirectoryDigest for TrackedFileDigest {}
 
-/// Paging preserves identity the same way the interner does: the payload is the digest and its
-/// expiration, and page-in constructs through the interner, so a paged-in digest shares the
-/// live entry rather than becoming an untracked duplicate of it. A row holding the digest counts
-/// as a holder of the entry for the rest of the daemon's life: rows are never removed, and one is
-/// read back as often as its value is paged in, so the entry is still there, and still being
-/// refreshed, each time.
-impl ArcErase for TrackedFileDigest {
-    type Weak = ();
-
-    fn dupe_strong(&self) -> Self {
-        self.dupe()
-    }
-
-    fn downgrade(&self) -> Option<Self::Weak> {
-        None
-    }
-
-    fn is_unique(&self) -> bool {
-        // The table's own reference plus this handle. The table only removes an
-        // entry whose handles are all gone, so the count is never below two.
-        Arc::count(&self.inner) == 2
-    }
-
-    fn erase_type() -> impl ArcEraseType {
-        StdArcEraseType::<Self>::new()
-    }
-
-    fn identity(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
-    }
-
-    fn serialize_inner(
-        &self,
-        ser: &mut dyn pagable::PagableSerializer,
-    ) -> pagable::Result<ArcSerializeOutcome> {
-        // Dispatched explicitly: `triomphe::Arc<T>` has its own `PagableSerialize`, which would
-        // write a nested arc reference here instead of the payload.
-        TrackedFileDigestInner::pagable_serialize(&self.inner, ser)?;
-        FILE_DIGEST_INTERNER.page_out(self.data());
-        Ok(ArcSerializeOutcome::Serialized)
-    }
-
-    fn deserialize_inner<'de, D: pagable::PagableDeserializer<'de> + ?Sized>(
-        deser: &mut D,
-    ) -> pagable::Result<Self> {
-        let inner = TrackedFileDigestInner::pagable_deserialize(deser)?;
-        Ok(Self::from_parts(inner.data, inner.expires.into_inner()))
-    }
-}
-
+/// Written into the row of whatever holds it, as the digest alone: the table keeps the entry
+/// for the row ([`DigestInterner::page_out`]) and the digest finds it again
+/// ([`DigestInterner::page_in`]).
 impl PagableSerialize for TrackedFileDigest {
     fn pagable_serialize(
         &self,
         serializer: &mut dyn pagable::PagableSerializer,
     ) -> pagable::Result<()> {
-        serializer.serialize_arc(self)
+        FILE_DIGEST_INTERNER.page_out(self.data());
+        self.data().pagable_serialize(serializer)
     }
 }
 
@@ -306,7 +254,7 @@ impl<'de> PagableDeserialize<'de> for TrackedFileDigest {
     fn pagable_deserialize<D: pagable::PagableDeserializer<'de> + ?Sized>(
         deserializer: &mut D,
     ) -> pagable::Result<Self> {
-        deserialize_arc::<Self, _>(deserializer)
+        Ok(FILE_DIGEST_INTERNER.page_in(FileDigest::pagable_deserialize(deserializer)?))
     }
 }
 
@@ -440,7 +388,7 @@ pub struct DigestInterner {
     /// The value is whether a row on disk holds the digest; see [`page_out`](Self::page_out).
     /// It lives here rather than in the entry so that it is read and written under the same
     /// shard lock that decides removal.
-    entries: BuckDashMap<InternedDigest, bool>,
+    entries: BuckDashMap<InternedDigest, Paged>,
     /// Entries whose expiration is set; maintained at the transition, since counting them by
     /// walking the table would make snapshots proportional to the table.
     pinned: StripedCounter,
@@ -510,6 +458,15 @@ impl StripedCounter {
             .sum();
         sum.max(0) as u64
     }
+}
+
+/// Whether a row on disk holds an entry's digest; see [`DigestInterner::page_out`].
+#[derive(Allocative, Clone, Copy, Debug, PartialEq, Eq)]
+enum Paged {
+    No,
+    Yes,
+    /// As `Yes`, and [`DigestInterner::reallocate_paged`] has moved the entry.
+    Reallocated,
 }
 
 /// What a stash registers to be handed its records: see [`DigestInterner::add_stash_collector`].
@@ -589,12 +546,12 @@ pub struct DigestEntry {
 }
 
 impl DigestEntry {
-    fn of(inner: &Arc<TrackedFileDigestInner>, paged: bool) -> Self {
+    fn of(inner: &Arc<TrackedFileDigestInner>, paged: Paged) -> Self {
         Self {
             data: inner.data.dupe(),
             expires_secs: inner.expires.load(Ordering::Relaxed),
             stash: StashRecord::unpack(inner.stash.load(Ordering::Relaxed)),
-            referenced: Arc::count(inner) > 1 || paged,
+            referenced: Arc::count(inner) > 1 || paged != Paged::No,
         }
     }
 }
@@ -743,7 +700,7 @@ impl DigestInterner {
                 let entry = self
                     .entries
                     .entry(InternedDigest(candidate.clone()))
-                    .or_insert(false);
+                    .or_insert(Paged::No);
                 let inner = entry.key().0.clone();
                 drop(entry);
                 if Arc::ptr_eq(&inner, &candidate) {
@@ -781,10 +738,60 @@ impl DigestInterner {
     fn page_out(&self, data: &FileDigest) {
         // The entry is there: the caller holds a handle to it.
         if let Some(mut entry) = self.entries.get_mut(data)
-            && !std::mem::replace(entry.value_mut(), true)
+            && *entry.value() == Paged::No
         {
+            *entry.value_mut() = Paged::Yes;
             self.paged.add(1);
         }
+    }
+
+    /// The handle for a digest read back from a row.
+    ///
+    /// A row stores only the digest: [`page_out`](Self::page_out) kept the entry, which still
+    /// has the blob's expiration and stash record.
+    fn page_in(&self, data: FileDigest) -> TrackedFileDigest {
+        self.intern(data, 0)
+    }
+
+    /// Moves to a new allocation every entry that a row on disk holds, that nothing but the
+    /// table refers to, and that has not been moved before. Such an entry stays for as long as
+    /// the daemon runs, where the computation first to construct the digest allocated it:
+    /// among the values an eviction drops, whose memory the allocator then cannot return. The
+    /// new entries are allocated together, by the calling thread.
+    ///
+    /// Walks the table once, and then takes a shard's write lock for each entry it moves.
+    /// Stops before the next entry once `cancelled`, leaving the rest for the next call.
+    /// Returns how many entries it moved.
+    pub fn reallocate_paged(&self, cancelled: impl Fn() -> bool) -> u64 {
+        // Bare `Arc`s, which never reach `dropped`.
+        let unmoved: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| *entry.value() == Paged::Yes && Arc::count(&entry.key().0) == 1)
+            .map(|entry| entry.key().0.clone())
+            .collect();
+        let mut moved = 0;
+        for old in unmoved {
+            if cancelled() {
+                break;
+            }
+            let new = Arc::new(TrackedFileDigestInner::new(old.data.dupe(), 0));
+            if let Entry::Occupied(entry) = self.entries.entry(InternedDigest(new.clone()))
+                && Arc::ptr_eq(&entry.key().0, &old)
+                // The table's reference and `old`. A handle is made of the table's reference
+                // under the shard's lock, which the entry holds, so none is made until the
+                // table refers to `new`, and what `old` records does not change meanwhile.
+                && Arc::count(&old) == 2
+            {
+                let expires = old.expires.load(Ordering::Relaxed);
+                new.expires.store(expires, Ordering::Relaxed);
+                let stash = old.stash.load(Ordering::Relaxed);
+                new.stash.store(stash, Ordering::Relaxed);
+                entry.replace_entry(Paged::Reallocated);
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Called for every handle drop. Removes the entry when this handle is the last one and
@@ -815,7 +822,7 @@ impl DigestInterner {
             Arc::ptr_eq(&entry.0, inner)
                 && Arc::count(&entry.0) == 2
                 && !entry.0.is_pinned()
-                && !*paged
+                && *paged == Paged::No
         });
         if let Some((entry, _)) = removed
             && let Some(record) = entry.0.take_stash()
@@ -1219,6 +1226,41 @@ mod tests {
         assert_eq!(table.stats().paged, 1);
         assert_eq!(table.sweep(drop_unreferenced).0.swept, 0);
         assert!(table.get(&data).is_some());
+    }
+
+    #[test]
+    fn test_an_entry_only_a_page_refers_to_is_reallocated_once() {
+        let table = DigestInterner::new();
+        let data = digest_of(b"test_an_entry_only_a_page_refers_to_is_reallocated_once");
+        let unpaged = digest_of(b"test_an_entry_only_a_page_refers_to_is_reallocated_once 2");
+        let expiry = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(4);
+
+        let handle = table.intern(data.dupe(), expiry.as_second());
+        let original = Arc::as_ptr(&handle.inner);
+        drop(table.intern(unpaged.dupe(), expiry.as_second()));
+        assert_eq!(table.reallocate_paged(|| false), 0, "no row holds either");
+
+        table.page_out(&data);
+        assert_eq!(table.reallocate_paged(|| false), 0, "a handle refers to it");
+        assert!(std::ptr::eq(Arc::as_ptr(&handle.inner), original));
+        drop(handle);
+        assert_eq!(table.reallocate_paged(|| true), 0, "cancelled");
+
+        assert_eq!(table.reallocate_paged(|| false), 1);
+        let handle = table.get(&data).expect("the page holds it");
+        let moved = Arc::as_ptr(&handle.inner);
+        assert!(!std::ptr::eq(moved, original));
+        assert_eq!(
+            handle.inner.expires.load(Ordering::Relaxed),
+            expiry.as_second()
+        );
+        drop(handle);
+        assert_eq!(table.stats().paged, 1);
+        assert_eq!(table.stats().entries, 2);
+
+        assert_eq!(table.reallocate_paged(|| false), 0, "moved once");
+        let handle = table.get(&data).expect("the page holds it");
+        assert!(std::ptr::eq(Arc::as_ptr(&handle.inner), moved));
     }
 
     #[test]

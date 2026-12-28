@@ -24,6 +24,15 @@ use crate::execute::action_digest::ActionDigest;
 use crate::execute::dep_file_digest::DepFileDigest;
 use crate::re::convert::platform_to_proto;
 
+/// How much a [`CommandExecutionKind`]'s proto says about the command itself.
+#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq)]
+pub enum CommandDetail {
+    Full,
+    /// Leave out a local command's argv, environment and context (keeping its digest), and a
+    /// remote command's session id.
+    Omitted,
+}
+
 /// How the remote execution service produced the result of a command submitted for execution.
 #[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq, Allocative)]
 pub enum RemoteExecutionOrigin {
@@ -113,13 +122,9 @@ impl CommandExecutionKind {
                 buck2_data::ActionExecutionKind::LocalWorker
             }
             Self::Remote {
-                details,
                 origin: RemoteExecutionOrigin::Executed,
                 ..
-            } => match details.persistent_worker {
-                false => buck2_data::ActionExecutionKind::Remote,
-                true => buck2_data::ActionExecutionKind::RemoteWorker,
-            },
+            } => buck2_data::ActionExecutionKind::Remote,
             Self::Remote {
                 origin: RemoteExecutionOrigin::ServedFromCache,
                 ..
@@ -148,7 +153,7 @@ impl CommandExecutionKind {
         re_platform_name_from_properties(&details.platform.properties)
     }
 
-    pub fn to_proto(&self, omit_details: bool) -> buck2_data::CommandExecutionKind {
+    pub fn to_proto(&self, detail: CommandDetail) -> buck2_data::CommandExecutionKind {
         use buck2_data::command_execution_kind::Command;
 
         let command = Some(match self {
@@ -158,30 +163,29 @@ impl CommandExecutionKind {
                 digest,
                 working_directory,
                 environment_rule,
-            } => {
-                if omit_details {
+            } => match detail {
+                CommandDetail::Omitted => {
                     Command::OmittedLocalCommand(buck2_data::OmittedLocalCommand {
                         action_digest: digest.to_string(),
                     })
-                } else {
-                    Command::LocalCommand(buck2_data::LocalCommand {
-                        action_digest: digest.to_string(),
-                        argv: command.to_owned(),
-                        env: env
-                            .iter()
-                            .map(|(key, value)| buck2_data::EnvironmentEntry {
-                                key: key.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        context: Some(buck2_data::LocalCommandContext {
-                            working_directory: (!working_directory.as_str().is_empty())
-                                .then(|| working_directory.to_string()),
-                            environment_rule: (*environment_rule).into(),
-                        }),
-                    })
                 }
-            }
+                CommandDetail::Full => Command::LocalCommand(buck2_data::LocalCommand {
+                    action_digest: digest.to_string(),
+                    argv: command.to_owned(),
+                    env: env
+                        .iter()
+                        .map(|(key, value)| buck2_data::EnvironmentEntry {
+                            key: key.clone(),
+                            value: value.clone(),
+                        })
+                        .collect(),
+                    context: Some(buck2_data::LocalCommandContext {
+                        working_directory: (!working_directory.as_str().is_empty())
+                            .then(|| working_directory.to_string()),
+                        environment_rule: (*environment_rule).into(),
+                    }),
+                }),
+            },
             Self::Remote {
                 details,
                 queue_time,
@@ -195,7 +199,7 @@ impl CommandExecutionKind {
                 cache_hit_type: buck2_data::RemoteCommandOrigin::from(*origin).into(),
                 remote_dep_file_key: None,
                 queue_time: (*queue_time).try_into().ok(),
-                details: details.to_proto(omit_details),
+                details: details.to_proto(detail),
                 materialized_inputs_for_failed: materialized_inputs_for_failed
                     .as_ref()
                     .map(|paths| {
@@ -223,7 +227,7 @@ impl CommandExecutionKind {
                 cache_hit: true,
                 cache_hit_type: buck2_data::RemoteCommandOrigin::ActionCache.into(),
                 queue_time: None,
-                details: details.to_proto(omit_details),
+                details: details.to_proto(detail),
                 remote_dep_file_key: None,
                 materialized_inputs_for_failed: Vec::new(),
                 materialized_outputs_for_failed_actions: Vec::new(),
@@ -236,7 +240,7 @@ impl CommandExecutionKind {
                     cache_hit: true,
                     cache_hit_type: buck2_data::RemoteCommandOrigin::RemoteDepFileCache.into(),
                     queue_time: None,
-                    details: details.to_proto(omit_details),
+                    details: details.to_proto(detail),
                     remote_dep_file_key: details
                         .remote_dep_file_key
                         .as_ref()
@@ -291,7 +295,6 @@ pub struct RemoteCommandExecutionDetails {
     pub session_id: Option<String>,
     pub use_case: RemoteExecutorUseCase,
     pub platform: RePlatform,
-    pub persistent_worker: bool,
 }
 
 impl RemoteCommandExecutionDetails {
@@ -301,7 +304,6 @@ impl RemoteCommandExecutionDetails {
         session_id: Option<String>,
         use_case: RemoteExecutorUseCase,
         platform: &RE::Platform,
-        persistent_worker: bool,
     ) -> Self {
         Self {
             action_digest,
@@ -309,20 +311,17 @@ impl RemoteCommandExecutionDetails {
             session_id,
             use_case,
             platform: platform_to_proto(platform),
-            persistent_worker,
         }
     }
 
-    fn to_proto(&self, omit_details: bool) -> Option<buck2_data::RemoteCommandDetails> {
+    fn to_proto(&self, detail: CommandDetail) -> Option<buck2_data::RemoteCommandDetails> {
         Some(buck2_data::RemoteCommandDetails {
-            session_id: if omit_details {
-                None
-            } else {
-                self.session_id.clone()
+            session_id: match detail {
+                CommandDetail::Full => self.session_id.clone(),
+                CommandDetail::Omitted => None,
             },
             use_case: self.use_case.to_string(),
             platform: Some(self.platform.clone()),
-            persistent_worker: self.persistent_worker,
         })
     }
 }
@@ -365,7 +364,7 @@ mod tests {
             working_directory: ProjectRelativePathBuf::unchecked_new(working_directory.to_owned()),
             environment_rule,
         };
-        match kind.to_proto(false).command {
+        match kind.to_proto(CommandDetail::Full).command {
             Some(Command::LocalCommand(local)) => local.context,
             _ => None,
         }

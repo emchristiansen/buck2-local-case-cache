@@ -37,6 +37,7 @@ use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::layout::value::IntegerTooBigError;
 use crate::values::types::int::int_or_big::StarlarkInt;
 use crate::values::types::int::view::IntView;
@@ -122,6 +123,30 @@ impl InlineInt {
     #[inline]
     pub(crate) fn to_i32(self) -> i32 {
         self.0
+    }
+
+    /// Append the decimal digits, as `write!(buffer, "{}", self.to_i32())` does, without the
+    /// formatting machinery of `core::fmt`.
+    #[inline]
+    pub(crate) fn push_decimal(self, buffer: &mut String) {
+        // Sign and ten digits: the longest `i32`.
+        let mut digits = [0u8; 11];
+        let mut at = digits.len();
+        let mut rem = self.0.unsigned_abs();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+            if rem == 0 {
+                break;
+            }
+        }
+        if self.0 < 0 {
+            at -= 1;
+            digits[at] = b'-';
+        }
+        // SAFETY: Only ASCII digits and `-` were written.
+        buffer.push_str(unsafe { std::str::from_utf8_unchecked(&digits[at..]) });
     }
 
     #[inline]
@@ -368,7 +393,8 @@ impl<'v> UnpackValue<'v> for InlineInt {
     type Type = IntView<'v>;
     type Error = crate::Error;
 
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        let int = read.get();
         match int {
             IntView::Small(x) => Ok(x.as_ref().get()),
             IntView::Big(_) => Err(crate::Error::new_value(IntegerTooBigError {
@@ -429,6 +455,18 @@ mod tests {
         assert!(!InlineInt::fits_in_bits(i32::MAX, 29));
         assert!(InlineInt::fits_in_bits(i32::MAX, 32));
         assert!(InlineInt::fits_in_bits(i32::MIN, 32));
+    }
+
+    #[test]
+    fn test_push_decimal() {
+        let (min, max) = InlineInt::min_max_for_bits(InlineInt::BITS);
+        for i in [
+            0, 1, -1, 9, 10, -10, 99, 100, 123456789, -123456789, min, max,
+        ] {
+            let mut buffer = "x".to_owned();
+            InlineInt::testing_new(i).push_decimal(&mut buffer);
+            assert_eq!(format!("x{i}"), buffer);
+        }
     }
 
     #[test]

@@ -157,15 +157,35 @@ impl<T> PartialEq for Intern<T> {
 
 impl<T> Eq for Intern<T> {}
 
+/// Compares the interned values, except that an `Intern` is always equal to itself without
+/// comparing its value. Distinct entries hold values that are not equal, so std's requirement that
+/// `T`'s `PartialOrd` agree with its `PartialEq` makes this ordering agree with `Intern`'s pointer
+/// equality. Debug builds assert that the values of distinct entries never compare `Equal`.
 impl<T: PartialOrd> PartialOrd for Intern<T> {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.pointer.data.partial_cmp(&other.pointer.data)
+        if self == other {
+            return Some(Ordering::Equal);
+        }
+        let res = self.pointer.data.partial_cmp(&other.pointer.data);
+        debug_assert_ne!(res, Some(Ordering::Equal), "distinct entries compare equal");
+        res
     }
 }
 
+/// Compares the interned values, except that an `Intern` is always equal to itself without
+/// comparing its value. Distinct entries hold values that are not equal, so std's requirement that
+/// `T`'s `Ord` agree with its `Eq` makes this ordering agree with `Intern`'s pointer equality.
+/// Debug builds assert that the values of distinct entries never compare `Equal`.
 impl<T: Ord> Ord for Intern<T> {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.pointer.data.cmp(&other.pointer.data)
+        if self == other {
+            return Ordering::Equal;
+        }
+        let res = self.pointer.data.cmp(&other.pointer.data);
+        debug_assert_ne!(res, Ordering::Equal, "distinct entries compare equal");
+        res
     }
 }
 
@@ -382,13 +402,14 @@ macro_rules! interner {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
     use std::collections::BTreeSet;
     use std::collections::hash_map::DefaultHasher;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering as AtomicOrdering;
 
-    use crate::Equivalent;
     use crate::Intern;
     use crate::InternDisposition;
-    use crate::Interner;
 
     #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
     pub struct StringValue(String);
@@ -443,43 +464,49 @@ mod tests {
         TestDispositionValue,
         String
     );
-    /// A lookup key whose conversion into the interned value waits until both racing threads
-    /// have missed the lookup, which forces the schedule "A misses, B misses, A inserts, B finds
-    /// A's entry".
-    struct RacingKey(&'static str);
-
-    static BOTH_MISSED: std::sync::LazyLock<std::sync::Barrier> =
-        std::sync::LazyLock::new(|| std::sync::Barrier::new(2));
-
-    #[derive(Debug, Hash, PartialEq, Eq)]
-    struct RacedValue(String);
-
-    static RACE_INTERNER: Interner<RacedValue> = Interner::new();
-
-    impl std::hash::Hash for RacingKey {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            // The same as the derived `Hash` of `RacedValue`.
-            self.0.to_owned().hash(state)
-        }
-    }
-
-    impl Equivalent<RacedValue> for RacingKey {
-        fn equivalent(&self, key: &RacedValue) -> bool {
-            self.0 == key.0
-        }
-    }
-
-    impl From<RacingKey> for RacedValue {
-        fn from(k: RacingKey) -> RacedValue {
-            BOTH_MISSED.wait();
-            RacedValue(k.0.to_owned())
-        }
-    }
-
     /// Two threads that intern the same new value at once: the one whose insert finds the
     /// entry of the other reports `Interned`.
+    // A contended `parking_lot` lock calls `GetModuleHandleA`, which Miri does not implement on
+    // Windows.
+    #[cfg(not(all(miri, windows)))]
     #[test]
     fn test_disposition_of_racing_interns() {
+        use crate::Equivalent;
+        use crate::Interner;
+
+        /// A lookup key whose conversion into the interned value waits until both racing
+        /// threads have missed the lookup, which forces the schedule "A misses, B misses,
+        /// A inserts, B finds A's entry".
+        struct RacingKey(&'static str);
+
+        static BOTH_MISSED: std::sync::LazyLock<std::sync::Barrier> =
+            std::sync::LazyLock::new(|| std::sync::Barrier::new(2));
+
+        #[derive(Debug, Hash, PartialEq, Eq)]
+        struct RacedValue(String);
+
+        static RACE_INTERNER: Interner<RacedValue> = Interner::new();
+
+        impl std::hash::Hash for RacingKey {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                // The same as the derived `Hash` of `RacedValue`.
+                self.0.to_owned().hash(state)
+            }
+        }
+
+        impl Equivalent<RacedValue> for RacingKey {
+            fn equivalent(&self, key: &RacedValue) -> bool {
+                self.0 == key.0
+            }
+        }
+
+        impl From<RacingKey> for RacedValue {
+            fn from(k: RacingKey) -> RacedValue {
+                BOTH_MISSED.wait();
+                RacedValue(k.0.to_owned())
+            }
+        }
+
         let (a, b) = std::thread::scope(|s| {
             let ta = s.spawn(|| RACE_INTERNER.observed_intern(RacingKey("new value")));
             let tb = s.spawn(|| RACE_INTERNER.observed_intern(RacingKey("new value")));
@@ -570,5 +597,88 @@ mod tests {
     fn test_pointer_roundtrip() {
         let one = TEST_POINTER_INTERNER.intern("one");
         assert_eq!(one, unsafe { Intern::from_ptr(one.as_ptr()) });
+    }
+
+    /// Counts the comparisons of the interned values.
+    #[derive(Debug, Hash, PartialEq, Eq)]
+    pub struct TestCmpValue(&'static str);
+    interner!(TEST_CMP_INTERNER, DefaultHasher, TestCmpValue, &'static str);
+
+    static TEST_CMP_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    impl PartialOrd for TestCmpValue {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for TestCmpValue {
+        fn cmp(&self, other: &Self) -> Ordering {
+            TEST_CMP_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
+            self.0.cmp(other.0)
+        }
+    }
+
+    #[test]
+    fn test_cmp_identity_shortcut() {
+        let a = TEST_CMP_INTERNER.intern("a");
+        let b = TEST_CMP_INTERNER.intern("b");
+        let calls = || TEST_CMP_CALLS.load(AtomicOrdering::Relaxed);
+
+        assert_eq!(a.cmp(&a), Ordering::Equal);
+        assert_eq!(
+            a.partial_cmp(&TEST_CMP_INTERNER.intern("a")),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            calls(),
+            0,
+            "comparing an `Intern` with itself skips its value"
+        );
+
+        assert_eq!(a.cmp(&b), Ordering::Less);
+        assert_eq!(b.partial_cmp(&a), Some(Ordering::Greater));
+        assert_eq!(calls(), 2, "distinct `Intern`s compare their values");
+    }
+
+    /// Orders every value `Equal`, which disagrees with its `Eq`.
+    #[derive(Debug, Hash, PartialEq, Eq)]
+    pub struct TestBadCmpValue(&'static str);
+    interner!(
+        TEST_BAD_CMP_INTERNER,
+        DefaultHasher,
+        TestBadCmpValue,
+        &'static str
+    );
+
+    impl PartialOrd for TestBadCmpValue {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for TestBadCmpValue {
+        fn cmp(&self, _other: &Self) -> Ordering {
+            Ordering::Equal
+        }
+    }
+
+    // `should_panic` needs unwinding.
+    #[cfg(all(debug_assertions, panic = "unwind"))]
+    #[test]
+    #[should_panic(expected = "distinct entries compare equal")]
+    fn test_cmp_inconsistent_ord_panics() {
+        let a = TEST_BAD_CMP_INTERNER.intern("a");
+        let b = TEST_BAD_CMP_INTERNER.intern("b");
+        let _ = a.cmp(&b);
+    }
+
+    #[cfg(all(debug_assertions, panic = "unwind"))]
+    #[test]
+    #[should_panic(expected = "distinct entries compare equal")]
+    fn test_partial_cmp_inconsistent_ord_panics() {
+        let a = TEST_BAD_CMP_INTERNER.intern("a");
+        let b = TEST_BAD_CMP_INTERNER.intern("b");
+        let _ = a.partial_cmp(&b);
     }
 }

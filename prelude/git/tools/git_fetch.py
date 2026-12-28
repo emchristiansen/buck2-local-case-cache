@@ -31,7 +31,7 @@ def run(
             stderr=subprocess.PIPE,
             encoding="utf-8",
             check=check,
-            env=environment,
+            env={**environment, "GIT_TEMPLATE_DIR": ""},
         )
     except OSError as ex:
         print(ex, file=sys.stderr)
@@ -142,8 +142,9 @@ def main() -> None:
     environment = runtime_environment(args)
     args.work_tree.mkdir(exist_ok=True)
 
-    git_bin = args.git
-    git = [git_bin, f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
+    # Do not run hooks from a configured hooks path, including during init and submodule clones.
+    git_bin = [args.git, "-c", "core.hooksPath=/dev/null"]
+    git = [*git_bin, f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
     if args.object_format is None:
         object_format_args = []
     else:
@@ -166,7 +167,7 @@ def main() -> None:
 
     if args.update_submodules:
         git_in_worktree = [
-            git_bin,
+            *git_bin,
             f"--git-dir={os.path.abspath(args.git_dir)}",
             # `git submodule` does not accept `--work-tree`, so run it from the worktree.
             "-C",

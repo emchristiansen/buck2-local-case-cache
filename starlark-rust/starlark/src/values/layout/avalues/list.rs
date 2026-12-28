@@ -24,7 +24,6 @@ use allocative::Visitor;
 use pagable::PagableDeserialize;
 use pagable::PagableSerialize;
 
-use crate::pagable::vtable_register::register_special_avalue_frozen;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 use crate::values::FrozenHeap;
@@ -117,6 +116,8 @@ impl<'v> AValue<'v> for AValueFrozenList {
     type StarlarkValue = ListGen<FrozenListData<'v>>;
 
     type ExtraElem = Value<'v>;
+
+    const IN_FROZEN_HEAP: bool = true;
 
     fn extra_len(value: &ListGen<FrozenListData<'v>>) -> usize {
         value.0.len()
@@ -219,6 +220,13 @@ impl<'v> Heap<'v> {
         ValueOf::new_unchecked(self.alloc_raw(list_avalue(array)).to_value())
     }
 
+    /// Allocate an empty list with room for `cap` items.
+    pub(crate) fn alloc_list_with_capacity(self, cap: usize) -> ValueOf<'v, StarlarkList<'v>> {
+        let array = self.alloc_array(cap);
+        // Every value is a `typing.Any`, so the list is a `list[typing.Any]`.
+        ValueOf::new_unchecked(self.alloc_raw(list_avalue(array)).to_value())
+    }
+
     /// Allocate a list of these items, typed by them.
     #[inline]
     pub(crate) fn alloc_list_iter<T: StarlarkTypeExpr<'v>>(
@@ -232,7 +240,8 @@ impl<'v> Heap<'v> {
     fn alloc_list_values(self, elems: impl Iterator<Item = Value<'v>>) -> Value<'v> {
         let array = self.alloc_array(0);
         let list = self.alloc_raw(list_avalue(array));
-        list.0.extend(elems, self);
+        // SAFETY: the list was made here, and nothing else has it yet.
+        unsafe { list.0.extend_unchecked(elems, self) };
         list.to_value()
     }
 
@@ -251,4 +260,3 @@ impl<'v> Heap<'v> {
 }
 
 // Register vtable for FrozenList (special type not handled by #[starlark_value] macro).
-register_special_avalue_frozen!(crate::values::list::value::FrozenList, AValueFrozenList);

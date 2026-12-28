@@ -57,7 +57,6 @@ load(
 load(":apple_entitlements.bzl", "embeds_entitlements_in_binary", "entitlements_link_flags")
 load(":apple_rpaths.bzl", "get_rpath_flags_for_tests")
 load(":apple_sdk.bzl", "get_apple_sdk_name")
-load(":apple_sdk_metadata.bzl", "WatchSimulatorSdkMetadata")
 load(":debug.bzl", "AppleDebuggableInfo")
 load(":xcode.bzl", "apple_populate_xcode_attributes")
 load(":xctest_swift_support.bzl", "XCTestSwiftSupportInfo")
@@ -155,11 +154,10 @@ def apple_test_impl(ctx: AnalysisContext) -> [list[Provider], Promise]:
         expect(debug_info != None, "Expected `AppleDebuggableInfo` provider to be present")
 
         bundle_parts = part_list_output.parts
-        if not ctx.attrs.embed_xctest_frameworks_in_test_host_app and get_apple_sdk_name(ctx) != WatchSimulatorSdkMetadata.name:
+        if not ctx.attrs.embed_xctest_frameworks_in_test_host_app:
             # The XCTest frameworks should only be embedded in a single place,
             # either the test host (as per Xcode) or in the test itself
-            if test_host_app_bundle != None or read_root_config("apple", "exclude_xctest_libraries", "false").lower() != "true":
-                bundle_parts += get_test_frameworks_bundle_parts(ctx, xctest_swift_support_needed)
+            bundle_parts += get_test_frameworks_bundle_parts(ctx, xctest_swift_support_needed)
 
         for sanitizer_runtime_dylib in cxx_library_output.sanitizer_runtime_files:
             frameworks_destination = AppleBundleDestination("frameworks")
@@ -270,9 +268,7 @@ def _get_test_info(
 
     test_device_type = AppleTestDeviceType(ctx.attrs.test_device_type)
     if test_device_type == AppleTestDeviceType("default"):
-        # determine the device type from the sdk and platform
-        sdk_name = get_apple_sdk_name(ctx)
-        test_device_type = get_default_test_device(sdk = sdk_name, platform = ctx.attrs.default_target_platform)
+        test_device_type = get_default_test_device(sdk = get_apple_sdk_name(ctx))
     labels.append(tpx_label_for_test_device_type(test_device_type))
 
     remote_execution_properties = None # @oss-enable

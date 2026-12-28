@@ -74,7 +74,7 @@ struct TypeCheck {
     loads: HashMap<String, (Interface, FrozenModule)>,
 }
 
-/// A simple custom type for testing `StarlarkValueAsType` parameterization errors.
+/// A simple custom type for testing the error of a type object that is given type parameters.
 #[derive(
     derive_more::Display,
     Debug,
@@ -280,7 +280,7 @@ fn register_typecheck_globals(globals: &mut GlobalsBuilder) {
     }
 
     fn accepts_callable_named_xy<'v>(
-        #[starlark(require = pos)] f: StarlarkCallable<'v, NamedXy, NoneType>,
+        #[starlark(require = pos)] f: ValueOf<'v, StarlarkCallable<NamedXy, NoneType>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = f;
         Ok(NoneType)
@@ -782,6 +782,7 @@ def bad(s: str, b: bytes, r: range, t: tuple[int, ...], i: int):
     {s: i}[i]
     i in [s]
     i in {s: i}
+    set([s])[s]
 "#,
         );
 }

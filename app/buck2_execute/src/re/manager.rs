@@ -18,6 +18,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use allocative::Allocative;
+use buck2_common::cas_digest::DigestAlgorithm;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::async_once_cell::AsyncOnceCell;
 use buck2_core::buck2_env;
@@ -105,6 +106,9 @@ pub struct RemoteExecutionConfig {
     pub materialization_path_hint: AbsNormPathBuf,
     /// Whether Buck is running in paranoid mode.
     pub is_paranoid_mode: bool,
+    /// The algorithms that the digests which the client is given were computed with. They do
+    /// not say so themselves.
+    pub digest_algorithms: Vec<DigestAlgorithm>,
 }
 
 impl RemoteExecutionConfig {
@@ -210,6 +214,7 @@ impl ReConnectionManager {
         logs_dir_path: Option<AbsNormPathBuf>,
         materialization_path_hint: AbsNormPathBuf,
         is_paranoid_mode: bool,
+        digest_algorithms: Vec<DigestAlgorithm>,
     ) -> Self {
         Self {
             data: RwLock::new(Weak::new()),
@@ -221,6 +226,7 @@ impl ReConnectionManager {
                 logs_dir_path,
                 materialization_path_hint,
                 is_paranoid_mode,
+                digest_algorithms,
             },
         }
     }
@@ -343,6 +349,7 @@ pub struct UnconfiguredRemoteExecutionClient {
 pub struct ManagedRemoteExecutionClient {
     inner: UnconfiguredRemoteExecutionClient,
     pub use_case: RemoteExecutorUseCase,
+    budget_entity_override: Option<Arc<str>>,
     /// Built once per client; calls borrow it if they aren't associated with an action.
     no_action_metadata: Arc<RemoteExecutionMetadata>,
 }
@@ -352,6 +359,7 @@ impl UnconfiguredRemoteExecutionClient {
         ManagedRemoteExecutionClient {
             inner: self,
             use_case,
+            budget_entity_override: None,
             no_action_metadata: Arc::new(use_case.metadata(None)),
         }
     }
@@ -375,6 +383,15 @@ impl UnconfiguredRemoteExecutionClient {
 }
 
 impl ManagedRemoteExecutionClient {
+    /// Overrides the budget entity RE charges this client's remote executions to, when `Some`.
+    /// CAS traffic is not affected.
+    pub fn with_budget_entity_override(self, budget_entity_override: Option<Arc<str>>) -> Self {
+        Self {
+            budget_entity_override,
+            ..self
+        }
+    }
+
     pub async fn get_session_id(&self) -> buck2_error::Result<String> {
         self.inner.get_session_id().await
     }
@@ -468,7 +485,6 @@ impl ManagedRemoteExecutionClient {
         re_resource_units: Option<i64>,
         knobs: &ExecutorGlobalKnobs,
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
         priority: Option<i32>,
     ) -> buck2_error::Result<ExecuteResponseOrCancelled> {
         self.lock()?
@@ -480,6 +496,7 @@ impl ManagedRemoteExecutionClient {
                 dependencies,
                 re_gang_workers,
                 self.use_case,
+                self.budget_entity_override.as_deref(),
                 identity,
                 manager,
                 skip_cache_read,
@@ -488,7 +505,6 @@ impl ManagedRemoteExecutionClient {
                 re_resource_units,
                 knobs,
                 meta_internal_extra_params,
-                worker_tool_action_digest,
                 priority,
             )
             .await

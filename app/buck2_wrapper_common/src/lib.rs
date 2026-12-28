@@ -15,6 +15,8 @@
 
 #![feature(once_cell_try)]
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -45,28 +47,112 @@ pub use cleanall::cleanall_stale;
 pub use process::async_background_command;
 pub use process::background_command;
 pub use process::current_exe_for_exec;
+#[cfg(unix)]
+pub use process::inherit_across_exec;
 pub use process::restore_process_name_after_exec;
+pub use process::unblock_sigchld;
 
 pub const BUCK2_WRAPPER_ENV_VAR: &str = "BUCK2_WRAPPER";
+/// Set to `1` by a wrapper that maintains the per-isolation-dir rollout caches under
+/// [`SETTINGS_ROLLOUTS_DIR`]. When [`BUCK2_WRAPPER_ENV_VAR`] is set without this, the launching
+/// wrapper only refreshes [`SETTINGS_ROLLOUTS_FILENAME`].
+pub const BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS_ENV_VAR: &str = "BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS";
 /// Identifies the launching wrapper only when it matches the client's direct parent.
 pub const BUCK_WRAPPER_PID_ENV_VAR: &str = "BUCK_WRAPPER_PID";
 pub const BUCK_WRAPPER_UUID_ENV_VAR: &str = "BUCK_WRAPPER_UUID";
 pub const BUCK_WRAPPER_START_TIME_ENV_VAR: &str = "BUCK_WRAPPER_START_TIME";
 pub const BUCKD_LIFECYCLE: &str = "buckd.lifecycle";
 /// Set to `1` on the `buck2 clean --stale` processes that `cleanall --stale` spawns, so their
-/// clean-stale runs are logged with the cleanall origin. An env var rather than a flag because the
-/// spawned client may be an older release that would reject an unknown flag.
+/// clean-stale runs are logged with the cleanall origin and avoid replacing live daemons. An env
+/// var rather than a flag because the spawned client may be an older release that would reject an
+/// unknown flag.
 pub const BUCK2_CLEANALL_ENV_VAR: &str = "BUCK2_CLEANALL";
+/// Substring emitted on stderr when a command skips execution under no-replace daemon mode.
+pub const BUCK2_SKIPPED_LIVE_DAEMON_MARKER: &str = "not replacing live daemon";
 const BUCK2_TEST_HOME_DIR_ENV_VAR: &str = "BUCK2_TEST_HOME_DIR";
 /// Default buck2 isolation dir. Must match the `--isolation-dir` clap
 /// `default_value` in `app/buck2/src/lib.rs`; the default-isolation golden test
 /// (`denied.golden.stderr`) catches drift.
-pub const DEFAULT_ISOLATION_DIR: &str = "v2";
+pub use buck2_buck_out_layout::DEFAULT_ISOLATION_DIR;
 pub const CLEAN_STALE_HELP: &str =
     "Delete artifacts from buck-out using the configured clean-stale policy";
 pub const EXPERIMENTS_FILENAME: &str = "experiments_from_buck_start";
 pub const DOT_BUCKCONFIG_D: &str = ".buckconfig.d";
+/// The settings rollout cache the wrapper writes for Buck2 binaries that predate
+/// per-isolation-dir caches. Its rollouts never depend on the isolation dir.
 pub const SETTINGS_ROLLOUTS_FILENAME: &str = ".bucksettings.rollouts";
+
+/// The directory, under the Buck2 home dir, holding the settings rollout caches Buck2 reads
+/// with per-isolation-dir support: one file per isolation dir under `isolation-dirs/`, plus
+/// `unidaemon` for a daemon shared between isolation dirs. The subdirectory keeps an
+/// isolation dir named `unidaemon` from aliasing the shared-daemon cache.
+pub const SETTINGS_ROLLOUTS_DIR: &str = ".buck/bucksettings-rollouts";
+
+/// The file in [`SETTINGS_ROLLOUTS_DIR`] holding the rollouts that never depend on the
+/// isolation dir, read by a Buck2 that shares one daemon between isolation dirs.
+pub const UNIDAEMON_SETTINGS_ROLLOUTS_FILENAME: &str = "unidaemon";
+
+/// The settings rollout cache path, relative to the Buck2 home dir, for invocations in
+/// `isolation_dir`.
+pub fn settings_rollouts_filename(isolation_dir: &str) -> String {
+    format!("{SETTINGS_ROLLOUTS_DIR}/isolation-dirs/{isolation_dir}")
+}
+
+/// The settings rollout cache path, relative to the Buck2 home dir, for a daemon shared
+/// between isolation dirs.
+pub fn unidaemon_settings_rollouts_filename() -> String {
+    format!("{SETTINGS_ROLLOUTS_DIR}/{UNIDAEMON_SETTINGS_ROLLOUTS_FILENAME}")
+}
+
+/// Whether this process is running in a Sandcastle CI job environment.
+///
+/// Shared between the wrapper (which decides whether to write job-scoped caches under
+/// `buck-out/.wrapper_cache`) and Buck2 (which decides whether to read them).
+pub fn is_sandcastle() -> bool {
+    is_sandcastle_from_env(
+        std::env::var_os("SANDCASTLE").as_deref(),
+        std::env::var_os("TW_JOB_USER").as_deref(),
+        std::env::var_os("SKYCASTLE_WORKFLOW_RUN_ID").as_deref(),
+    )
+}
+
+fn is_sandcastle_from_env(
+    sandcastle: Option<&OsStr>,
+    tw_job_user: Option<&OsStr>,
+    skycastle_workflow_run_id: Option<&OsStr>,
+) -> bool {
+    sandcastle == Some(OsStr::new("1"))
+        || tw_job_user == Some(OsStr::new("sandcastle"))
+        || skycastle_workflow_run_id.is_some()
+}
+
+/// The directory in a CI job's `buck-out`, next to the wrapper's cache, holding the job's
+/// settings rollout caches in the same layout as [`SETTINGS_ROLLOUTS_DIR`] under a home dir:
+/// one file per isolation dir under `isolation-dirs/`, plus `unidaemon`, plus the legacy
+/// [`SETTINGS_ROLLOUTS_FILENAME`]. In a CI job ([`is_sandcastle`]), when any of them exists,
+/// buck2 reads them in place of the home directory caches, which CI jobs can share.
+pub fn job_rollouts_dir(project_root: &Path) -> PathBuf {
+    project_root.join("buck-out").join(".wrapper_cache")
+}
+
+/// The settings rollouts file the wrapper writes for one CI job, in its `buck-out` next to the
+/// wrapper's cache. It holds the rollouts that never depend on the isolation dir, and seals
+/// the job's rollouts when it exists empty.
+pub fn job_settings_rollouts_path(project_root: &Path) -> PathBuf {
+    job_rollouts_dir(project_root).join(SETTINGS_ROLLOUTS_FILENAME)
+}
+
+/// The CI job's settings rollout cache path for invocations in `isolation_dir`, in its
+/// `buck-out` next to the wrapper's cache.
+pub fn job_isolation_dir_rollouts_path(project_root: &Path, isolation_dir: &str) -> PathBuf {
+    job_rollouts_dir(project_root).join(settings_rollouts_filename(isolation_dir))
+}
+
+/// The CI job's settings rollout cache path for a daemon shared between isolation dirs, in
+/// its `buck-out` next to the wrapper's cache.
+pub fn job_unidaemon_rollouts_path(project_root: &Path) -> PathBuf {
+    job_rollouts_dir(project_root).join(unidaemon_settings_rollouts_filename())
+}
 
 /// Returns the home directory used for Buck2 state.
 pub fn buck2_home_dir() -> Option<PathBuf> {
@@ -154,7 +240,7 @@ impl KillallFilter {
 ///
 /// Like clap, the last occurrence wins when the flag is given both before and after the
 /// subcommand, and arguments after `--` belong to the program being run, not to buck2.
-fn parse_isolation_dir(cmd: &[String]) -> Option<String> {
+pub fn parse_isolation_dir(cmd: &[String]) -> Option<String> {
     let mut isolation_dir = None;
     let mut args = cmd.iter();
     while let Some(arg) = args.next() {
@@ -410,6 +496,61 @@ pub fn killall(who_is_asking: WhoIsAsking, filter: &KillallFilter, write: impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_settings_rollouts_filename() {
+        assert_eq!(
+            settings_rollouts_filename(DEFAULT_ISOLATION_DIR),
+            ".buck/bucksettings-rollouts/isolation-dirs/v2",
+            "the default isolation dir has its own cache too"
+        );
+        assert_eq!(
+            settings_rollouts_filename("custom"),
+            ".buck/bucksettings-rollouts/isolation-dirs/custom"
+        );
+        assert_eq!(
+            unidaemon_settings_rollouts_filename(),
+            ".buck/bucksettings-rollouts/unidaemon"
+        );
+        let project = Path::new("/repo");
+        assert_eq!(
+            job_isolation_dir_rollouts_path(project, "custom"),
+            PathBuf::from(
+                "/repo/buck-out/.wrapper_cache/.buck/bucksettings-rollouts/isolation-dirs/custom"
+            )
+        );
+        assert_eq!(
+            job_unidaemon_rollouts_path(project),
+            PathBuf::from("/repo/buck-out/.wrapper_cache/.buck/bucksettings-rollouts/unidaemon")
+        );
+        assert_eq!(
+            job_settings_rollouts_path(project),
+            PathBuf::from("/repo/buck-out/.wrapper_cache/.bucksettings.rollouts")
+        );
+    }
+
+    #[test]
+    fn test_is_sandcastle_from_env() {
+        for (sandcastle, tw_job_user, skycastle, expected) in [
+            (None, None, None, false),
+            (Some("1"), None, None, true),
+            (Some("0"), None, None, false),
+            (None, Some("sandcastle"), None, true),
+            (None, Some("other"), None, false),
+            (None, None, Some("12345"), true),
+            (None, None, Some(""), true),
+        ] {
+            assert_eq!(
+                is_sandcastle_from_env(
+                    sandcastle.map(OsStr::new),
+                    tw_job_user.map(OsStr::new),
+                    skycastle.map(OsStr::new),
+                ),
+                expected,
+                "SANDCASTLE={sandcastle:?}, TW_JOB_USER={tw_job_user:?}, SKYCASTLE_WORKFLOW_RUN_ID={skycastle:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_isolation_dir() {

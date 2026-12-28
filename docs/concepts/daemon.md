@@ -32,9 +32,7 @@ separate output and cache state. The key accepts a hostname share such as
 testing; every client of a host then agrees on its routing. Hosts that cannot
 run a shared daemon (today: anything but Linux) keep one daemon per isolation
 directory whatever the share says, as does `--no-buckd`. The `daemon_routing`
-command metadata records the mode in use. A shared daemon runs the disk-state
-materializer whatever `[buck2] materializer_v2_version` says of its rollout;
-unshared daemons follow that rollout.
+command metadata records the mode in use.
 
 A tenant is a `(project root, isolation directory)` pair. Clients select the
 shared daemon by a compatibility key, a BLAKE3 hash of the binary version, user
@@ -50,7 +48,8 @@ to learn which namespace and generation serve the tenant, and sends that
 generation with every command; the proxy's connection files are the only
 record of the tenant. Routing is a daemon startup setting, so a daemon only
 serves tenants routed the same way. So is the `[buck2_re_client]` section of
-the root `.buckconfig`, apart from `override_use_case`: tenants that configure
+the root `.buckconfig`, apart from `override_use_case` and
+`override_budget_entity`, which apply per command: tenants that configure
 remote execution differently do not share a daemon.
 
 `buck2 kill` evicts the selected tenant from the daemon and cancels its work.

@@ -200,6 +200,7 @@ export const sidebars: SidebarsConfig = {
             'users/build_observability/interactive_console',
             'users/build_observability/logging',
             'users/build_observability/build_report',
+            'users/build_observability/action_graph',
             isInternal() ? 'users/build_observability/observability' : null,
             isInternal() ? 'users/build_observability/scuba' : null,
             isInternal() ? 'users/build_observability/derived_user_tables' : null,
@@ -240,7 +241,18 @@ export const sidebars: SidebarsConfig = {
         'rule_authors/transitive_sets',
         'rule_authors/configurations',
         'rule_authors/configuration_transitions',
-        'rule_authors/execution_groups',
+        {
+          type: 'category' as const,
+          label: 'Execution Groups',
+          collapsed: false,
+          link: {
+            type: 'doc',
+            id: 'rule_authors/execution_groups',
+          },
+          items: [
+            'rule_authors/execution_groups/test_machine',
+          ],
+        },
         'rule_authors/custom_macros',
         'rule_authors/dynamic_dependencies',
         'rule_authors/anon_targets',

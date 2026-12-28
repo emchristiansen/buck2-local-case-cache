@@ -86,16 +86,41 @@ pub fn mid_ellipsis(s: &str, max: usize) -> String {
     out
 }
 
+/// How long ago something happened, for a list a reader scans for the command they just ran:
+/// `just now`, `5 min ago`, `3 hr ago`, `2 days ago`. One unit, rounded down.
+pub fn ago(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..3_600 => format!("{} min ago", secs / 60),
+        3_600..86_400 => format!("{} hr ago", secs / 3_600),
+        86_400..172_800 => "1 day ago".to_owned(),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
 /// Thousands-separated integer ("599,968") — sortable on the raw value.
 pub fn count(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
+    grouped(&n.to_string())
+}
+
+/// A number as it was formatted, with a comma between each three digits before its point:
+/// "-5314130.40" becomes "-5,314,130.40". A sign and what follows the point stay as they are.
+pub(crate) fn grouped(number: &str) -> String {
+    let (sign, rest) = match number.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", number),
+    };
+    let (whole, fraction) = rest.split_at(rest.find('.').unwrap_or(rest.len()));
+    let mut out = String::with_capacity(number.len() + whole.len() / 3);
+    out.push_str(sign);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
     }
+    out.push_str(fraction);
     out
 }
 
@@ -177,11 +202,26 @@ mod tests {
     }
 
     #[test]
+    fn ago_names_one_unit_rounded_down() {
+        let ago = |secs| super::ago(std::time::Duration::from_secs(secs));
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 min ago");
+        assert_eq!(ago(3_599), "59 min ago");
+        assert_eq!(ago(3_600), "1 hr ago");
+        assert_eq!(ago(86_399), "23 hr ago");
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(172_800), "2 days ago");
+    }
+
+    #[test]
     fn counts_group_thousands() {
         assert_eq!(count(0), "0");
         assert_eq!(count(999), "999");
         assert_eq!(count(1_000), "1,000");
         assert_eq!(count(599_968), "599,968");
         assert_eq!(count(1_601_203), "1,601,203");
+        assert_eq!(grouped("-123456.7891"), "-123,456.7891");
+        assert_eq!(grouped("inf"), "inf");
     }
 }

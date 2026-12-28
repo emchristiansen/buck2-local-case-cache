@@ -13,7 +13,7 @@ load(
     "CGoBuildContext",  # @Unused used as type
     "build_cgo",
 )
-load(":compile.bzl", "GoPkgCompileInfo", "get_inherited_compile_pkgs", "infer_package_root")
+load(":compile.bzl", "get_inherited_compile_pkgs", "infer_package_root")
 load(
     ":coverage.bzl",
     "GoCoverageMode",  # @Unused used as type
@@ -22,8 +22,19 @@ load(
 load(":go_error_handler.bzl", "go_build_error_handler")
 load(":go_list.bzl", "GoListDynamicValue", "GoListOut", "go_list")
 load(":package_root.bzl", "strip_package_root")
-load(":packages.bzl", "GoPackageInfo", "GoPkg", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports", "make_compile_importcfg", "merge_pkgs")
-load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
+load(
+    ":packages.bzl",
+    "GoPkg",
+    "GoPkgDriverInfo",
+    "GoPkgDynamicValue",
+    "GoStdlib",
+    "GoStdlibDynamicValue",
+    "get_inherited_driver_infos",
+    "implicit_imports",
+    "make_compile_importcfg",
+    "merge_pkgs",
+)
+load(":toolchain.bzl", "GoToolchainInfo", "GoVersion", "get_toolchain_env_vars")
 
 GoBuildConfig = record(
     compiler_flags = field(list[str], []),
@@ -51,7 +62,7 @@ def declare_package_build(
     pkgs: dict[str, GoPkg] = {},
     deps: list[Dependency] = [],
     cgo_gen_dir_name: str = "cgo_gen",
-) -> (GoPkg, GoPackageInfo, Artifact):
+) -> (GoPkg, GoPkgDriverInfo, Artifact):
     actions = ctx.actions
     target_label = ctx.label
     go_toolchain = ctx.attrs._go_toolchain[GoToolchainInfo]
@@ -86,7 +97,7 @@ def declare_package_build(
         get_inherited_compile_pkgs(deps),
     ])
 
-    actions.dynamic_output_new(
+    go_pkg_value = actions.dynamic_output_new(
         _build_package_action(
             target_label = target_label,
             pkg_import_path = pkg_import_path,
@@ -97,6 +108,7 @@ def declare_package_build(
             config = config,
             deps_pkgs = all_pkgs,
             go_toolchain = go_toolchain,
+            go_version_value = go_toolchain.version,
             go_stdlib_value = go_stdlib.dynamic_value,
             go_list_value = go_list_value,
             cgo_gen_dir = cgo_gen_dir.as_output(),
@@ -114,11 +126,12 @@ def declare_package_build(
             export_file = out_x,
             export_file_shared = out_shared_x,
             coverage_instrumented = config.coverage_enabled and config.coverage_mode != None,
+            dynamic_value = go_pkg_value,
         ),
-        GoPackageInfo(
+        GoPkgDriverInfo(
             build_out = out_x,
             cgo_gen_dir = cgo_gen_dir,
-            deps = {d[GoPackageInfo].pkg_import_path: d[GoPackageInfo] for d in deps if GoPkgCompileInfo in d and GoPackageInfo in d},
+            deps = get_inherited_driver_infos(deps),
             label = target_label,
             pkg_import_path = pkg_import_path,
             go_list_value = go_list_value,
@@ -138,6 +151,7 @@ def _build_package_action_impl(
     config: GoBuildConfig,
     deps_pkgs: dict[str, GoPkg],
     go_toolchain: GoToolchainInfo,
+    go_version_value: ResolvedDynamicValue,
     go_list_value: ResolvedDynamicValue,
     go_stdlib_value: ResolvedDynamicValue,
     cgo_gen_dir: OutputArtifact,
@@ -162,6 +176,7 @@ def _build_package_action_impl(
         cgo_gen_dir = cgo_gen_dir,
         target_label = target_label,
         go_toolchain = go_toolchain,
+        go_version = go_version_value.providers[GoVersion],
         cgo_build_context = cgo_build_context,
         go_list = go_list_for_build(go_list, config.with_tests),
         params = BuildPackageParams(
@@ -187,7 +202,7 @@ def _build_package_action_impl(
     actions.copy_file(out_shared_x, result.x_file_shared)
     actions.copy_file(out_shared_a, result.a_file_shared)
 
-    return []
+    return [GoPkgDynamicValue(imports = result.imports)]
 
 _build_package_action = dynamic_actions(
     impl = _build_package_action_impl,
@@ -206,6 +221,7 @@ _build_package_action = dynamic_actions(
         # Dynamic Values
         "go_list_value": dynattrs.dynamic_value(),  # GoListDynamicValue
         "go_stdlib_value": dynattrs.dynamic_value(),  # GoStdlibDynamicValue
+        "go_version_value": dynattrs.dynamic_value(),  # GoVersion
         # Outputs
         "cgo_gen_dir": dynattrs.output(),
         "out_a": dynattrs.output(),
@@ -272,6 +288,7 @@ BuildPackageResult = record(
     x_file = field(Artifact),
     a_file_shared = field(Artifact),
     x_file_shared = field(Artifact),
+    imports = field(set[str]),
 )
 
 # Packages with forward declarations resolved at runtime.
@@ -294,6 +311,7 @@ def build_package(
     cgo_gen_dir: OutputArtifact,
     target_label: Label,
     go_toolchain: GoToolchainInfo,
+    go_version: GoVersion,
     cgo_build_context: CGoBuildContext | None,
     go_list: BuildPackageGoList,
     params: BuildPackageParams,
@@ -344,10 +362,11 @@ def build_package(
         c_files = c_cxx_files,
         c_flags = go_list.cgo_cflags,
         cpp_flags = go_list.cgo_cppflags,
-        anon_targets_allowed = False,
     )
 
-    symabis = _symabis(actions, go_toolchain, params.pkg_import_path, params.main, s_files, go_list.h_files, params.assembler_flags)
+    symabis = _symabis(
+        actions, go_toolchain, go_version, params.pkg_import_path, params.main, params.standard, s_files, go_list.h_files, params.assembler_flags
+    )
 
     embedcfg = _embedcfg(actions, go_toolchain, params.pkg_import_path, params.package_root, params.embed_srcs, go_list.embed_patterns)
 
@@ -362,17 +381,17 @@ def build_package(
     # is identical for the shared and non-shared variants, so they share it.
     srcs_argsfile = actions.write("srcs.go_package_argsfile", go_files_to_compile, has_content_based_path = True) if go_files_to_compile else None
 
+    required_imports = go_list.imports | implicit_imports(
+        pkg_name = go_list.pkg_name,
+        pkg_import_path = params.pkg_import_path,
+        standard = params.standard,
+        has_cgo_files = len(go_list.cgo_files) > 0,
+        coverage_enabled = params.coverage_enabled,
+        coverage_mode = params.coverage_mode,
+    )
+
     def build_variant(shared: bool) -> (Artifact, Artifact):
         build_variant_id = "shared" if shared else "non-shared"  # use  tomake artifacts and actions unique
-
-        required_imports = go_list.imports | implicit_imports(
-            pkg_name = go_list.pkg_name,
-            pkg_import_path = params.pkg_import_path,
-            standard = params.standard,
-            has_cgo_files = len(go_list.cgo_files) > 0,
-            coverage_enabled = params.coverage_enabled,
-            coverage_mode = params.coverage_mode,
-        )
 
         importcfg = make_compile_importcfg(
             actions = actions,
@@ -385,6 +404,7 @@ def build_package(
         go_x_file, go_a_file, asmhdr = _compile(
             actions = actions,
             go_toolchain = go_toolchain,
+            go_version = go_version,
             pkg_import_path = params.pkg_import_path,
             main = params.main,
             go_srcs = go_files_to_compile,
@@ -406,7 +426,18 @@ def build_package(
         )
 
         asm_o_files = _asssembly(
-            actions, go_toolchain, params.pkg_import_path, params.main, s_files, go_list.h_files, asmhdr, params.assembler_flags, shared, build_variant_id
+            actions,
+            go_toolchain,
+            go_version,
+            params.pkg_import_path,
+            params.main,
+            params.standard,
+            s_files,
+            go_list.h_files,
+            asmhdr,
+            params.assembler_flags,
+            shared,
+            build_variant_id,
         )
 
         return go_x_file, _pack(actions, go_toolchain, params.pkg_import_path, go_a_file, cgo_o_files + asm_o_files + go_list.syso_files, build_variant_id)
@@ -420,6 +451,7 @@ def build_package(
         x_file = non_shared_x,
         a_file_shared = shared_a,
         x_file_shared = shared_x,
+        imports = required_imports,
     )
 
 # Keep in sync with https://github.com/golang/go/blob/go1.26.0/src/cmd/go/internal/test/test.go#L941
@@ -441,6 +473,7 @@ _libfuzzer_exclude_list = set([
 def _compile(
     actions: AnalysisActions,
     go_toolchain: GoToolchainInfo,
+    go_version: GoVersion,
     pkg_import_path: str,
     main: bool,
     go_srcs: list[Artifact],
@@ -472,7 +505,7 @@ def _compile(
     asmhdr = actions.declare_output("__asmhdr__{}/go_asm.h".format(build_variant_id), has_content_based_path = True) if gen_asmhdr else None
 
     trimpath = cmd_args("%cwd%", delimiter = ";")
-    if go_toolchain.version and go_toolchain.version.minor < 27:
+    if go_version.minor < 27:
         # Before Go 1.27, the compiler resolves //line paths against cwd.
         trimpath.add([cmd_args(cmd_args(src, relative_to = cgo_gen_dir), src, delimiter = "=>") for src in cgo_srcs])
 
@@ -519,8 +552,10 @@ def _compile(
 def _symabis(
     actions: AnalysisActions,
     go_toolchain: GoToolchainInfo,
+    go_version: GoVersion,
     pkg_import_path: str,
     main: bool,
+    standard: bool,
     s_files: list[Artifact],
     h_files: list[Artifact],
     assembler_flags: list[str],
@@ -541,7 +576,7 @@ def _symabis(
         "--",
         go_toolchain.assembler_flags,
         assembler_flags,
-        _asm_args(go_toolchain, pkg_import_path, main, False),  # flag -shared doesn't matter for symabis
+        _asm_args(go_toolchain, go_version, pkg_import_path, main, standard, shared = False),  # flag -shared doesn't matter for symabis
         "-gensymabis",
         ["-o", symabis.as_output()],
         ["-I", cmd_args(fake_asmhdr, parent = 1)],
@@ -558,8 +593,10 @@ def _symabis(
 def _asssembly(
     actions: AnalysisActions,
     go_toolchain: GoToolchainInfo,
+    go_version: GoVersion,
     pkg_import_path: str,
     main: bool,
+    standard: bool,
     s_files: list[Artifact],
     h_files: list[Artifact],
     asmhdr: Artifact | None,
@@ -583,7 +620,7 @@ def _asssembly(
             "--",
             go_toolchain.assembler_flags,
             assembler_flags,
-            _asm_args(go_toolchain, pkg_import_path, main, shared),
+            _asm_args(go_toolchain, go_version, pkg_import_path, main, standard, shared),
             ["-o", o_file.as_output()],
             ["-I", cmd_args(asmhdr, parent = 1)] if asmhdr else [],  # can it actually be None?
             [cmd_args(h_files, parent = 1, prepend = "-I")] if h_files else [],
@@ -656,12 +693,12 @@ def _embedcfg(
 
     return embedcfg.with_associated_artifacts([srcs_dir])
 
-def _asm_args(go_toolchain: GoToolchainInfo, pkg_import_path: str, main: bool, shared: bool):
+def _asm_args(go_toolchain: GoToolchainInfo, go_version: GoVersion, pkg_import_path: str, main: bool, standard: bool, shared: bool):
     return [
         ["-p", "main" if main else pkg_import_path],
-        ["-I", go_toolchain.env_go_root.project("pkg/include")] if go_toolchain.env_go_root else [],
+        ["-I", go_toolchain.env_go_root.project("pkg/include")],
         ["-D", "GOOS_" + go_toolchain.env_go_os] if go_toolchain.env_go_os else [],
         ["-D", "GOARCH_" + go_toolchain.env_go_arch] if go_toolchain.env_go_arch else [],
         ["-shared"] if shared else [],
-        ["-std"] if go_toolchain.version and go_toolchain.version.minor >= 27 else [],  # todo: safe to remove once go1.28 is released
+        ["-std"] if standard and go_version.minor >= 27 else [],
     ]

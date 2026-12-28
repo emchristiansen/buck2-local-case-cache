@@ -99,7 +99,7 @@ impl Default for TopicArgs<'_> {
             action: None,
             target: None,
             cprank: CpRankOpts::default(),
-            cascade_steps: 20,
+            cascade_steps: sim::DEFAULT_CASCADE_STEPS,
         }
     }
 }
@@ -211,6 +211,11 @@ fn detail_record(f: &Facts, e: u32) -> anyhow::Result<Value> {
         a.len as usize <= MAX_DETAIL_RECORD_BYTES,
         "action record exceeds the {MAX_DETAIL_RECORD_BYTES}-byte detail limit"
     );
+    anyhow::ensure!(
+        f.tr.holds_row(a),
+        "this build was read in one pass, which keeps the whole row of one action only: the \
+         one that was asked for by name when the build was loaded"
+    );
     let mut reader = f.tr.source_reader()?;
     reader.seek(std::io::SeekFrom::Start(a.off))?;
     let mut bytes = vec![0; a.len as usize];
@@ -262,7 +267,6 @@ fn action_detail(f: &Facts, query: Option<&str>, q: &quality::Quality) -> Value 
         Dep::Trace,
         Claim::Measurement,
         if complete { "available" } else { "partial" },
-        None,
         activity.covered_us.zip(activity.duration_us).map(|(n, d)| vec![("action-microseconds-covered-by-observations", n as u64, d as u64)]).unwrap_or_default(),
         limits,
         json!({
@@ -394,8 +398,8 @@ fn data_moved_json(f: &Facts, e: u32) -> Value {
 }
 
 /// A reproducible counterpart to the GUI cascade, starting from recorded
-/// weights. Only twenty compact rows survive; graph edges and per-step
-/// weight/path snapshots are never copied into the output.
+/// weights. Only compact rows survive, [`sim::MAX_CASCADE_STEPS`] at most; graph
+/// edges and per-step weight/path snapshots are never copied into the output.
 fn cascade_json(tr: &Trace, b: &dag::DagBundle, requested: usize, topk: usize) -> Value {
     let limit = requested.min(sim::MAX_CASCADE_STEPS);
     let mut cascade = sim::GreedyCascade::new(&b.dag, b.dag.weight_us.clone(), limit);
@@ -493,36 +497,22 @@ pub fn export(
             "Not applicable: this command recorded no completed actions. Use command-profile for recorded lifecycle, loading, analysis and resource evidence.".to_owned(),
         ]));
     }
-    let failed = f
-        .sel
-        .iter()
-        .filter(|&&e| f.act(e).flags & F_FAILED != 0)
-        .count();
-    let hits = f
-        .sel
-        .iter()
-        .filter(|&&e| f.act(e).flags & F_CACHE_HIT != 0)
-        .count();
-    let start = f.sel.iter().map(|&e| f.act(e).ts).min();
-    let end = f
-        .sel
-        .iter()
-        .map(|&e| f.act(e).ts.saturating_add(f.dur(e)))
-        .max();
-    let span = start.zip(end).map_or(0, |(a, b)| b.saturating_sub(a));
+    let selected = f.tr.selected_summary(f.run.as_deref());
     out.insert(
         "trace".into(),
         json!({
             "path": tr.path,
             "actions": nsel,
             "file_layout_lanes": tr.lanes.len(),
-            "span_us": span,
+            "span_us": selected.span_us,
             "t0_abs_us": tr.run_origin_us(run),
             "timestamp_clock": "client epoch microseconds; executor timestamps are separately labelled",
-            "failed": failed,
-            "cache_hits": hits,
+            "failed": selected.failed,
+            "cache_hits": selected.cache_hits,
             "run": f.run,
             "outcome": sel_run.map(|r| r.outcome.as_str()),
+            // which conversion this is, as the trace's header has it
+            "capture": sel_run.and_then(|r| r.capture.as_deref()),
             "dep_capture": sel_run.and_then(|r| r.dep_capture.as_ref()).map(|c| c.to_json()),
             "graph": g.map(|g| json!({
                 "path": g.path,
@@ -532,6 +522,18 @@ pub fn export(
             })),
         }),
     );
+    // a key that only a command that ran tests has
+    if let Some(tests) = sel_run.and_then(|r| r.tests.as_ref()) {
+        out["trace"]["tests"] = tests.clone();
+    }
+    // and one that only a log with events of buck2's memory-pressure scheduler has
+    if let Some(guard) = sel_run.and_then(|r| r.guard.as_ref()) {
+        out["trace"]["guard"] = guard.clone();
+    }
+    // and one that only a command with rows for its own steps has
+    if let Some(steps) = sel_run.and_then(|r| r.steps.as_ref()) {
+        out["trace"]["steps"] = steps.clone();
+    }
 
     if let Some(e) = &f.x.source_error {
         for &topic in TOPICS.iter().filter(|&&topic| requested(topic)) {
@@ -599,7 +601,6 @@ pub fn export(
                         Dep::Trace,
                         Claim::Measurement,
                         if incomplete { "partial" } else { "available" },
-                        None,
                         Vec::new(),
                         limitations,
                         data,
@@ -630,7 +631,6 @@ pub fn export(
                 if g.is_some() { Dep::Graph } else { Dep::Trace },
                 Claim::Measurement,
                 part,
-                None,
                 if nsel == 0 {
                     Vec::new()
                 } else {
@@ -654,7 +654,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                None,
                 vec![args_cov],
                 args_lim(),
                 Value::Array(
@@ -690,7 +689,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 if with_cat < nsel { "partial" } else { part },
-                None,
                 vec![("actions-with-category", with_cat, nsel.max(1))],
                 lims,
                 Value::Array(
@@ -716,7 +714,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                None,
                 vec![args_cov],
                 args_lim(),
                 Value::Array(
@@ -752,7 +749,6 @@ pub fn export(
                 } else {
                     "available"
                 },
-                None,
                 vec![(
                     "actions-with-stages",
                     r.with_stages as u64,
@@ -787,9 +783,8 @@ pub fn export(
                 {
                     Some(path) => reported_critical_path(tr, path),
                     None => refused(vec![
-                        "needs the dependency graph (a sibling *-graph.json, or --graph=); \
-                         an auto-discovered sidecar that failed to load was ignored with a \
-                         warning on stderr"
+                        "needs the dependency graph (recorded with --log-action-graph); a \
+                         graph that could not be used was left out with a warning on stderr"
                             .into(),
                     ]),
                 },
@@ -803,7 +798,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::LongestPath,
                             "available",
-                            None,
                             Vec::new(),
                             Vec::new(),
                             json!({
@@ -852,7 +846,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                None,
                 vec![args_cov],
                 args_lim(),
                 Value::Array(idx.iter().map(|&e| data_moved_json(f, e)).collect()),
@@ -883,7 +876,6 @@ pub fn export(
                     Dep::Trace,
                     Claim::Measurement,
                     if with < nsel as usize { "partial" } else { part },
-                    None,
                     vec![("actions-with-maxrss", with as u64, nsel.max(1))],
                     {
                         let mut lims = args_lim();
@@ -928,7 +920,6 @@ pub fn export(
                     } else {
                         "available"
                     },
-                    None,
                     vec![(
                         "actions-with-queue-stage",
                         q.covered as u64,
@@ -963,7 +954,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 if o.n < nsel as usize { "partial" } else { part },
-                None,
                 vec![("actions-with-admission-measurements", o.n as u64, nsel)],
                 vec!["Client-side execution admission, not the RE server queue. Sums overlap across actions and are not build wall time; measured zero waits remain included.".into()],
                 json!({
@@ -984,7 +974,7 @@ pub fn export(
             None => out.insert(
                 "whatif".into(),
                 refused(vec![
-                    "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                    "needs the dependency graph (recorded with --log-action-graph)".into(),
                 ]),
             ),
             Some(_) => match stitch() {
@@ -1014,7 +1004,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::Savings,
                             if full { "available" } else { "partial" },
-                            None,
                             vec![(
                                 "action-nodes-with-stages",
                                 rep.n_with_stages as u64,
@@ -1050,7 +1039,7 @@ pub fn export(
     if asked("cp-rank") {
         let v = match g {
             None => refused(vec![
-                "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                "needs the dependency graph (recorded with --log-action-graph)".into(),
             ]),
             Some(_) => match stitch() {
                 None => refused(vec!["nothing to stitch for the selected run".into()]),
@@ -1097,7 +1086,6 @@ pub fn export(
                                 Dep::Graph,
                                 Claim::Savings,
                                 if recorded < total { "partial" } else { "available" },
-                                None,
                                 vec![("action-nodes-with-admission-measurements", recorded as u64, total as u64)],
                                 {
                                     let mut lims = lims;
@@ -1142,7 +1130,6 @@ pub fn export(
                                     Dep::Graph,
                                     Claim::Savings,
                                     "available",
-                                    None,
                                     Vec::new(),
                                     lims,
                                     json!({"simulate": {
@@ -1179,7 +1166,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::Savings,
                             "available",
-                            None,
                             Vec::new(),
                             lims,
                             json!({
@@ -1224,7 +1210,7 @@ pub fn export(
         } else {
             match g {
                 None => refused(vec![
-                    "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                    "needs the dependency graph (recorded with --log-action-graph)".into(),
                 ]),
                 Some(_) => match stitch() {
                     None => refused(vec!["nothing to stitch for the selected run".into()]),
@@ -1246,7 +1232,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::Savings,
                             "available",
-                            None,
                             Vec::new(),
                             lims,
                             cascade_json(tr, b, ta.cascade_steps, topk),
@@ -1301,7 +1286,6 @@ pub fn export(
                     } else {
                         "available"
                     },
-                    None,
                     vec![
                         ("actions-that-retried", c.actions as u64, nsel.max(1)),
                         (
@@ -1397,7 +1381,6 @@ pub fn export(
                 } else {
                     "available"
                 },
-                None,
                 vec![(
                     "actions-with-stages",
                     rep.with_stages as u64,
@@ -1445,7 +1428,7 @@ pub fn export(
                 out.insert(
                     "blast".into(),
                     refused(vec![
-                        "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                        "needs the dependency graph (recorded with --log-action-graph)".into(),
                     ]),
                 );
             }
@@ -1486,7 +1469,6 @@ pub fn export(
                             } else {
                                 "available"
                             },
-                            None,
                             vec![("actions-with-target-label", labeled, nsel.max(1))],
                             {
                                 let mut lims = lims();
@@ -1530,7 +1512,6 @@ pub fn export(
                         } else {
                             "available"
                         },
-                        None,
                         vec![(
                             "uploading-actions-with-breakdown",
                             r.n_with_breakdown as u64,
@@ -1686,6 +1667,21 @@ fn command_rows(f: &Facts) -> Vec<analyses::OverviewRow> {
             for phase in &profile.phases {
                 add("Recorded phase", phase_line(phase));
             }
+        }
+        if let Some(tests) = analyses::tests_overview(run.tests.as_ref(), run.ts) {
+            for row in analyses::tests_rows(tests) {
+                add(row.key, row.value);
+            }
+        }
+        if let Some(held) = analyses::guard_overview(run.guard.as_ref()) {
+            add("Memory holds", held.row);
+        }
+        let dropped = run
+            .command_profile
+            .as_ref()
+            .map_or(0, |profile| profile.dropped_lifecycle);
+        if let Some(steps) = analyses::steps_overview(run.steps.as_ref(), dropped) {
+            add("Command steps", steps);
         }
     }
     add("Action analyses", "not applicable: no completed actions recorded; use --json=command-profile for retained command evidence".into());
@@ -1899,7 +1895,7 @@ mod tests {
     }
 
     fn trace_rows(rows: &[Value]) -> (Trace, analyses::Extras) {
-        let path = crate::temp_path("export-review-trace.json");
+        let (path, _scratch) = crate::scratch_path("export-review-trace.json");
         let body = rows
             .iter()
             .map(Value::to_string)
@@ -1908,7 +1904,6 @@ mod tests {
         std::fs::write(&path, format!("[\n{body}\n]\n")).unwrap();
         let tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
         let x = analyses::load_extras(&tr);
-        std::fs::remove_file(path).unwrap();
         (tr, x)
     }
 
@@ -2034,7 +2029,7 @@ mod tests {
             &f,
             None,
             None,
-            &["upload".into()],
+            &["upload".into(), "findings".into()],
             20,
             &TopicArgs::default(),
         );
@@ -2045,6 +2040,39 @@ mod tests {
             "{data}"
         );
         assert_eq!(data["uploads_beside_local_attempt_truncated"], false);
+        let findings = value["findings"]["data"]["findings"].as_array().unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["class"] == "local_race_upload_wait"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn the_header_and_the_overview_count_the_failures_and_cache_hits_of_the_selected_run() {
+        let mut tr = crate::parse::parse(&fixture("smoke-trace.json")).unwrap();
+        // one failure more: the fixture has one failure and one cache hit
+        let y = tr.names.iter().position(|n| n == "y (rustc emit)").unwrap();
+        for act in tr.acts.iter_mut().filter(|a| a.name as usize == y) {
+            act.flags |= F_FAILED;
+        }
+        let x = analyses::load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let value = export(
+            &tr,
+            &f,
+            None,
+            None,
+            &["overview".into()],
+            10,
+            &TopicArgs::default(),
+        );
+        assert_eq!(value["trace"]["failed"], 2);
+        assert_eq!(value["trace"]["cache_hits"], 1);
+        assert_eq!(value["trace"]["span_us"], 900);
+        let overview = value["overview"]["data"].to_string();
+        assert!(overview.contains("; 2 failed action(s)"), "{overview}");
     }
 
     #[test]
@@ -2171,7 +2199,7 @@ mod tests {
     #[test]
     fn action_detail_qualifies_legacy_data_and_refuses_ambiguity_large_or_changed_records() {
         let t = fixture("smoke-trace.json");
-        let path = crate::temp_path("action-detail-generation.json");
+        let (path, _scratch) = crate::scratch_path("action-detail-generation.json");
         std::fs::write(&path, std::fs::read(&t).unwrap()).unwrap();
         let mut tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
         let x = analyses::Extras::default();
@@ -2221,7 +2249,6 @@ mod tests {
         tr.acts[i].len = saved_len;
         std::fs::write(&path, "changed generation").unwrap();
         assert_eq!(get(&tr, Some(&query))["action_detail"]["status"], "refused");
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2710,8 +2737,8 @@ mod tests {
 
     #[test]
     fn action_only_run_does_not_inherit_another_runs_metadata() {
-        let trace_path = crate::temp_path("mixed-run-export-trace.json");
-        let graph_path = crate::temp_path("mixed-run-export-graph.json");
+        let (trace_path, _scratch) = crate::scratch_path("mixed-run-export-trace.json");
+        let (graph_path, _graph_scratch) = crate::scratch_path("mixed-run-export-graph.json");
         std::fs::write(&trace_path, concat!(
             "[\n",
             r#"{"ph":"M","cat":"run","name":"run_start","ts":100,"args":{"run":"A"}},"#, "\n",
@@ -2744,8 +2771,6 @@ mod tests {
         assert!(value["trace"]["outcome"].is_null());
         assert_eq!(value["command_profile"]["status"], "refused");
         assert_eq!(value["critical_path"]["data"]["cp_us"], 20);
-        std::fs::remove_file(trace_path).unwrap();
-        std::fs::remove_file(graph_path).unwrap();
     }
     #[test]
     fn cascade_export_is_a_sequential_replay_with_action_identity() {
@@ -2797,6 +2822,31 @@ mod tests {
         ));
     }
 
+    /// What a topic that needs the dependency graph says where there is none is true of a
+    /// build that was read from its event log: it says what records a graph, and speaks of
+    /// no file to put beside a trace and of no option that names one.
+    #[test]
+    fn a_topic_that_needs_the_graph_says_what_records_one_and_speaks_of_no_file() {
+        let topics = ["critical-path", "whatif", "cp-rank", "cp-cascade", "blast"];
+        let no_graph = run_export(&fixture("smoke-trace.json"), None, &topics);
+        for topic in topics {
+            let topic = &no_graph[topic.replace('-', "_")];
+            assert_eq!(topic["status"], "refused", "{topic}");
+            let said = topic["limitations"].to_string();
+            assert!(
+                said.contains("needs the dependency graph (recorded with --log-action-graph)"),
+                "{said}"
+            );
+            for of_a_file in ["json", "--graph", "sidecar", "sibling", "file"] {
+                assert!(!said.contains(of_a_file), "{of_a_file}: {said}");
+            }
+        }
+        assert!(has_lim(
+            &no_graph["critical_path"],
+            "a graph that could not be used was left out with a warning on stderr"
+        ));
+    }
+
     #[test]
     fn cascade_export_caps_steps_and_refuses_unsupported_initial_overrides() {
         let (t, g) = (fixture("smoke-trace.json"), fixture("smoke-graph.jsonl"));
@@ -2824,10 +2874,18 @@ mod tests {
         assert_eq!(one["cp_cascade"]["data"]["steps_completed"], 1);
         assert_eq!(one["cp_cascade"]["data"]["final_cp_us"], 800);
         assert_eq!(one["cp_cascade"]["data"]["stop_reason"], "step-limit");
-        let capped = get(999, CpRankOpts::default());
-        assert_eq!(capped["cp_cascade"]["data"]["requested_steps"], 999);
-        assert_eq!(capped["cp_cascade"]["data"]["step_limit"], 20);
-        assert!(has_lim(&capped["cp_cascade"], "capped at 20"));
+        let most = sim::MAX_CASCADE_STEPS;
+        let within = get(most - 1, CpRankOpts::default());
+        assert_eq!(within["cp_cascade"]["data"]["step_limit"], most - 1);
+        assert!(!has_lim(&within["cp_cascade"], "capped at"));
+        let capped = get(most + 1, CpRankOpts::default());
+        assert_eq!(capped["cp_cascade"]["data"]["requested_steps"], most + 1);
+        assert_eq!(capped["cp_cascade"]["data"]["step_limit"], most);
+        assert!(has_lim(&capped["cp_cascade"], &format!("capped at {most}")));
+        assert_eq!(
+            TopicArgs::default().cascade_steps,
+            sim::DEFAULT_CASCADE_STEPS
+        );
         for cprank in [
             CpRankOpts {
                 simulate: Some("z".to_owned()),
@@ -2959,7 +3017,7 @@ mod tests {
 
     #[test]
     fn a_known_incomplete_capture_makes_trace_only_topics_partial() {
-        let p = crate::temp_path("export-incomplete.json");
+        let (p, _scratch) = crate::scratch_path("export-incomplete.json");
         std::fs::write(
             &p,
             concat!(
@@ -2985,7 +3043,6 @@ mod tests {
                 "nothing declared"
             );
         }
-        std::fs::remove_file(&p).ok();
 
         // a trace from before the record existed keeps every status
         {
@@ -2995,6 +3052,158 @@ mod tests {
                 assert_eq!(v[*topic]["status"], "available", "{topic}");
             }
         }
+    }
+
+    /// One rule says what kind an action is, so everything that says it says the same: the
+    /// class of the action's bar on the timeline, which the chips on the menu bar name, the
+    /// type in the tables and in `--json`, the `Category` row of the action's detail, and the
+    /// prompt that is copied from the detail.
+    #[test]
+    fn everything_that_says_what_kind_an_action_is_says_the_same() {
+        // Every category whose kind is fixed, under a name whose words are of other kinds;
+        // then the categories that are read by their words, one that is not known, names as
+        // recorded builds have them, and two actions with no category.
+        let mut actions: Vec<(String, String)> = crate::parse::CATEGORY_KINDS
+            .iter()
+            .map(|(category, _)| {
+                let name = format!("a_library_compile_link_script ({category} out/libx.so)");
+                ((*category).to_owned(), name)
+            })
+            .collect();
+        actions.extend(
+            [
+                ("genrule_x", "record (genrule_x)"),
+                ("genrule_compile_x", "tree (genrule_compile_x)"),
+                ("kotlincd_jar", "names (kotlincd_jar)"),
+                (
+                    "source_only_abi_javacd_jar",
+                    "type (source_only_abi_javacd_jar)",
+                ),
+                ("cxx_link", "z (cxx_link)"),
+                ("cxx_link", "z (cxx_link libz.so)"),
+                ("cxx_link_rust_shared", "core (cxx_link_rust_shared)"),
+                (
+                    "link_groups_extract_syms",
+                    "t (link_groups_extract_syms libt.so)",
+                ),
+                (
+                    "thin_lto_opt_archive_x",
+                    "main (thin_lto_opt_archive_x libx.a)",
+                ),
+                ("archive_thin", "x (archive_thin libx.a)"),
+                ("cxx_compile", "kill (cxx_compile Kill.cpp)"),
+                (
+                    "cxx_compilation_database",
+                    "libpython (cxx_compilation_database)",
+                ),
+                ("generate_hmap", "a_library (generate_hmap buck-headers)"),
+                ("rustc", "retrace_lib (rustc metadata [pic])"),
+                ("rustc", "_ref-cast-1-build-script-build (rustc link [pic])"),
+                (
+                    "write",
+                    "_std-build-script-run-library (write link_args.txt)",
+                ),
+                ("symlinked_dir", "core (symlinked_dir __empty__)"),
+                ("", "out/libx.a"),
+                ("", "mystery"),
+            ]
+            .map(|(category, name)| (category.to_owned(), name.to_owned())),
+        );
+        let rows: Vec<Value> = actions
+            .iter()
+            .enumerate()
+            .map(|(nth, (category, name))| {
+                let mut args = json!({"run": "r", "kind": "local"});
+                if !category.is_empty() {
+                    args["src"] = json!(category);
+                }
+                json!({
+                    "ph": "X", "cat": "recipe", "name": name, "ts": 1_000 + nth, "dur": 10,
+                    "args": args,
+                })
+            })
+            .collect();
+        let (path, _scratch) = crate::scratch_path("kinds-trace.json");
+        let body: Vec<String> = rows.iter().map(Value::to_string).collect();
+        std::fs::write(&path, format!("[\n{}\n]\n", body.join(",\n"))).unwrap();
+        let tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
+        let x = analyses::load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let asked = |topic: &str, action| {
+            let args = TopicArgs {
+                action,
+                ..Default::default()
+            };
+            export(
+                &tr,
+                &f,
+                None,
+                None,
+                &[topic.to_owned()],
+                actions.len(),
+                &args,
+            )
+        };
+        let longest = asked("longest", None);
+        let longest = longest["longest"]["data"].as_array().unwrap();
+        assert_eq!(longest.len(), actions.len());
+
+        let mut of_kind = std::collections::BTreeMap::new();
+        for (category, name) in &actions {
+            let kind = crate::parse::kind_name(category, name);
+            *of_kind.entry(kind).or_insert(0) += 1;
+            let at = (0..tr.acts.len())
+                .find(|&at| tr.names[tr.acts[at].name as usize] == *name)
+                .unwrap();
+            let class = crate::types::CLASS_NAMES[usize::from(tr.acts[at].color)];
+            assert_eq!(class, kind, "the bar of {name}");
+            assert_eq!(x.ty[at], kind, "{name} in the tables");
+            let row = longest.iter().find(|row| row["target"] == **name).unwrap();
+            assert_eq!(row["type"], kind, "{name} in --json");
+            let detail = asked("action-detail", Some(name.as_str()));
+            let said = detail["action_detail"]["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == "Category")
+                .unwrap();
+            let named = if category.is_empty() {
+                "(unrecorded)"
+            } else {
+                category
+            };
+            assert_eq!(
+                said["value"],
+                format!("{named} \u{2014} {kind}"),
+                "the detail of {name}"
+            );
+            let row = rows.iter().find(|row| row["name"] == **name).unwrap();
+            let prompt = crate::detail::analysis_prompt(row, "Why?", &Default::default());
+            assert!(
+                prompt.contains(&format!("\n  build type:  {kind} (heuristic)\n")),
+                "the prompt of {name}: {prompt}"
+            );
+        }
+        // the breakdown by type counts the actions of each kind, and knows no other kind
+        let breakdown = asked("breakdown", None);
+        let breakdown = breakdown["breakdown"]["data"].as_array().unwrap();
+        assert_eq!(breakdown.len(), of_kind.len());
+        for row in breakdown {
+            let kind = row["type"].as_str().unwrap();
+            assert_eq!(row["actions"], of_kind[kind], "{kind} in the breakdown");
+        }
+        // The rule gives each of the six kinds, so each was held.
+        assert_eq!(
+            of_kind.keys().copied().collect::<Vec<_>>(),
+            [
+                "binary",
+                "generated",
+                "library",
+                "object",
+                "other",
+                "script"
+            ]
+        );
     }
 
     #[test]

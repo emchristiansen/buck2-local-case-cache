@@ -11,6 +11,7 @@
 //! Common core components of buck2
 
 #![feature(map_try_insert)]
+#![feature(offset_of_slice)]
 
 pub mod argv;
 pub mod buckd_connection;
@@ -31,7 +32,6 @@ pub mod external_symlink;
 pub mod fbinit;
 pub mod file_ops;
 pub mod find_buildfile;
-pub mod home_buck_tmp;
 pub mod http;
 pub mod ignores;
 pub mod init;

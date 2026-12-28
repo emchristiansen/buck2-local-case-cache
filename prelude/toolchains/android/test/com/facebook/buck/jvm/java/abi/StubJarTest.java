@@ -124,6 +124,10 @@ public class StubJarTest {
     return isKotlinVersion("2.4");
   }
 
+  public boolean isKotlin25() {
+    return isKotlinVersion("2.5");
+  }
+
   public boolean isKotlin20() {
     return isKotlinVersion("2.0");
   }
@@ -136,10 +140,11 @@ public class StubJarTest {
     if (isKotlin23()) {
       return withMetadataVersion(metadata22, "mv={2, 3, 0}");
     }
-    if (isKotlin24()) {
-      // Kotlin 2.4 also writes the visibility of a synthetic class (k=3) to xi bits 8-10:
+    if (isKotlin24() || isKotlin25()) {
+      // Kotlin 2.4+ also writes the visibility of a synthetic class (k=3) to xi bits 8-10:
       // public (3 << 8) for the public-ABI (xi=176) lambdas these tests expect.
-      return withMetadataVersion(metadata22, "mv={2, 4, 0}").replace("k=3, xi=176", "k=3, xi=944");
+      String metadataVersion = isKotlin24() ? "mv={2, 4, 0}" : "mv={2, 5, 0}";
+      return withMetadataVersion(metadata22, metadataVersion).replace("k=3, xi=176", "k=3, xi=944");
     }
     if (isKotlin22()) {
       return metadata22;
@@ -147,8 +152,11 @@ public class StubJarTest {
     return metadata20;
   }
 
-  // Kotlin 2.4 also writes annotations to metadata, so annotated declarations need a 2.4 golden.
+  // Kotlin 2.4+ also writes annotations to metadata, so annotated declarations need a 2.4 golden.
   private String metadataForKotlinVersion(String metadata24, String metadata22, String metadata20) {
+    if (isKotlin25()) {
+      return metadata24.replace("mv={2, 4, 0}", "mv={2, 5, 0}");
+    }
     return isKotlin24() ? metadata24 : metadataForKotlinVersion(metadata22, metadata20);
   }
 
@@ -865,7 +873,7 @@ public class StubJarTest {
             "",
             "  OUTERCLASS com/example/buck/AKt test ()Lkotlin/jvm/functions/Function2;",
             "",
-            isKotlin23() || isKotlin24()
+            isKotlin23() || isKotlin24() || isKotlin25()
                 ? "  @Lkotlin/coroutines/jvm/internal/DebugMetadata;(f=\"A.kt\", l={}, nl={}, i={},"
                     + " s={}, n={}, m=\"invokeSuspend\", c=\"com.example.buck.AKt$test$1\", v=2)"
                 : "  @Lkotlin/coroutines/jvm/internal/DebugMetadata;(f=\"A.kt\", l={}, i={}, s={},"
@@ -910,34 +918,68 @@ public class StubJarTest {
             "   L1",
             "    LINENUMBER 2 L1",
             "    POP",
-            "    ALOAD 0",
-            "    GETFIELD com/example/buck/AKt$test$1.label : I",
-            "    TABLESWITCH",
-            "      0: L2",
-            "      default: L3",
-            "   L2",
-            "    ALOAD 1",
-            "    INVOKESTATIC kotlin/ResultKt.throwOnFailure (Ljava/lang/Object;)V",
-            "   L4",
-            "    LINENUMBER 2 L4",
-            "    GETSTATIC java/lang/System.out : Ljava/io/PrintStream;",
-            "    ILOAD 2",
-            "    INVOKEVIRTUAL java/io/PrintStream.println (I)V",
-            "   L5",
-            "    LINENUMBER 2 L5",
-            "    GETSTATIC kotlin/Unit.INSTANCE : Lkotlin/Unit;",
-            "    ARETURN",
-            "   L3",
-            "    LINENUMBER 2 L3",
-            "    NEW java/lang/IllegalStateException",
-            "    DUP",
-            "    LDC \"call to 'resume' before 'invoke' with coroutine\"",
-            "    INVOKESPECIAL java/lang/IllegalStateException.<init> (Ljava/lang/String;)V",
-            "    ATHROW",
-            "   L6",
-            "    LOCALVARIABLE this Lcom/example/buck/AKt$test$1; L0 L6 0",
-            "    LOCALVARIABLE $result Ljava/lang/Object; L0 L6 1",
-            "    LOCALVARIABLE it I L1 L6 2",
+            isKotlin25()
+                ? Joiner.on('\n')
+                    .join(
+                        "    ALOAD 1",
+                        "    INVOKESTATIC kotlin/ResultKt.throwOnFailure (Ljava/lang/Object;)V",
+                        "    ALOAD 0",
+                        "    GETFIELD com/example/buck/AKt$test$1.label : I",
+                        "    TABLESWITCH",
+                        "      0: L2",
+                        "      default: L3",
+                        "   L2",
+                        "    LINENUMBER 2 L2",
+                        "    GETSTATIC java/lang/System.out : Ljava/io/PrintStream;",
+                        "    ILOAD 2",
+                        "    INVOKEVIRTUAL java/io/PrintStream.println (I)V",
+                        "   L4",
+                        "    LINENUMBER 2 L4",
+                        "    GETSTATIC kotlin/Unit.INSTANCE : Lkotlin/Unit;",
+                        "    ARETURN",
+                        "   L3",
+                        "    LINENUMBER 2 L3",
+                        "    NEW java/lang/IllegalStateException",
+                        "    DUP",
+                        "    LDC \"call to 'resume' before 'invoke' with coroutine\"",
+                        "    INVOKESPECIAL java/lang/IllegalStateException.<init>"
+                            + " (Ljava/lang/String;)V",
+                        "    ATHROW",
+                        "   L5",
+                        "    LOCALVARIABLE this Lcom/example/buck/AKt$test$1; L0 L5 0",
+                        "    LOCALVARIABLE $result Ljava/lang/Object; L0 L5 1",
+                        "    LOCALVARIABLE it I L1 L5 2")
+                : Joiner.on('\n')
+                    .join(
+                        "    ALOAD 0",
+                        "    GETFIELD com/example/buck/AKt$test$1.label : I",
+                        "    TABLESWITCH",
+                        "      0: L2",
+                        "      default: L3",
+                        "   L2",
+                        "    ALOAD 1",
+                        "    INVOKESTATIC kotlin/ResultKt.throwOnFailure (Ljava/lang/Object;)V",
+                        "   L4",
+                        "    LINENUMBER 2 L4",
+                        "    GETSTATIC java/lang/System.out : Ljava/io/PrintStream;",
+                        "    ILOAD 2",
+                        "    INVOKEVIRTUAL java/io/PrintStream.println (I)V",
+                        "   L5",
+                        "    LINENUMBER 2 L5",
+                        "    GETSTATIC kotlin/Unit.INSTANCE : Lkotlin/Unit;",
+                        "    ARETURN",
+                        "   L3",
+                        "    LINENUMBER 2 L3",
+                        "    NEW java/lang/IllegalStateException",
+                        "    DUP",
+                        "    LDC \"call to 'resume' before 'invoke' with coroutine\"",
+                        "    INVOKESPECIAL java/lang/IllegalStateException.<init>"
+                            + " (Ljava/lang/String;)V",
+                        "    ATHROW",
+                        "   L6",
+                        "    LOCALVARIABLE this Lcom/example/buck/AKt$test$1; L0 L6 0",
+                        "    LOCALVARIABLE $result Ljava/lang/Object; L0 L6 1",
+                        "    LOCALVARIABLE it I L1 L6 2"),
             "    MAXSTACK = 3",
             "    MAXLOCALS = 3",
             "",
@@ -10478,6 +10520,303 @@ public class StubJarTest {
     "",
     "  // access flags 0x1",
     "  public f(Lcom/example/buck/p2/Token;)Lcom/example/buck/A;",
+    "}"
+  };
+
+  /**
+   * {@code Base}, {@code Sub}, an interface {@code GH} with {@code <T> Base m(T)} and a class
+   * {@code OCH} that has a covariant {@code <T> Sub m(T)} without implementing {@code GH}, on every
+   * classpath; {@code Missing} only where dependencies are present.
+   */
+  private void compileCovariantHierarchyAndMissing() throws IOException {
+    tester
+        .setSourceFile("Base.java", "package com.example.buck.dep;", "public class Base { }")
+        .addSourceFile(
+            "Sub.java", "package com.example.buck.dep;", "public class Sub extends Base { }")
+        .addSourceFile(
+            "GH.java", "package com.example.buck.dep;", "public interface GH { <T> Base m(T t); }")
+        .addSourceFile(
+            "OCH.java",
+            "package com.example.buck.dep;",
+            "public abstract class OCH { public <T> Sub m(T t) { return null; } }")
+        .compileFullJar()
+        .addFullJarToClasspathAlways()
+        .setSourceFile(
+            "Missing.java", "package com.example.buck.missing;", "public class Missing { }")
+        .compileFullJar()
+        .addFullJarToClasspath();
+  }
+
+  @Test
+  public void shouldNotIncludeBridgeToSuperclassArrayMethodForGenericOverloadOfMissingClass()
+      throws IOException {
+    // While `Missing` is missing, javac reads `Foo.m(Missing)` as overriding `Mid.m(String[])`.
+    // A class is never an array, so `Mid.m(String[])` stays its own implementation, and javac
+    // gives `Foo` only the bridge from `GH.m` to `OCH.m`.
+    compileCovariantHierarchyAndMissing();
+    tester
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.OCH;",
+            "import com.example.buck.dep.Sub;",
+            "public abstract class Mid extends OCH {",
+            "  public <T> Sub m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.GH;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid implements GH {",
+            "  public <T> String m(Missing p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", GENERIC_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Foo", GENERIC_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] GENERIC_OVERLOAD_OF_MISSING_CLASS_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid implements"
+        + " com/example/buck/dep/GH {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  // signature <T:Ljava/lang/Object;>(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "  // declaration: java.lang.String m<T>(com.example.buck.missing.Missing)",
+    "  public m(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge m(Ljava/lang/Object;)Lcom/example/buck/dep/Base;",
+    "}"
+  };
+
+  @Test
+  public void shouldNotIncludeBridgeToSuperclassArrayMethodForOverloadOfMissingClass()
+      throws IOException {
+    compileCovariantHierarchyAndMissing();
+    tester
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.OCH;",
+            "public abstract class Mid extends OCH {",
+            "  public String m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.GH;",
+            "import com.example.buck.dep.Sub;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid implements GH {",
+            "  public Sub m(Missing p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Foo", OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] OVERLOAD_OF_MISSING_CLASS_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid implements"
+        + " com/example/buck/dep/GH {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public m(Lcom/example/buck/missing/Missing;)Lcom/example/buck/dep/Sub;",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge m(Ljava/lang/Object;)Lcom/example/buck/dep/Base;",
+    "}"
+  };
+
+  /** {@code Base} and {@code Sub} on every classpath; {@code Missing} only with dependencies. */
+  private void compileBaseSubAndMissing() throws IOException {
+    tester
+        .setSourceFile("Base.java", "package com.example.buck.dep;", "public class Base { }")
+        .addSourceFile(
+            "Sub.java", "package com.example.buck.dep;", "public class Sub extends Base { }")
+        .compileFullJar()
+        .addFullJarToClasspathAlways()
+        .setSourceFile(
+            "Missing.java", "package com.example.buck.missing;", "public class Missing { }")
+        .compileFullJar()
+        .addFullJarToClasspath();
+  }
+
+  @Test
+  public void shouldNotIncludeBridgesToAbstractSuperclassArrayMethodForOverloadOfMissingClass()
+      throws IOException {
+    // `Mid` implements `Top.m(String[])` covariantly and holds the bridge to it; `Foo.m(Missing)`
+    // overrides neither method, so javac gives `Foo` no bridge.
+    compileBaseSubAndMissing();
+    tester
+        .setSourceFile(
+            "Top.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Base;",
+            "public abstract class Top {",
+            "  public abstract Base m(String[] p);",
+            "}")
+        .addSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Sub;",
+            "public abstract class Mid extends Top {",
+            "  @Override",
+            "  public Sub m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid {",
+            "  public String m(Missing p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", OVERLOAD_BELOW_COVARIANT_OVERRIDE_ABI)
+        .addExpectedStub("com/example/buck/Foo", OVERLOAD_BELOW_COVARIANT_OVERRIDE_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .addExpectedStub("com/example/buck/Top")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] OVERLOAD_BELOW_COVARIANT_OVERRIDE_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public m(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "}"
+  };
+
+  @Test
+  public void shouldIncludeBridgeForSuperclassArrayMethodOverriddenAfterOverloadOfMissingClass()
+      throws IOException {
+    // javac does not enter `Foo.m(String[])`, whose arguments match the earlier `m(Missing)` while
+    // `Missing` is missing; `m(Missing)` stands in for it, and the covariant bridge stays.
+    compileBaseSubAndMissing();
+    tester
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Base;",
+            "public abstract class Mid {",
+            "  public Base m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Sub;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid {",
+            "  public String m(Missing p) { return null; }",
+            "  @Override",
+            "  public Sub m(String[] p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", OVERRIDE_AFTER_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Foo", OVERRIDE_AFTER_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] OVERRIDE_AFTER_OVERLOAD_OF_MISSING_CLASS_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public m(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "",
+    "  // access flags 0x1",
+    "  public m([Ljava/lang/String;)Lcom/example/buck/dep/Sub;",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge m([Ljava/lang/String;)Lcom/example/buck/dep/Base;",
+    "}"
+  };
+
+  @Test
+  public void shouldIncludeBridgeForInterfaceMethodWhoseImplementationAnArrayOverloadHides()
+      throws IOException {
+    // While `Result` is missing, `Leaf.post(String[])` matches `Mid.post(Result)`, the
+    // implementation of `Sink.post`, and hides it; it stands in for it, so the bridge stays.
+    tester
+        .setSourceFile(
+            "Sink.java",
+            "package com.example.buck.dep;",
+            "public interface Sink<T> { void post(T t); }")
+        .compileFullJar()
+        .addFullJarToClasspathAlways()
+        .setSourceFile(
+            "Result.java", "package com.example.buck.missing;", "public class Result { }")
+        .compileFullJar()
+        .addFullJarToClasspath()
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.missing.Result;",
+            "public class Mid {",
+            "  public void post(Result r) {}",
+            "}")
+        .addSourceFile(
+            "Leaf.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Sink;",
+            "import com.example.buck.missing.Result;",
+            "public class Leaf extends Mid implements Sink<Result> {",
+            "  public void post(String[] s) {}",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Leaf", ARRAY_OVERLOAD_OVER_HIDDEN_IMPLEMENTATION_ABI)
+        .addExpectedStub("com/example/buck/Leaf", ARRAY_OVERLOAD_OVER_HIDDEN_IMPLEMENTATION_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] ARRAY_OVERLOAD_OVER_HIDDEN_IMPLEMENTATION_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "// signature"
+        + " Lcom/example/buck/Mid;Lcom/example/buck/dep/Sink<Lcom/example/buck/missing/Result;>;",
+    "// declaration: com/example/buck/Leaf extends com.example.buck.Mid implements"
+        + " com.example.buck.dep.Sink<com.example.buck.missing.Result>",
+    "public class com/example/buck/Leaf extends com/example/buck/Mid implements"
+        + " com/example/buck/dep/Sink {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public post([Ljava/lang/String;)V",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge post(Ljava/lang/Object;)V",
     "}"
   };
 

@@ -8,12 +8,15 @@
  * above-listed licenses.
  */
 
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::ThreadId;
+
+use derive_more::AddAssign;
+use pagable::alloc_counters::ThreadAllocCountersFn;
+use pagable::alloc_counters::thread_alloc_counters;
 
 /// Dice metrics.
 #[derive(Debug)]
@@ -46,18 +49,12 @@ pub struct PageInKeyTypeMetrics {
     pub restored_bytes: i64,
 }
 
-/// Reads the calling thread's cumulative `(allocated, deallocated)` byte totals.
-///
-/// Installed by the embedder, because the counters come from the allocator and
-/// dice stays allocator-agnostic. Without one, paging memory accounting is off and
-/// the totals stay zero.
-pub type ThreadAllocCountersFn = fn() -> Option<(u64, u64)>;
-
-static THREAD_ALLOC_COUNTERS: OnceLock<ThreadAllocCountersFn> = OnceLock::new();
-
-/// Enables paging memory accounting. Later calls are ignored.
+/// Enables paging memory accounting, with the reader of the allocator's per-thread
+/// counters. Installed by the embedder, because the counters come from the allocator
+/// and dice stays allocator-agnostic. Without one, paging memory accounting is off and
+/// the totals stay zero. Later calls are ignored.
 pub fn set_thread_alloc_counters(f: ThreadAllocCountersFn) {
-    let _ignored = THREAD_ALLOC_COUNTERS.set(f);
+    pagable::alloc_counters::set_thread_alloc_counters(f);
 }
 
 /// Whether the counters can actually be read, which is what separates a real
@@ -65,14 +62,15 @@ pub fn set_thread_alloc_counters(f: ThreadAllocCountersFn) {
 /// just checking one is installed, since an installed reader still yields
 /// nothing when the allocator does not supply the counters.
 pub(crate) fn thread_alloc_counters_available() -> bool {
-    THREAD_ALLOC_COUNTERS.get().and_then(|f| f()).is_some()
+    thread_alloc_counters().is_some()
 }
 
 /// Net memory movement on one thread across a window of work.
 ///
-/// Only the thread performing the work is measured, which is what makes this
-/// attributable: unrelated allocation on other threads cannot leak in, unlike a
-/// process-wide RSS or allocator reading. A window that opens and closes on
+/// Only the thread performing the work is measured, with the helper threads that
+/// `pagable` starts to load for it, which is what makes this attributable: unrelated
+/// allocation on other threads cannot leak in, unlike a process-wide RSS or allocator
+/// reading. A window that opens and closes on
 /// different threads measures zero rather than nonsense, so callers do not have
 /// to keep the no-`await`-inside rule in their heads.
 ///
@@ -86,9 +84,7 @@ pub(crate) struct AllocWindow(Option<(ThreadId, u64, u64)>);
 impl AllocWindow {
     pub(crate) fn open() -> AllocWindow {
         AllocWindow(
-            THREAD_ALLOC_COUNTERS
-                .get()
-                .and_then(|f| f())
+            thread_alloc_counters()
                 .map(|(allocated, deallocated)| (thread::current().id(), allocated, deallocated)),
         )
     }
@@ -116,7 +112,7 @@ impl AllocWindow {
         if start_thread != thread::current().id() {
             return 0;
         }
-        let Some((end_alloc, end_dealloc)) = THREAD_ALLOC_COUNTERS.get().and_then(|f| f()) else {
+        let Some((end_alloc, end_dealloc)) = thread_alloc_counters() else {
             return 0;
         };
         // Same thread, so the allocator's counters have only grown. The casts fit
@@ -149,6 +145,10 @@ pub(crate) struct PagingMemoryMetrics {
     evictions: AtomicU64,
     values_evicted: AtomicU64,
     bytes_evicted: AtomicI64,
+    /// The part of `values_evicted` and `bytes_evicted` that is first-time evictions; see
+    /// [`EvictedValues::first_time`].
+    values_first_evicted: AtomicU64,
+    bytes_first_evicted: AtomicI64,
 }
 
 impl PagingMemoryMetrics {
@@ -168,9 +168,20 @@ impl PagingMemoryMetrics {
         self.evictions.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_evicted(&self, values: u64, bytes: i64) {
-        self.values_evicted.fetch_add(values, Ordering::Relaxed);
+    pub(crate) fn record_evicted_values(&self, evicted: EvictedValues) {
+        self.values_evicted
+            .fetch_add(evicted.values, Ordering::Relaxed);
+        self.values_first_evicted
+            .fetch_add(evicted.first_time, Ordering::Relaxed);
+    }
+
+    /// Records memory that evicting `evicted` freed. The allocator measures what a batch of
+    /// values freed, not each value, so the first-time evictions are given the share of
+    /// `bytes` that they are of the values.
+    pub(crate) fn record_evicted_bytes(&self, evicted: EvictedValues, bytes: i64) {
         self.bytes_evicted.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes_first_evicted
+            .fetch_add(evicted.first_time_share(bytes), Ordering::Relaxed);
     }
 
     /// Cumulative graph nodes evicted since daemon start.
@@ -184,6 +195,9 @@ impl PagingMemoryMetrics {
             values_evicted: self.values_evicted.load(Ordering::Relaxed),
             bytes_evicted: thread_alloc_counters_available()
                 .then(|| self.bytes_evicted.load(Ordering::Relaxed)),
+            values_first_evicted: self.values_first_evicted.load(Ordering::Relaxed),
+            bytes_first_evicted: thread_alloc_counters_available()
+                .then(|| self.bytes_first_evicted.load(Ordering::Relaxed)),
         }
     }
 
@@ -201,10 +215,9 @@ impl PagingMemoryMetrics {
     }
 }
 
-/// Cumulative memory moved by paging since daemon start. `bytes_offloaded -
-/// bytes_restored` is an upper bound on the memory paging is currently saving: it
-/// does not subtract values that were paged out and later invalidated, whose
-/// saving would have been reclaimed anyway.
+/// Cumulative allocator movement within DICE eviction/deserialization windows.
+/// Not a live savings gauge: deferred row reloads, command-end cache purges and
+/// invalidation can allocate or free memory outside these measured windows.
 ///
 /// Signed, because the per-window measurements are: a window that allocated more
 /// than it freed moves a total backwards rather than contributing zero.
@@ -238,6 +251,14 @@ pub struct EvictionSnapshot {
     /// signed for the same reason. Excludes what returning freed pages to the OS saves. `None`
     /// when the allocator counters cannot be read.
     pub bytes_evicted: Option<i64>,
+    /// Of `values_evicted`, the values of keys that had no value evicted before. A value that
+    /// is evicted, read back and evicted again counts in `values_evicted` each time and here
+    /// once, and so does a key whose value was recomputed in between.
+    pub values_first_evicted: u64,
+    /// The part of `bytes_evicted` that those first-time evictions freed. An estimate: freed
+    /// memory is measured for a batch of values and for the cleanup after a pass, and each
+    /// measurement is split by the share of the values evicted that were first-time ones.
+    pub bytes_first_evicted: Option<i64>,
 }
 
 impl EvictionSnapshot {
@@ -250,6 +271,54 @@ impl EvictionSnapshot {
                 .bytes_evicted
                 .zip(earlier.bytes_evicted)
                 .map(|(now, then)| now.saturating_sub(then)),
+            values_first_evicted: self
+                .values_first_evicted
+                .saturating_sub(earlier.values_first_evicted),
+            bytes_first_evicted: self
+                .bytes_first_evicted
+                .zip(earlier.bytes_first_evicted)
+                .map(|(now, then)| now.saturating_sub(then)),
         }
+    }
+}
+
+/// How many values an eviction dropped.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, AddAssign)]
+pub(crate) struct EvictedValues {
+    pub(crate) values: u64,
+    /// Of `values`, those of keys that had no value evicted before.
+    pub(crate) first_time: u64,
+}
+
+impl EvictedValues {
+    fn first_time_share(self, bytes: i64) -> i64 {
+        if self.values == 0 {
+            return 0;
+        }
+        (i128::from(bytes) * i128::from(self.first_time) / i128::from(self.values)) as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_time_evictions_get_their_share_of_the_bytes() {
+        let evicted = EvictedValues {
+            values: 4,
+            first_time: 1,
+        };
+        assert_eq!(evicted.first_time_share(1000), 250);
+        assert_eq!(
+            evicted.first_time_share(-1000),
+            -250,
+            "a batch that allocated more than it freed"
+        );
+        assert_eq!(
+            EvictedValues::default().first_time_share(1000),
+            0,
+            "the cleanup after a pass that evicted nothing"
+        );
     }
 }

@@ -119,6 +119,7 @@ pub(crate) struct UqueryEnvironment<'c> {
     delegate: &'c dyn UqueryDelegate,
     literals: Arc<dyn QueryLiterals<TargetNode> + 'c>,
     allow_partial_graph: bool,
+    known_targets: Option<&'c TargetSet<TargetNode>>,
     /// Packages whose load this environment has already credited to a
     /// requester, or that a literal loaded; only the first request for a
     /// package is the one that started its load.
@@ -220,8 +221,18 @@ impl<'c> UqueryEnvironment<'c> {
             delegate,
             literals,
             allow_partial_graph,
+            known_targets: None,
             reported_loads: Mutex::new(literal_packages),
         }
+    }
+
+    pub(crate) fn with_known_targets(mut self, targets: &'c TargetSet<TargetNode>) -> Self {
+        self.known_targets = Some(targets);
+        self
+    }
+
+    fn known_target(&self, label: TargetLabel) -> Option<TargetNode> {
+        self.known_targets?.get(&label).map(Dupe::dupe)
     }
 
     pub(crate) fn describe() -> QueryEnvironmentDescription {
@@ -232,15 +243,42 @@ impl<'c> UqueryEnvironment<'c> {
     }
 
     async fn get_node(&self, target: &TargetLabel) -> buck2_error::Result<TargetNode> {
+        if let Some(node) = self.known_target(*target) {
+            return Ok(node);
+        }
+        self.resolve_node(target).await
+    }
+
+    async fn resolve_node(&self, target: &TargetLabel) -> buck2_error::Result<TargetNode> {
         let package = self
             .delegate
             .ctx()
             .get_interpreter_results(target.pkg())
             .await
             .with_buck_error_context(|| format!("Error looking up `{target}`"))?;
-        let node = package.resolve_target(target.name())?;
-        Ok(node.to_owned())
+        let node = package.resolve_target(target.name())?.to_owned();
+        compute_deps_on_another_task(&node).await;
+        Ok(node)
     }
+}
+
+/// Has the deps of `node` computed on another task, unless the node has them already.
+///
+/// A node computes its deps from its attributes the first time they are asked for, and keeps
+/// them. A traversal asks for the deps of every node it visits, on the one task it runs on.
+/// In a package that was just loaded, or read back from the paging store, it would compute
+/// them one node after another, and look up no further nodes while it does.
+async fn compute_deps_on_another_task(node: &TargetNode) {
+    if node.as_ref().deps_are_computed() {
+        return;
+    }
+    let node = node.dupe();
+    // If the task fails, whoever asks for the deps next computes them, as before.
+    let _joined = tokio::task::spawn(async move {
+        // Asking for the deps is what computes them.
+        let _first = node.as_ref().deps().next();
+    })
+    .await;
 }
 
 #[async_trait]
@@ -260,6 +298,9 @@ impl QueryEnvironment for UqueryEnvironment<'_> {
         node_ref: &TargetLabel,
         requester: Option<&TargetLabel>,
     ) -> buck2_error::Result<Self::Target> {
+        if let Some(node) = self.known_target(*node_ref) {
+            return Ok(node);
+        }
         // The traversal, not a tracked computation, is what asks for this package, so
         // tell build signals which node's expansion requested it, once the request returns.
         let report = requester.filter(|from| {
@@ -267,7 +308,7 @@ impl QueryEnvironment for UqueryEnvironment<'_> {
                 && self.reported_loads.lock().unwrap().insert(node_ref.pkg())
         });
         let requested_at = Instant::now();
-        let node = UqueryEnvironment::get_node(self, node_ref).await;
+        let node = self.resolve_node(node_ref).await;
         if let Some(from) = report {
             let ctx = self.delegate.ctx();
             if let Some(signals) = ctx.per_transaction_data().get_build_signals() {
@@ -674,7 +715,7 @@ async fn top_level_imports_by_build_file(
     let mut top_level_import_by_build_file = BuckMutMap::<CellPath, Vec<ImportPath>>::default();
 
     for file in bzlfiles {
-        let imports = vec![ImportPath::new_same_cell(*file)?];
+        let imports = vec![ImportPath::new(*file)?];
         top_level_import_by_build_file.insert(*file, imports);
     }
 
@@ -805,4 +846,91 @@ pub(crate) async fn get_transitive_loads(
         .await?;
 
     Ok(imports)
+}
+
+#[cfg(test)]
+mod known_target_tests {
+    use buck2_node::nodes::unconfigured::testing::TargetNodeExt;
+    use buck2_node::rule_type::RuleType;
+    use futures::FutureExt;
+
+    use super::*;
+
+    struct NoInterpreter;
+
+    #[async_trait]
+    impl UqueryDelegate for NoInterpreter {
+        async fn get_buildfile_names_by_cell(
+            &self,
+        ) -> buck2_error::Result<BuckMutMap<CellName, Arc<[FileNameBuf]>>> {
+            unreachable!()
+        }
+        async fn resolve_target_patterns(
+            &self,
+            _: &[&str],
+        ) -> buck2_error::Result<ResolvedPattern<TargetPatternExtra>> {
+            unreachable!()
+        }
+        async fn eval_file_literal(&self, _: &str) -> buck2_error::Result<FileSet> {
+            unreachable!()
+        }
+        async fn get_enclosing_packages(
+            &self,
+            _: &CellPath,
+        ) -> buck2_error::Result<Vec<PackageLabel>> {
+            unreachable!()
+        }
+        fn linear_dice_computations(&self) -> LinearRecomputeDiceComputations<'_, '_> {
+            unreachable!()
+        }
+        fn ctx(&self) -> DiceComputations<'_> {
+            panic!("known roots must not request interpreter results")
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_roots_do_not_reload_their_packages() -> buck2_error::Result<()> {
+        let label = TargetLabel::testing_parse("root//pkg:root");
+        let node = TargetNode::testing_new(label.dupe(), RuleType::Forward, Vec::new(), None);
+        let roots = TargetSet::from_iter([node]);
+        let env = UqueryEnvironment::new(
+            &NoInterpreter,
+            Arc::new(PreresolvedQueryLiterals::new(BuckMutMap::default())),
+            BuckMutSet::default(),
+            false,
+        )
+        .with_known_targets(&roots);
+        assert!(std::ptr::eq(env.known_targets.unwrap(), &roots));
+        assert_eq!(env.get_node(&label).await?.label(), &label);
+        let parent = TargetLabel::testing_parse("root//another:parent");
+        assert_eq!(
+            QueryEnvironment::get_node_from(&env, &label, Some(&parent))
+                .await?
+                .label(),
+            &label
+        );
+        assert!(env.known_target(parent).is_none());
+        Ok(())
+    }
+
+    fn node_without_deps() -> TargetNode {
+        let label = TargetLabel::testing_parse("root//pkg:node");
+        TargetNode::testing_new(label, RuleType::Forward, Vec::new(), None)
+    }
+
+    #[tokio::test]
+    async fn the_deps_of_a_node_without_them_are_computed() {
+        let node = node_without_deps();
+        assert!(!node.as_ref().deps_are_computed());
+        compute_deps_on_another_task(&node).await;
+        assert!(node.as_ref().deps_are_computed());
+    }
+
+    #[test]
+    fn a_node_with_its_deps_starts_no_task() {
+        let node = node_without_deps();
+        assert_eq!(node.as_ref().deps().next(), None);
+        // Outside a runtime, starting a task would panic.
+        assert!(compute_deps_on_another_task(&node).now_or_never().is_some());
+    }
 }

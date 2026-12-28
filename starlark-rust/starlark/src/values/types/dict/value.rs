@@ -46,11 +46,12 @@ use crate::collections::SmallMap;
 use crate::eval::Arguments;
 use crate::hint::unlikely;
 use crate::static_starlark_value;
-use crate::typing::Ty;
 use crate::util::refcell::unleak_borrow;
+use crate::values::Absent;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocFrozenValue;
 use crate::values::AllocValue;
+use crate::values::EmptyDict;
 use crate::values::Freeze;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
@@ -70,9 +71,12 @@ use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
 use crate::values::dict::StarlarkDict;
 use crate::values::error::ValueError;
-use crate::values::function::SpecialBuiltinFunction;
+use crate::values::list::AllocList;
+use crate::values::list::StarlarkList;
+use crate::values::none::NoneType;
 use crate::values::string::str_type::hash_string_value;
-use crate::values::typing::type_compiled::matchers::DictMatcherId;
+use crate::values::typing::StarlarkIter;
+use crate::values::typing::type_compiled::matcher::DictMatcherId;
 
 #[derive(
     Clone,
@@ -214,11 +218,6 @@ pub(crate) fn dict_entries_all_match<'v>(
         None => false,
     }
 }
-
-crate::register_simple_vtable_entry!(FrozenDict);
-// SAFETY: The vtable entry is registered above. The deser type id is
-// lifetime-erased, so the `'static` instantiation covers all heap lifetimes.
-unsafe impl<'v> crate::__derive_refs::VtableRegistered for DictGen<Dict<'v>> {}
 
 static_starlark_value!(
     pub(crate) VALUE_EMPTY_FROZEN_DICT: DictGen<Dict<'static>> = DictGen(Dict {
@@ -380,6 +379,21 @@ impl<'v> Dict<'v> {
         Dict { content }
     }
 
+    /// The room a copy of a dict of `len` entries is made with. A copy is made to be changed,
+    /// and a copy made at its exact size doubles on the first entry added.
+    fn room_of_copy(len: usize) -> usize {
+        len + len.div_ceil(8)
+    }
+
+    /// A copy with the room of [`room_of_copy`](Self::room_of_copy) and for `additional` more
+    /// entries.
+    fn copy_to_add_to(&self, additional: usize) -> Dict<'v> {
+        let room = Dict::room_of_copy(self.content.len()) + additional;
+        Dict {
+            content: self.content.clone_with_capacity(room),
+        }
+    }
+
     /// Reserve capacity to insert `additional` elements without reallocating.
     pub fn reserve(&mut self, additional: usize) {
         self.content.reserve(additional);
@@ -445,6 +459,8 @@ trait DictLike<'v>: Debug + Allocative {
         Self: 'a,
         'v: 'a;
     fn content<'a>(&'a self) -> Self::ContentRef<'a>;
+    /// The number of entries.
+    fn len(&self) -> usize;
     // These functions are unsafe for the same reason
     // `StarlarkValue` iterator functions are unsafe.
     unsafe fn iter_start(&self) -> crate::Result<()>;
@@ -462,6 +478,17 @@ impl<'v> DictLike<'v> for DictCell<'v> {
 
     fn content<'a>(&'a self) -> Ref<'a, SmallMap<Value<'v>, Value<'v>>> {
         Ref::map(self.dict.borrow(), |x| &x.content)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        // SAFETY: the reference is gone before this returns, so the dict is not borrowed
+        // mutably while it is alive.
+        match unsafe { self.dict.try_borrow_unguarded() } {
+            Ok(dict) => dict.content.len(),
+            // Mutably borrowed: panics as any borrow does.
+            Err(_) => self.dict.borrow().content.len(),
+        }
     }
 
     #[inline]
@@ -522,6 +549,11 @@ impl<'v> DictLike<'v> for Dict<'v> {
 
     fn content<'a>(&'a self) -> &'a SmallMap<Value<'v>, Value<'v>> {
         &self.content
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.content.len()
     }
 
     unsafe fn iter_start(&self) -> crate::Result<()> {
@@ -601,8 +633,12 @@ impl<'v> DictRepr<'v> {
     }
 
     /// The dict, to change it: an error if it is frozen or being iterated.
+    ///
+    /// The error is an `anyhow::Error` so that each method reports it under the kind it always
+    /// has: a method that returns an `anyhow::Result` as a native error, one that returns the
+    /// crate's as any other. buck2 names the kind in the category of an error.
     #[inline]
-    pub(crate) fn to_mut(self) -> crate::Result<DictMut<'v>> {
+    pub(crate) fn to_mut(self) -> anyhow::Result<DictMut<'v>> {
         match self {
             DictRepr::Unfrozen(x) => match x.as_ref().0.try_borrow_mut() {
                 Ok(aref) => Ok(DictMut { aref }),
@@ -610,6 +646,12 @@ impl<'v> DictRepr<'v> {
             },
             DictRepr::Frozen(_) => Err(cannot_mutate(ValueError::CannotMutateImmutableValue)),
         }
+    }
+
+    /// The number of entries, read without counting a borrow of a mutable dict.
+    #[inline]
+    fn len(self) -> usize {
+        with_dict!(self, |d| d.len())
     }
 
     #[inline]
@@ -625,8 +667,8 @@ impl<'v> DictRepr<'v> {
 
 #[cold]
 #[inline(never)]
-fn cannot_mutate(error: ValueError) -> crate::Error {
-    crate::Error::new_other(error)
+fn cannot_mutate(error: ValueError) -> anyhow::Error {
+    error.into()
 }
 
 fn unpack_pair<'v>(pair: Value<'v>, heap: Heap<'v>) -> crate::Result<(Value<'v>, Value<'v>)> {
@@ -645,7 +687,7 @@ fn unpack_pair<'v>(pair: Value<'v>, heap: Heap<'v>) -> crate::Result<(Value<'v>,
     .into())
 }
 
-#[starlark_value(type = Dict::TYPE, type_expr = by_hand, methods = crate::values::types::dict::methods::dict_methods)]
+#[starlark_value(type = Dict::TYPE, type_expr = by_hand)]
 impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     /// [dict](
     /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict
@@ -677,11 +719,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     /// x == {'a': 1} and y == {'x': 2, 'a': 1}
     /// # "#);
     /// ```
-    #[starlark(
-        constructor,
-        speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::Dict,
-    )]
+    #[starlark(constructor, speculative_exec_safe)]
     fn dict(args: &Arguments<'v, '_>, heap: Heap<'v>) -> starlark::Result<Dict<'v>> {
         // Dict is super hot, and has a slightly odd signature, so we can do a bunch of special cases on it.
         // In particular, we don't generate the kwargs if there are no positional arguments.
@@ -696,11 +734,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
             None => Ok(kwargs),
             Some(pos) => {
                 let mut result: Dict = match DictRef::from_value(pos) {
-                    Some(pos) => {
-                        let mut result = (*pos).clone();
-                        result.reserve(kwargs.len());
-                        result
-                    }
+                    Some(pos) => pos.copy_to_add_to(kwargs.len()),
                     None => {
                         let it = pos.iterate(heap)?;
                         let mut result = SmallMap::with_capacity(it.size_hint().0 + kwargs.len());
@@ -739,7 +773,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     fn to_bool(this: Self) -> bool {
-        !this.repr().content().is_empty()
+        this.repr().len() != 0
     }
 
     // The operand is a plain value read with `from_value`, not a typed `Self`: read as a
@@ -778,7 +812,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     fn length(this: Self) -> i32 {
-        this.repr().content().len() as i32
+        this.repr().len() as i32
     }
 
     #[inline(always)]
@@ -797,7 +831,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
-        let len = this.repr().content().len();
+        let len = this.repr().len();
         debug_assert!(index <= len);
         let rem = len - index;
         (rem, Some(rem))
@@ -826,20 +860,354 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
         let rhs = rhs.borrowed();
         let content = this.repr().content();
         if content.is_empty() {
-            return (*rhs).clone();
+            return rhs.copy_to_add_to(0);
         }
-        // Might be faster if we preallocate the capacity, but then copying in the LHS
-        // is more expensive and might oversize given the behaviour on duplicates.
-        // If this becomes a bottleneck, benchmark.
-        let mut items = content.clone();
+        // Room for the entries of both, as if they shared no key.
+        let mut items = content.clone_with_capacity(Dict::room_of_copy(content.len() + rhs.len()));
         for (k, v) in rhs.iter_hashed() {
             items.insert_hashed(k, v);
         }
         Dict::new(items)
     }
 
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_dict()
+    /// [dict.clear](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·clear
+    /// ): clear a dictionary
+    ///
+    /// `D.clear()` removes all the entries of dictionary D and returns `None`.
+    /// It fails if the dictionary is frozen or if there are active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// x.clear()
+    /// x == {}
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn clear(this: Self) -> anyhow::Result<NoneType> {
+        let mut this = this.mutable()?;
+        this.aref.clear();
+        Ok(NoneType)
+    }
+
+    /// [dict.get](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·get
+    /// ): return an element from the dictionary.
+    ///
+    /// `D.get(key[, default])` returns the dictionary value corresponding to
+    /// the given key. If the dictionary contains no such value, `get`
+    /// returns `None`, or the value of the optional `default` parameter if
+    /// present.
+    ///
+    /// `get` fails if `key` is unhashable.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// # (
+    /// x.get("one") == 1
+    /// # and
+    /// x.get("three") == None
+    /// # and
+    /// x.get("three", 0) == 0
+    /// # )"#);
+    /// ```
+    #[starlark(method, speculative_exec_safe)]
+    fn get(
+        this: Self,
+        #[starlark(require = pos)] key: Value<'v>,
+        #[starlark(require = pos, default = NoneType)] default: Value<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        match this.get(key)? {
+            None => Ok(default),
+            Some(x) => Ok(x),
+        }
+    }
+
+    // `items`, `keys` and `values` borrow the dict and iterate the borrow by reference. The
+    // dict's own iterators hold the borrow, and one of those moved into the allocation of the
+    // list measured 18 instructions a call.
+    /// [dict.items](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·items
+    /// ): get list of (key, value) pairs.
+    ///
+    /// `D.items()` returns a new list of key/value pairs, one per element in
+    /// dictionary D, in the same order as they would be returned by a `for`
+    /// loop.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// x.items() == [("one", 1), ("two", 2)]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn items(
+        this: Self,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkList<'v, (Value<'v>, Value<'v>)>>> {
+        let this = this.borrowed();
+        Ok(heap.alloc(AllocList(this.iter())))
+    }
+
+    /// [dict.keys](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·keys
+    /// ): get the list of keys of the dictionary.
+    ///
+    /// `D.keys()` returns a new list containing the keys of dictionary D, in
+    /// the same order as they would be returned by a `for` loop.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// x.keys() == ["one", "two"]
+    /// # "#);
+    /// ```
+    #[starlark(method, speculative_exec_safe)]
+    fn keys(this: Self, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
+        let this = this.borrowed();
+        Ok(heap.alloc(AllocList(this.keys())))
+    }
+
+    /// [dict.pop](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·pop
+    /// ): return an element and remove it from a dictionary.
+    ///
+    /// `D.pop(key[, default])` returns the value corresponding to the specified
+    /// key, and removes it from the dictionary.  If the dictionary contains no
+    /// such value, and the optional `default` parameter is present, `pop`
+    /// returns that value; otherwise, it fails.
+    ///
+    /// `pop` fails if `key` is unhashable, or the dictionary is frozen or has
+    /// active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// # (
+    /// x.pop("one") == 1
+    /// # and
+    /// x == {"two": 2}
+    /// # and
+    /// x.pop("three", 0) == 0
+    /// # and
+    /// x.pop("three", None) == None
+    /// # )"#);
+    /// ```
+    ///
+    /// Failure:
+    ///
+    /// ```
+    /// # starlark::assert::fail(r#"
+    /// {'one': 1}.pop('four')   # error: not found
+    /// # "#, "not found");
+    /// ```
+    #[starlark(method)]
+    fn pop(
+        this: Self,
+        #[starlark(require = pos)] key: Value<'v>,
+        #[starlark(default = Absent)] default: Option<Value<'v>>,
+    ) -> starlark::Result<Value<'v>> {
+        let mut me = this.mutable()?;
+        match me.aref.remove_hashed(key.get_hashed()?) {
+            Some(x) => Ok(x),
+            None => match default {
+                Some(v) => Ok(v),
+                None => {
+                    mem::drop(me);
+                    Err(anyhow::anyhow!(
+                        "Key `{}` not found in dictionary `{}`",
+                        key.to_repr(),
+                        this.to_value().to_repr()
+                    )
+                    .into())
+                }
+            },
+        }
+    }
+
+    /// [dict.popitem](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·popitem
+    /// ): returns and removes the first key/value pair of a dictionary.
+    ///
+    /// `D.popitem()` returns the first key/value pair, removing it from the
+    /// dictionary.
+    ///
+    /// `popitem` fails if the dictionary is empty, frozen, or has active
+    /// iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// # (
+    /// x.popitem() == ("one", 1)
+    /// # and
+    /// x.popitem() == ("two", 2)
+    /// # and
+    /// x == {}
+    /// # )"#);
+    /// ```
+    ///
+    /// Failure:
+    ///
+    /// ```
+    /// # starlark::assert::fail(r#"
+    /// {}.popitem()   # error: empty dict
+    /// # "#, "empty dict");
+    /// ```
+    #[starlark(method)]
+    fn popitem(this: Self) -> anyhow::Result<(Value<'v>, Value<'v>)> {
+        let mut this = this.mutable()?;
+
+        match this.aref.content.shift_remove_index(0) {
+            Some((k, v)) => Ok((k, v)),
+            None => Err(anyhow::anyhow!("Cannot .popitem() on an empty dictionary")),
+        }
+    }
+
+    /// [dict.setdefault](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·setdefault
+    /// ): get a value from a dictionary, setting it to a new value if not
+    /// present.
+    ///
+    /// `D.setdefault(key[, default])` returns the dictionary value
+    /// corresponding to the given key. If the dictionary contains no such
+    /// value, `setdefault`, like `get`, returns `None` or the value of the
+    /// optional `default` parameter if present; `setdefault` additionally
+    /// inserts the new key/value entry into the dictionary.
+    ///
+    /// `setdefault` fails if the key is unhashable or if the dictionary is
+    /// frozen.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// # (
+    /// x.setdefault("one") == 1
+    /// # and
+    /// x.setdefault("three", 0) == 0
+    /// # and
+    /// x == {"one": 1, "two": 2, "three": 0}
+    /// # and
+    /// x.setdefault("four") == None
+    /// # and
+    /// x == {"one": 1, "two": 2, "three": 0, "four": None}
+    /// # )"#)
+    /// ```
+    #[starlark(method)]
+    fn setdefault(
+        this: Self,
+        #[starlark(require = pos)] key: Value<'v>,
+        #[starlark(require = pos, default = NoneType)] default: Value<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        let mut this = this.mutable()?;
+        let key = key.get_hashed()?;
+        match this.aref.content.entry_hashed(key) {
+            starlark_map::small_map::Entry::Occupied(e) => Ok(*e.get()),
+            starlark_map::small_map::Entry::Vacant(e) => {
+                e.insert(default);
+                Ok(default)
+            }
+        }
+    }
+
+    /// [dict.update](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·update
+    /// ): update values in the dictionary.
+    ///
+    /// `D.update([pairs][, name=value[, ...])` makes a sequence of key/value
+    /// insertions into dictionary D, then returns `None.`
+    ///
+    /// If the positional argument `pairs` is present, it must be
+    /// another `dict`, or some other iterable.
+    /// If it is another `dict`, then its key/value pairs are inserted into D.
+    /// If it is an iterable, it must provide a sequence of pairs (or other
+    /// iterables of length 2), each of which is treated as a key/value pair
+    /// to be inserted into D.
+    ///
+    /// For each `name=value` argument present, the name is converted to a
+    /// string and used as the key for an insertion into D, with its
+    /// corresponding value being `value`.
+    ///
+    /// `update` fails if the dictionary is frozen.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {}
+    /// x.update([("a", 1), ("b", 2)], c=3)
+    /// x.update({"d": 4})
+    /// x.update(e=5)
+    /// x == {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn update(
+        this: Self,
+        #[starlark(require = pos, default = EmptyDict)] pairs: ValueOf<
+            'v,
+            Either<StarlarkDict<'v>, StarlarkIter<(Value<'v>, Value<'v>)>>,
+        >,
+        #[starlark(kwargs)] kwargs: StarlarkDict<'v>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<NoneType> {
+        let pairs = pairs.to_value();
+        let pairs = if pairs.ptr_eq(this.to_value()) {
+            // someone has done `x.update(x)` - that isn't illegal, but we will have issues
+            // with trying to iterate over x while holding x for mutation, and it doesn't do
+            // anything useful, so there are no pairs
+            None
+        } else {
+            Some(pairs)
+        };
+
+        let mut this = this.mutable()?;
+        if let Some(pairs) = pairs {
+            match StarlarkDict::from_value(pairs) {
+                Some(dict) => {
+                    for (k, v) in dict.borrowed().iter_hashed() {
+                        this.aref.insert_hashed(k, v);
+                    }
+                }
+                _ => {
+                    for v in pairs.iterate(heap)? {
+                        let mut it = v.iterate(heap)?;
+                        // `StarlarkIterator` is fused.
+                        let (Some(k), Some(v), None) = (it.next(), it.next(), it.next()) else {
+                            return Err(anyhow::anyhow!(
+                            "dict.update expect a list of pairs or a dictionary as first argument, got a list of non-pairs.",
+                        ).into());
+                        };
+                        this.aref.insert_hashed(k.get_hashed()?, v);
+                    }
+                }
+            }
+        }
+
+        for (k, v) in kwargs.borrowed().iter_hashed() {
+            this.aref.insert_hashed(k, v);
+        }
+        Ok(NoneType)
+    }
+
+    /// [dict.values](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#dict·values
+    /// ): get the list of values of the dictionary.
+    ///
+    /// `D.values()` returns a new list containing the dictionary's values, in
+    /// the same order as they would be returned by a `for` loop over the
+    /// dictionary.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = {"one": 1, "two": 2}
+    /// x.values() == [1, 2]
+    /// # "#);
+    /// ```
+    #[starlark(method, speculative_exec_safe)]
+    fn values(this: Self, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
+        let this = this.borrowed();
+        Ok(heap.alloc_list_iter(this.values().map(ValueOf::from)))
     }
 }
 
@@ -880,16 +1248,18 @@ mod tests {
     use std::cell::Cell;
 
     use crate::assert;
+    use crate::assert::Assert;
     use crate::collections::SmallMap;
+    use crate::typing::Ty;
     use crate::values::Heap;
     use crate::values::dict::Dict;
     use crate::values::dict::DictMut;
     use crate::values::dict::DictRef;
+    use crate::values::dict::value::DictCell;
+    use crate::values::dict::value::DictLike;
     use crate::values::dict::value::MutableDict;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matchers::DictMatcherId;
-    use crate::values::typing::type_compiled::matchers::IsDictOf;
-    use crate::values::typing::type_compiled::matchers::IsInt;
+    use crate::values::typing::type_compiled::matcher::DictMatcherId;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     #[test]
     fn test_mutate_dict() {
@@ -994,7 +1364,7 @@ b1 and b2 and b3
                 d.set_at(heap.alloc(k).to_value(), heap.alloc(v).to_value())
                     .unwrap()
             };
-            let ints = IsDictOf::new(IsInt, IsInt);
+            let ints = Matcher::of(&Ty::dict(Ty::int(), Ty::int()));
 
             for i in 0..15 {
                 set(i, i);
@@ -1021,7 +1391,7 @@ b1 and b2 and b3
             assert_eq!(Some((id, 17)), cell.checked.get());
 
             // Another matcher of the same type is another matcher.
-            assert!(IsDictOf::new(IsInt, IsInt).matches(d));
+            assert!(Matcher::of(&Ty::dict(Ty::int(), Ty::int())).matches(d));
             let (other, checked) = cell.checked.get().unwrap();
             assert_eq!(17, checked);
             assert_ne!(id, other);
@@ -1029,8 +1399,119 @@ b1 and b2 and b3
     }
 
     #[test]
+    fn test_a_copy_keeps_the_order_and_is_separate() {
+        assert::pass(
+            r#"
+a = {"x": 1, "y": 2}
+b = dict(a, z = 3)
+b["w"] = 4
+assert_eq(list(b.items()), [("x", 1), ("y", 2), ("z", 3), ("w", 4)])
+c = a | {"y": 5, "v": 6}
+c["u"] = 7
+assert_eq(list(c.items()), [("x", 1), ("y", 5), ("v", 6), ("u", 7)])
+d = {} | a
+d["t"] = 8
+assert_eq(list(d.items()), [("x", 1), ("y", 2), ("t", 8)])
+assert_eq(list(a.items()), [("x", 1), ("y", 2)])
+"#,
+        );
+    }
+
+    #[test]
     fn test_repr_cycle() {
         assert::eq("d = {}; d[17] = d; repr(d)", "'{17: {...}}'");
         assert::eq("d = {}; d[17] = d; str(d)", "'{17: {...}}'");
+    }
+
+    /// `D.update(pairs)` with `D` itself among the pairs: iterating the receiver while
+    /// `update` holds it mutably borrowed is a Starlark error, not a panic.
+    #[test]
+    fn test_update_with_self_among_pairs() {
+        assert::fail("d = {'a': 1, 'b': 2}\nd.update([d])", "mutates an iterable");
+        assert::fail(
+            "d = {'a': 1}\nd.update([('k', 'v'), d])",
+            "mutates an iterable",
+        );
+    }
+
+    #[test]
+    fn test_error_codes() {
+        assert::fail(r#"x = {"one": 1}; x.pop("four")"#, "not found");
+        assert::fail("x = {}; x.popitem()", "empty");
+    }
+
+    #[test]
+    fn test_dict_pop_default_named() {
+        // Bazel compatibility: dict.pop() accepts `default` as a named kwarg
+        assert::is_true(r#"{"a": 1}.pop("b", default = None) == None"#);
+        assert::is_true(r#"{"a": 1}.pop("a", default = 99) == 1"#);
+        assert::is_true(r#"{"a": 1}.pop("b", default = 42) == 42"#);
+    }
+
+    #[test]
+    fn test_dict_add() {
+        assert::fail("{1: 2} + {3: 4}", "not supported");
+    }
+
+    #[test]
+    fn test_dict_with_duplicates() {
+        // In Starlark spec this is a runtime error. In Python it's fine.
+        // We make it a runtime error, plus have a lint that checks for it statically.
+        assert::fails("{40+2: 2, 6*7: 3}", &["key repeated", "42"]);
+        // Also check we fail if the entire dictionary is static (a different code path).
+        assert::fails("{42: 2, 42: 3}", &["key repeated", "42"]);
+    }
+
+    #[test]
+    fn test_dict_update_with_self_pos() {
+        assert::eq("{3: 4, 1: 2}", "d = {3: 4, 1: 2}; d.update(d); d");
+    }
+
+    #[test]
+    fn test_dict_update_with_self_as_kwargs() {
+        assert::eq("{'a': 1, 'b': 2}", "d = {'a': 1, 'b': 2}; d.update(**d); d");
+    }
+
+    #[test]
+    fn test_frozen_dict_cannot_be_updated_with_self_pos() {
+        let mut a = Assert::new();
+        a.module("d.star", "D = {7: 8, 9: 0}");
+        a.fail(
+            r#"
+load('d.star', 'D')
+
+D.update(D)
+"#,
+            "Immutable",
+        );
+    }
+
+    #[test]
+    fn test_frozen_dict_cannot_be_updated_with_self_as_kwargs() {
+        let mut a = Assert::new();
+        a.module("d.star", "D = {'x': 17, 'y': 19}");
+        a.fail(
+            r#"
+load('d.star', 'D')
+D.update(**D)
+"#,
+            "Immutable",
+        );
+    }
+
+    #[test]
+    fn test_len_of_a_mutable_dict_counts_no_borrow() {
+        let cell = DictCell::default();
+        assert_eq!(0, cell.len());
+        // Nothing is left borrowed.
+        drop(cell.dict.borrow_mut());
+    }
+
+    #[test]
+    #[should_panic(expected = "already mutably borrowed")]
+    fn test_len_of_a_mutably_borrowed_dict_panics() {
+        let cell = DictCell::default();
+        let _changing = cell.dict.borrow_mut();
+        cell.len();
     }
 }

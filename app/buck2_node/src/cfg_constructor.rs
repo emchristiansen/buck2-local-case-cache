@@ -17,6 +17,7 @@ use std::sync::Arc;
 use allocative::Allocative;
 use async_trait::async_trait;
 use buck2_core::configuration::data::ConfigurationData;
+use buck2_core::target::label::label::TargetLabel;
 use buck2_util::late_binding::LateBinding;
 use dice::DiceComputations;
 use dice_futures::cancellation::CancellationContext;
@@ -24,12 +25,12 @@ use dupe::Dupe;
 use pagable::Pagable;
 use pagable::PagableTagged;
 use pagable::pagable_typetag;
+use starlark::any::ProvidesStaticType;
 
 use crate::metadata::key::MetadataKeyRef;
 use crate::modifiers::CfgModifiers;
 use crate::nodes::unconfigured::TargetNodeRef;
 use crate::rule_type::RuleType;
-use crate::super_package::SuperPackage;
 
 /// Trait for configuration constructor functions.
 /// The output of invoking these functions is a PlatformInfo
@@ -56,7 +57,19 @@ pub trait CfgConstructorImpl: PagableTagged + Send + Sync + Debug + Allocative {
 
     /// Returns the metadata key used to encode modifiers in PACKAGE values and metadata attribute
     fn key(&self) -> &MetadataKeyRef;
+
+    /// The constraint settings whose values name a configuration, in the order the project
+    /// listed them, or `None` when the project didn't choose any.
+    fn named_constraint_settings(&self) -> Option<&Arc<Vec<TargetLabel>>> {
+        None
+    }
 }
+
+/// What `__internal__.named_constraint_settings()` reads while a cfg constructor or a
+/// transition runs. The label is part of a configuration's identity, so both evaluations
+/// have to see the same settings or one configuration becomes two.
+#[derive(Debug, ProvidesStaticType)]
+pub struct NamedConstraintSettings(pub Option<Arc<Vec<TargetLabel>>>);
 
 pub static CFG_CONSTRUCTOR_CALCULATION_IMPL: LateBinding<
     &'static dyn CfgConstructorCalculationImpl,
@@ -124,9 +137,16 @@ pub trait CfgConstructorCalculationImpl: Send + Sync + 'static {
         &self,
         ctx: &mut DiceComputations<'_>,
         target: TargetNodeRef<'_>,
-        super_package: &SuperPackage,
         cfg: ConfigurationData,
         modifiers: CfgConstructorModifiers,
         rule_name: &RuleType,
     ) -> buck2_error::Result<ConfigurationData>;
+
+    /// The settings from the project's `set_cfg_constructor` call, for transitions that
+    /// name the configuration they return. `None` also covers a project with no cfg
+    /// constructor.
+    async fn named_constraint_settings(
+        &self,
+        ctx: &mut DiceComputations<'_>,
+    ) -> buck2_error::Result<Option<Arc<Vec<TargetLabel>>>>;
 }

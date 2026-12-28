@@ -37,3 +37,43 @@ fn test_for_continue() {
         "def test(x):\n  for i in x:\n    if i: continue\n    noop(i)",
     );
 }
+
+#[test]
+fn test_for_unpack() {
+    bc_golden_test(
+        "for_unpack",
+        "def test(x):\n  for k, v in x:\n    noop(k, v)",
+    );
+}
+
+#[test]
+fn test_for_unpack_nested() {
+    bc_golden_test(
+        "for_unpack_nested",
+        "def test(x):\n  for a, (b, c) in x:\n    noop(a, b, c)",
+    );
+}
+
+#[test]
+fn test_for_pair_index_target() {
+    bc_golden_test(
+        "for_pair_index_target",
+        "def test(x, y):\n  for y[0], v in x:\n    noop(v)",
+    );
+}
+
+#[test]
+fn test_for_pair_second_read_by_first() {
+    bc_golden_test(
+        "for_pair_second_read_by_first",
+        "def test(x, y, b):\n  for y[b], b in x:\n    noop(b)",
+    );
+}
+
+#[test]
+fn test_for_pair_continue() {
+    bc_golden_test(
+        "for_pair_continue",
+        "def test(x):\n  for k, v in x:\n    if k: continue\n    noop(v)",
+    );
+}

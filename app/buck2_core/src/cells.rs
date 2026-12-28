@@ -77,7 +77,6 @@
 //! the cell alias mapping for that particular cell.
 
 pub mod alias;
-pub mod build_file_cell;
 pub mod cell_path;
 pub mod cell_path_with_allowed_relative_dir;
 pub mod cell_root_path;
@@ -356,7 +355,7 @@ impl CellResolver {
     /// use buck2_core::fs::project_rel_path::ProjectRelativePath;
     /// use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
     ///
-    /// let cell_path = ProjectRelativePath::new("my/cell")?;
+    /// let cell_path = ProjectRelativePath::new("my/cell").unwrap();
     /// let cells = CellResolver::testing_with_name_and_path(
     ///     CellName::testing_new("mycell"),
     ///     CellRootPathBuf::new(cell_path.to_buf()),

@@ -77,6 +77,7 @@ def _rust_protobuf_library(name, srcs, build_script, buck2_protoc_dev, prost_ver
             build_name, anchor_exe
         ),
         env = build_env,
+        has_content_based_path = True,
         out = ".",
     )
 
@@ -100,7 +101,7 @@ def _rust_protobuf_library(name, srcs, build_script, buck2_protoc_dev, prost_ver
             },
         },
         doctests = doctests,
-        env = {
+        compile_env = {
             # This is where prost looks for generated .rs files
             "OUT_DIR": "$(location :{})".format(proto_name),
         },
@@ -126,7 +127,7 @@ def _proto_srcs_impl(ctx):
             if src.basename in srcs:
                 fail("Duplicate src:", src.basename)
             srcs[src.basename] = src
-    out = ctx.actions.copied_dir(ctx.attrs.name, srcs, has_content_based_path = False)
+    out = ctx.actions.copied_dir(ctx.attrs.name, srcs, has_content_based_path = True)
     return [DefaultInfo(default_output = out), ProtoSrcsInfo(srcs = srcs.values())]
 
 proto_srcs = rule(

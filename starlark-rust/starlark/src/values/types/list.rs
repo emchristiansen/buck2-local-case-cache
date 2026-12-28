@@ -19,11 +19,11 @@
 
 pub(crate) mod alloc;
 pub(crate) mod globals;
-pub(crate) mod methods;
 mod starlark_list;
 pub(crate) mod value;
 
 pub use crate::values::types::list::alloc::AllocList;
 pub use crate::values::types::list::starlark_list::EmptyListType;
+pub use crate::values::types::list::starlark_list::ListContent;
 pub use crate::values::types::list::starlark_list::ListValues;
 pub use crate::values::types::list::starlark_list::StarlarkList;

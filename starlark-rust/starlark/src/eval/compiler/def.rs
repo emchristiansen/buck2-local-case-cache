@@ -85,8 +85,6 @@ use crate::eval::runtime::params::spec::ParametersSpecPrototype;
 use crate::eval::runtime::profile::instant::ProfilerInstant;
 use crate::eval::runtime::slots::LocalSlotId;
 use crate::eval::runtime::slots::LocalSlotIdCapturedOrNot;
-use crate::register_starlark_any;
-use crate::register_starlark_any_complex;
 use crate::static_starlark_value;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
@@ -466,7 +464,7 @@ pub(crate) struct DefInfo<'f> {
     body_stmts: StmtsCompiled<'f>,
     /// How to compile the statement on freeze.
     #[allocative(skip)]
-    stmt_compile_context: StmtCompileContext,
+    stmt_compile_context: StmtCompileContext<'f>,
     /// Function can be inlined.
     #[allocative(skip)]
     pub(crate) inline_def_body: Option<InlineDefBody<'f>>,
@@ -474,8 +472,6 @@ pub(crate) struct DefInfo<'f> {
     /// Only needed for debugger evaluation.
     pub(crate) globals: ValueTyped<'f, StarlarkAny<Globals>>,
 }
-
-register_starlark_any_complex!(frozen DefInfo<'_>);
 
 /// A [`DefInfo`] as the value it is allocated as, at the brand of the heap it lives in.
 pub(crate) type DefInfoValue<'f> = FrozenValueTyped<'f, StarlarkAnyComplex<DefInfo<'f>>>;
@@ -602,7 +598,7 @@ impl<'fm> Compiler<'_, '_, '_, '_, 'fm> {
 
         let used: Box<[StringValue<'fm>]> = scope_names.used.clone().into_boxed_slice();
         let stmt_compiled = body.as_bc(
-            &self.compile_context(return_type.is_some()),
+            &self.compile_context(return_type),
             &used,
             param_count,
             self.fh,
@@ -620,7 +616,7 @@ impl<'fm> Compiler<'_, '_, '_, '_, 'fm> {
             stmt_compiled,
             body_stmts: body,
             inline_def_body,
-            stmt_compile_context: self.compile_context(return_type.is_some()),
+            stmt_compile_context: self.compile_context(return_type),
             globals: self.globals,
         }));
         let info = FrozenValueTyped::from_typed(info).expect("allocated in a frozen heap");
@@ -737,7 +733,7 @@ impl<'v> Def<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, frozen_vtable, alloc = complex)]
+#[starlark_value(type = FUNCTION_TYPE, alloc = complex_and_frozen)]
 impl<'v> StarlarkValue<'v> for Def<'v> {
     fn name_for_call_stack(this: &Self) -> String {
         this.def_info.value.name.as_str().to_owned()
@@ -771,8 +767,8 @@ impl<'v> StarlarkValue<'v> for Def<'v> {
         DocItem::Member(DocMember::Function(function_docs))
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.def_info.value.ty.clone())
+    fn value_ty(this: &Self) -> Ty {
+        this.def_info.value.ty.clone()
     }
 
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
@@ -788,6 +784,9 @@ impl<'v> Def<'v> {
             .unwrap_or(&self.def_info.value.stmt_compiled)
     }
 
+    // Never inlined, for the reason `run_block` is not: this is the part of the call of a `def`
+    // whose size follows the runtime type checks.
+    #[inline(never)]
     fn check_parameter_types(&self, eval: &mut Evaluator<'v, '_, '_>) -> crate::Result<()> {
         let start = if eval.typecheck_profile.enabled {
             Some(ProfilerInstant::now())
@@ -977,5 +976,3 @@ impl<'v> Def<'v> {
         }
     }
 }
-
-register_starlark_any!(CopySlotFromParent);

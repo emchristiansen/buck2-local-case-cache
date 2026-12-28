@@ -50,6 +50,7 @@ use tokio::sync::Semaphore;
 
 use crate::error::ConnectAndRequestError;
 use crate::error::EdenDaemonRestarted;
+use crate::error::EdenUnreachable;
 use crate::error::ErrorHandlingStrategy;
 use crate::error::HasErrorHandlingStrategy;
 use crate::error::IsMountReadyError;
@@ -106,6 +107,10 @@ impl EdenDaemonIdentity {
         }
     }
 }
+
+/// How long a command waits for the Eden version it reports. The query answers in
+/// milliseconds unless Eden is overloaded.
+pub const VERSION_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Allocative)]
 pub struct EdenConnectionManager {
@@ -312,7 +317,59 @@ impl EdenConnectionManager {
         Ok(join_version(&values))
     }
 
+    /// The Eden version for a command to report. Eden refuses requests while it is overloaded,
+    /// and a reported value must not fail or hold up a command: when the query fails or takes
+    /// longer than `wait`, there is no version to report.
+    pub async fn get_eden_version_for_report(
+        &self,
+        wait: Duration,
+    ) -> buck2_error::Result<Option<String>> {
+        let queried = tokio::time::timeout(wait, self.get_eden_version())
+            .await
+            .unwrap_or_else(|_| {
+                Err(buck2_error!(
+                    buck2_error::ErrorTag::IoEdenVersionError,
+                    "Eden did not report its version within {:?}",
+                    wait
+                ))
+            });
+        match queried {
+            Ok(version) => Ok(version),
+            Err(e) => {
+                soft_error!("eden_version_query_failed", e);
+                Ok(None)
+            }
+        }
+    }
+
     pub async fn with_eden<F, Fut, T, E>(&self, f: F) -> Result<T, ConnectAndRequestError<E>>
+    where
+        F: Fn(&(dyn EdenService + Send + Sync)) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: HasErrorHandlingStrategy + Debug + Display,
+    {
+        let (result, retries) = self.with_eden_and_retries(f).await?;
+        Self::report_retries(retries);
+        Ok(result)
+    }
+
+    pub(crate) fn report_retries(retries: usize) {
+        if retries > 0 {
+            soft_error_or_panic!(
+                "eden_io_succeeded_after_retry",
+                buck2_error!(
+                    buck2_error::ErrorTag::Input,
+                    "Eden IO retried {} times",
+                    retries
+                )
+            );
+        }
+    }
+
+    pub(crate) async fn with_eden_and_retries<F, Fut, T, E>(
+        &self,
+        f: F,
+    ) -> Result<(T, usize), ConnectAndRequestError<E>>
     where
         F: Fn(&(dyn EdenService + Send + Sync)) -> Fut,
         Fut: Future<Output = Result<T, E>>,
@@ -347,21 +404,7 @@ impl EdenConnectionManager {
             .await;
 
             let err = match res {
-                Ok(res) => {
-                    // Attempts may be > 1 if we had to reconnect. We only want to log a soft error
-                    // on retry. Solely for logging purposes, don't panic if value wasn't "thrown"
-                    if retries > 0 {
-                        soft_error_or_panic!(
-                            "eden_io_succeeded_after_retry",
-                            buck2_error!(
-                                buck2_error::ErrorTag::Input,
-                                "Eden IO retried {} times",
-                                retries
-                            )
-                        );
-                    }
-                    break Ok(res);
-                }
+                Ok(res) => break Ok((res, retries)),
                 Err(e) => e,
             };
 
@@ -481,10 +524,19 @@ async fn wait_until_mount_is_ready(
             Ok(false) => {
                 // Fallthrough to keep going
             }
-            Err(e) if e.error_handling_strategy() == ErrorHandlingStrategy::Retry => {
-                // Fallthrough to keep going
-            }
-            Err(e) => return Err(e.into()),
+            Err(e) => match e.error_handling_strategy() {
+                ErrorHandlingStrategy::Retry => {
+                    // Fallthrough to keep going
+                }
+                ErrorHandlingStrategy::Reconnect => {
+                    return Err(EdenUnreachable {
+                        mount: mount.0.clone(),
+                        source: e,
+                    }
+                    .into());
+                }
+                ErrorHandlingStrategy::Abort => return Err(e.into()),
+            },
         }
     }
 
@@ -519,7 +571,55 @@ async fn is_mount_ready(
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use buck2_error::ErrorTag;
+    use edenfs_clients::errors::ListMountsError;
+
     use super::*;
+
+    /// The best tag of `wait_until_mount_is_ready`'s error when `listMounts` gives `answer`.
+    async fn wait_error_tag(
+        answer: fn() -> Result<Vec<edenfs::MountInfo>, ListMountsError>,
+    ) -> Option<ErrorTag> {
+        let eden = edenfs_mocks::new::<dyn EdenService>();
+        eden.listMounts.mock_result(answer);
+        let mount = EdenMountPoint(
+            AbsPathBuf::new(PathBuf::from(if cfg!(windows) {
+                "C:\\mount"
+            } else {
+                "/mount"
+            }))
+            .unwrap(),
+        );
+        wait_until_mount_is_ready(&eden, &mount)
+            .await
+            .expect_err("the mount should not become ready")
+            .best_tag()
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_eden_is_an_environment_error() {
+        let tag = wait_error_tag(|| {
+            Err(ListMountsError::ThriftError(anyhow::anyhow!(
+                "Connection not open: Socket not open"
+            )))
+        })
+        .await;
+        assert_eq!(
+            tag,
+            Some(ErrorTag::IoEdenUnreachable),
+            "A transport error should be reported as an unreachable Eden"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_mount_keeps_its_tag() {
+        let tag = wait_error_tag(|| Ok(Vec::new())).await;
+        assert_eq!(
+            tag,
+            Some(ErrorTag::IoEdenMountDoesNotExist),
+            "A reachable Eden without the mount should not be reported as unreachable"
+        );
+    }
 
     fn identity(pid: i32, start_time_secs: Option<u64>) -> EdenDaemonIdentity {
         EdenDaemonIdentity {
@@ -578,5 +678,53 @@ mod tests {
             identity(100, Some(1000)).is_same_daemon(&identity(100, None)),
             "Without a start time on one side, matching pids should match"
         );
+    }
+
+    /// A manager whose Eden socket nothing listens on, so every request to Eden fails.
+    fn manager_without_eden(fb: FacebookInit) -> EdenConnectionManager {
+        let nowhere = AbsPathBuf::new(std::env::temp_dir().join("buck2_eden_test_no_socket"))
+            .expect("the temp dir should be absolute");
+        let no_client = buck2_error!(
+            buck2_error::ErrorTag::IoEdenConnectionError,
+            "this test has no Eden"
+        );
+        EdenConnectionManager {
+            connector: EdenConnector {
+                fb,
+                mount: Arc::new(EdenMountPoint(nowhere.clone())),
+                socket: nowhere,
+            },
+            connection: Mutex::new(EdenConnection {
+                epoch: 0,
+                client: futures::future::ready(Err(no_client)).boxed().shared(),
+            }),
+            semaphore: Semaphore::new(1),
+            project_root: ForwardRelativePath::empty().to_buf(),
+            identity: Mutex::new(None),
+        }
+    }
+
+    #[fbinit::test]
+    fn test_failed_version_query_reports_no_version(fb: FacebookInit) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("the runtime should build");
+        runtime.block_on(async {
+            let manager = manager_without_eden(fb);
+            assert!(
+                manager.get_eden_version().await.is_err(),
+                "The query itself should fail without an Eden to ask"
+            );
+            assert_eq!(
+                None,
+                manager
+                    .get_eden_version_for_report(VERSION_REPORT_TIMEOUT)
+                    .await
+                    .unwrap(),
+                "A failed query should leave no version to report"
+            );
+        });
     }
 }

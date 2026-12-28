@@ -22,6 +22,7 @@
 
 use std::any::TypeId;
 use std::sync::Arc;
+use std::time::Instant;
 
 use dupe::Dupe;
 
@@ -31,7 +32,10 @@ use crate::PagableDeserializer;
 use crate::PagableDeserializerRecipe;
 use crate::PagableSerialize;
 use crate::PagableSerializer;
+use crate::page_in_by_type;
 use crate::storage::data::DataKey;
+use crate::storage::overlap::Helpers;
+use crate::storage::overlap::OverlapListLoads;
 
 /// Outcome of preparing an Arc payload for page-out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +77,12 @@ pub trait ArcEraseDyn: std::any::Any + Send + Sync + 'static {
     /// Returns the storage key already associated with this arc, if any.
     fn data_key(&self) -> Option<DataKey>;
 
+    /// See [`ArcErase::strong_count`].
+    fn strong_count(&self) -> Option<usize>;
+
+    /// See [`ArcErase::keeps_data_key`].
+    fn keeps_data_key(&self) -> bool;
+
     /// Returns true if this arc needs to be written to storage.
     ///
     /// For pagable arcs, returns true if the arc doesn't have a storage key yet.
@@ -86,23 +96,18 @@ pub trait ArcEraseDyn: std::any::Any + Send + Sync + 'static {
 }
 static_assertions::assert_obj_safe!(ArcEraseDyn);
 
-/// Convenience helper for implementing [`PagableDeserialize`] on [`ArcErase`] types.
-///
-/// This handles the boilerplate of constructing a type-erased deserialization function
-/// and downcasting the result. Use this in `PagableDeserialize` impls for custom Arc types.
-pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
-    deserializer: &mut D,
-) -> anyhow::Result<T> {
-    fn deserialize_fn<A: ArcErase>(
-        d: &mut dyn PagableDeserializer<'_>,
-        _recipe: Arc<dyn PagableDeserializerRecipe>,
-    ) -> crate::Result<Box<dyn ArcEraseDyn>> {
-        let arc = A::deserialize_inner(d)?;
-        Ok(Box::new(arc))
-    }
+/// The deserialization of an `A`, with the type erased.
+pub(crate) fn deserialize_erased<A: ArcErase>(
+    d: &mut dyn PagableDeserializer<'_>,
+    _recipe: Arc<dyn PagableDeserializerRecipe>,
+) -> crate::Result<Box<dyn ArcEraseDyn>> {
+    let arc = page_in_by_type::timed(std::any::type_name::<A>(), || A::deserialize_inner(d))?;
+    Ok(Box::new(arc))
+}
 
-    let arc_box = deserializer.deserialize_arc(TypeId::of::<T>(), deserialize_fn::<T>)?;
-    let arc = arc_box
+/// The `T` that an erased deserialization of one returned.
+fn downcast_erased<T: ArcErase>(arc_box: &dyn ArcEraseDyn) -> anyhow::Result<T> {
+    Ok(arc_box
         .as_arc_any()
         .downcast_ref::<T>()
         .ok_or_else(|| {
@@ -112,8 +117,84 @@ pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
                 arc_box.type_name()
             )
         })?
-        .dupe_strong();
-    Ok(arc)
+        .dupe_strong())
+}
+
+/// Convenience helper for implementing [`PagableDeserialize`] on [`ArcErase`] types.
+///
+/// This handles the boilerplate of constructing a type-erased deserialization function
+/// and downcasting the result. Use this in `PagableDeserialize` impls for custom Arc types.
+pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
+    deserializer: &mut D,
+) -> anyhow::Result<T> {
+    let arc_box = deserializer.deserialize_arc(TypeId::of::<T>(), deserialize_erased::<T>)?;
+    downcast_erased(&*arc_box)
+}
+
+/// [`deserialize_arc`] for a `Vec` of arcs, for the
+/// [`pagable_deserialize_vec`](PagableDeserialize::pagable_deserialize_vec) of an
+/// [`ArcErase`] type or of a wrapper around one.
+///
+/// Loads the same arcs as deserializing them in turn, and does just that until the list
+/// has taken long. What is then left of it is loaded on helper threads, so that loads
+/// waiting on storage overlap. Worth using where the arcs of the list have many arcs
+/// below them, as the nodes of a graph do.
+pub fn deserialize_arc_vec<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
+    deserializer: &mut D,
+) -> anyhow::Result<Vec<T>> {
+    let len = <usize as serde::Deserialize>::deserialize(deserializer.serde())?;
+    let started = Instant::now();
+    let mut arcs = Vec::with_capacity(len);
+    while arcs.len() < len {
+        arcs.push(deserialize_arc(deserializer)?);
+        deserialize_rest_on_helpers(started, deserializer, len, &mut arcs)?;
+    }
+    Ok(arcs)
+}
+
+/// Adds to `arcs` what is left of a list of `len` arcs that started loading at `started`,
+/// loaded on helper threads, if there are helpers for it yet ([`Helpers::for_list`]) and
+/// the arcs have stable keys to load them by. Otherwise consumes and adds nothing.
+// Not inlined, to keep what it needs out of the frame of `deserialize_arc_vec`, which is
+// on the stack once for each level of a nest of lists.
+#[inline(never)]
+fn deserialize_rest_on_helpers<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
+    started: Instant,
+    deserializer: &mut D,
+    len: usize,
+    arcs: &mut Vec<T>,
+) -> anyhow::Result<()> {
+    let left = len - arcs.len();
+    let enabled = || {
+        deserializer
+            .storage_context()
+            .get::<OverlapListLoads>()
+            .is_some()
+    };
+    let Some(helpers) = Helpers::for_list(started, left, enabled) else {
+        return Ok(());
+    };
+    let mut keys = Vec::with_capacity(left);
+    for _ in 0..left {
+        match deserializer.take_arc_key()? {
+            Some(key) => keys.push(key),
+            None if keys.is_empty() => return Ok(()),
+            None => return Err(anyhow::anyhow!("An arc slot after one with a key has none")),
+        }
+    }
+    let storage = deserializer.storage().dupe();
+    // Each load is the one `deserialize_arc` makes: an arc that is live is not read, and
+    // one that several threads ask for is read once.
+    let loaded = helpers.load_all(
+        left,
+        Box::new(move |index| {
+            storage.deserialize_arc_by_key(keys[index], TypeId::of::<T>(), deserialize_erased::<T>)
+        }),
+    )?;
+    for arc_box in &loaded {
+        arcs.push(downcast_erased(&**arc_box)?);
+    }
+    Ok(())
 }
 
 impl<T: ArcErase> ArcEraseDyn for T {
@@ -146,6 +227,14 @@ impl<T: ArcErase> ArcEraseDyn for T {
 
     fn data_key(&self) -> Option<DataKey> {
         ArcErase::data_key(self)
+    }
+
+    fn strong_count(&self) -> Option<usize> {
+        ArcErase::strong_count(self)
+    }
+
+    fn keeps_data_key(&self) -> bool {
+        ArcErase::keeps_data_key(self)
     }
 
     fn needs_paging_out(&self) -> bool {
@@ -195,7 +284,7 @@ pub trait WeakErase: std::any::Any + Sized + Send + Sync + 'static {
 /// hands out for an Arc type whose [`ArcErase::downgrade`] returns `None`.
 ///
 /// Because it keeps the allocation alive, it reports expiry through
-/// [`ArcErase::is_unique`] instead: once it is the last reference, nothing else
+/// [`ArcErase::strong_count`] instead: once it is the last reference, nothing else
 /// can observe the allocation, so a cache holding it may drop it.
 pub struct StrongAsWeak<A>(A);
 
@@ -207,7 +296,7 @@ impl<A: ArcErase> StrongAsWeak<A> {
 
 impl<A: ArcErase> WeakErase for StrongAsWeak<A> {
     fn is_expired(&self) -> bool {
-        self.0.is_unique()
+        self.0.strong_count() == Some(1)
     }
 
     fn upgrade_weak(&self) -> Option<Box<dyn ArcEraseDyn>> {
@@ -241,19 +330,20 @@ pub trait ArcErase: std::any::Any + Sized + Send + Sync + 'static {
     /// A weak reference to the allocation, or `None` for a type that has no
     /// weak form. Every Arc still gets one through the erased view: for `None`,
     /// [`ArcEraseDyn::downgrade`] holds a [`StrongAsWeak`], which expires per
-    /// [`is_unique`](Self::is_unique).
+    /// [`strong_count`](Self::strong_count).
     fn downgrade(&self) -> Option<Self::Weak>;
     fn erase_type() -> impl ArcEraseType;
     fn identity(&self) -> usize;
 
-    /// Returns true when `self` is the only strong reference to its allocation.
+    /// How many strong references the allocation has, `self` included. `None` for a
+    /// type that cannot say.
     ///
-    /// Consulted only through [`StrongAsWeak`], so it matters only for Arc
-    /// types without a weak form. The default never reports uniqueness, which
-    /// keeps such an Arc cached for the life of the cache; that is right for
-    /// immortal allocations such as interned values.
-    fn is_unique(&self) -> bool {
-        false
+    /// A [`StrongAsWeak`] expires when this is one, so it matters to an Arc type
+    /// without a weak form. `None`, the default, keeps such an Arc cached for the
+    /// life of the cache; that is right for immortal allocations such as interned
+    /// values.
+    fn strong_count(&self) -> Option<usize> {
+        None
     }
 
     /// Associates this arc with a storage key.
@@ -268,6 +358,12 @@ pub trait ArcErase: std::any::Any + Sized + Send + Sync + 'static {
     /// Returns the storage key already associated with this arc, if any.
     fn data_key(&self) -> Option<DataKey> {
         None
+    }
+
+    /// Whether [`set_data_key`](Self::set_data_key) does anything. An arc for which it
+    /// does not is not associated with the key of the row it is written to.
+    fn keeps_data_key(&self) -> bool {
+        false
     }
 
     /// Returns true if this arc needs to be written to storage.
@@ -332,6 +428,10 @@ impl<T: ?Sized + PagableSerialize + for<'de> PagableBoxDeserialize<'de> + Send +
         Some(Arc::downgrade(self))
     }
 
+    fn strong_count(&self) -> Option<usize> {
+        Some(Arc::strong_count(self))
+    }
+
     fn serialize_inner(
         &self,
         ser: &mut dyn PagableSerializer,
@@ -367,8 +467,8 @@ impl<T: PagableSerialize + for<'de> PagableDeserialize<'de> + Send + Sync + 'sta
         None
     }
 
-    fn is_unique(&self) -> bool {
-        triomphe::Arc::is_unique(self)
+    fn strong_count(&self) -> Option<usize> {
+        Some(triomphe::Arc::count(self))
     }
 
     fn serialize_inner(
@@ -404,8 +504,8 @@ impl ArcErase for triomphe::Arc<str> {
         None
     }
 
-    fn is_unique(&self) -> bool {
-        triomphe::Arc::is_unique(self)
+    fn strong_count(&self) -> Option<usize> {
+        Some(triomphe::Arc::count(self))
     }
 
     fn serialize_inner(
@@ -444,8 +544,8 @@ impl<T: PagableSerialize + for<'de> PagableDeserialize<'de> + Send + Sync + 'sta
         None
     }
 
-    fn is_unique(&self) -> bool {
-        triomphe::Arc::is_unique(self)
+    fn strong_count(&self) -> Option<usize> {
+        Some(triomphe::Arc::count(self))
     }
 
     fn serialize_inner(
@@ -486,8 +586,8 @@ impl<
         None
     }
 
-    fn is_unique(&self) -> bool {
-        triomphe::ThinArc::strong_count(self) == 1
+    fn strong_count(&self) -> Option<usize> {
+        Some(triomphe::ThinArc::strong_count(self))
     }
 
     fn serialize_inner(

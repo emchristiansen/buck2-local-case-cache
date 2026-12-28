@@ -12,5 +12,9 @@ pub mod data;
 pub mod handle;
 pub mod in_memory;
 pub mod noop;
+pub(crate) mod overlap;
 pub mod support;
 pub mod traits;
+
+pub use overlap::OverlapListLoads;
+pub use overlap::WaitedFor;

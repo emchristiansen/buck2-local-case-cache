@@ -13,8 +13,6 @@
 
 use std::io::Write;
 
-use buck2_common::file_ops::metadata::FileMetadata;
-use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::fs::buck_out_path::BuckOutPathKind;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
@@ -24,12 +22,8 @@ use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_path::AbsPath;
 
-use crate::artifact_value::ArtifactValue;
-use crate::digest_config::DigestConfig;
-use crate::execute::blocking::BlockingExecutor;
 use crate::execute::clean_output_paths::cleanup_path;
 use crate::execute::clean_output_paths::tag_file_busy_error;
-use crate::materialize::materializer::WriteRequest;
 
 /// Serialization of concurrent writers to one output path.
 ///
@@ -281,50 +275,6 @@ fn write_via_atomic_rename(
     Ok(())
 }
 
-/// Writes each request's content at its path. With `read_only` the files are left without their
-/// write bits, as `buck2.readonly_outputs` has them.
-pub async fn write_to_disk<'a>(
-    fs: &ProjectRoot,
-    io_executor: &dyn BlockingExecutor,
-    digest_config: DigestConfig,
-    generate: Box<dyn FnOnce() -> buck2_error::Result<Vec<WriteRequest>> + Send + 'a>,
-    read_only: bool,
-) -> buck2_error::Result<Vec<ArtifactValue>> {
-    io_executor
-        .execute_io_inline({
-            move || {
-                let requests = generate()?;
-                let mut values = Vec::with_capacity(requests.len());
-
-                for WriteRequest {
-                    path,
-                    content,
-                    is_executable,
-                    path_kind,
-                } in requests
-                {
-                    let digest = TrackedFileDigest::from_content(
-                        &content,
-                        digest_config.cas_digest_config(),
-                    );
-
-                    maybe_locked_write(fs, &path, &content, is_executable, path_kind)?;
-                    if read_only {
-                        fs_util::set_writable(fs.resolve(&path), false).categorize_internal()?;
-                    }
-
-                    values.push(ArtifactValue::file(FileMetadata {
-                        digest,
-                        is_executable,
-                    }));
-                }
-
-                Ok(values)
-            }
-        })
-        .await
-}
-
 // On Windows a reader's open handle (opened without `FILE_SHARE_DELETE`) can
 // legitimately fail a concurrent replace, so continuous readability is only
 // promised on Unix.
@@ -341,13 +291,8 @@ mod tests {
     use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
     use buck2_fs::error::IoResultExt;
     use buck2_fs::fs_util;
-    use dupe::Dupe;
 
-    use crate::digest_config::DigestConfig;
-    use crate::execute::blocking::testing::DummyBlockingExecutor;
-    use crate::materialize::materializer::WriteRequest;
     use crate::materialize::write::maybe_locked_write;
-    use crate::materialize::write::write_to_disk;
 
     /// A target analyzed under several configurations produces one writer per
     /// configuration for a single content-based output path, all writing the
@@ -357,7 +302,7 @@ mod tests {
     #[test]
     fn test_rewrites_never_expose_a_missing_file() -> buck2_error::Result<()> {
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json").unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
         maybe_locked_write(
             project.path(),
@@ -430,7 +375,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json").unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
         maybe_locked_write(
             project.path(),
@@ -452,7 +397,7 @@ mod tests {
         // assert a failure the environment cannot produce.
         let probe = project
             .path()
-            .resolve(ProjectRelativePath::new("gen/__t__/0a1b/.dac-probe")?);
+            .resolve(ProjectRelativePath::new("gen/__t__/0a1b/.dac-probe").unwrap());
         if fs_util::write(&probe, b"probe").is_ok() {
             fs_util::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
                 .categorize_internal()?;
@@ -487,7 +432,7 @@ mod tests {
     fn test_near_name_max_destination_publishes() -> buck2_error::Result<()> {
         let project = ProjectRootTemp::new()?;
         let name = "x".repeat(250);
-        let path = ProjectRelativePathBuf::try_from(format!("gen/__t__/0a1b/{name}"))?;
+        let path = ProjectRelativePathBuf::try_from(format!("gen/__t__/0a1b/{name}")).unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
 
         maybe_locked_write(
@@ -513,12 +458,12 @@ mod tests {
     #[test]
     fn test_file_in_parent_position_is_repaired() -> buck2_error::Result<()> {
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json").unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
 
         let parent_file = project
             .path()
-            .resolve(ProjectRelativePath::new("gen/__t__/0a1b")?);
+            .resolve(ProjectRelativePath::new("gen/__t__/0a1b").unwrap());
         fs_util::create_dir_all(parent_file.parent().unwrap())?;
         fs_util::write(&parent_file, b"stale file where a directory belongs")
             .categorize_internal()?;
@@ -536,45 +481,6 @@ mod tests {
             content,
             "a stale file in a parent position must be repaired and the write published"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_write_to_disk_read_only_takes_the_write_bits_off() -> buck2_error::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let project = ProjectRootTemp::new()?;
-        let fs = project.path();
-        let executor = DummyBlockingExecutor { fs: fs.dupe() };
-        let path = ProjectRelativePathBuf::unchecked_new("gen/out".to_owned());
-        // The second write replaces a read-only file, as a write action's re-run does.
-        for read_only in [true, false] {
-            let request = WriteRequest {
-                path: path.clone(),
-                content: b"content".to_vec(),
-                is_executable: true,
-                path_kind: BuckOutPathKind::Configuration,
-            };
-            write_to_disk(
-                fs,
-                &executor,
-                DigestConfig::testing_default(),
-                Box::new(move || Ok(vec![request])),
-                read_only,
-            )
-            .await?;
-            let mode = fs_util::metadata(fs.resolve(&path))
-                .categorize_internal()?
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode & 0o222 == 0, read_only, "{mode:o}");
-            assert_ne!(mode & 0o111, 0, "{mode:o}");
-            assert_eq!(
-                fs_util::read_to_string(fs.resolve(&path)).categorize_internal()?,
-                "content"
-            );
-        }
         Ok(())
     }
 }
@@ -598,7 +504,7 @@ mod windows_tests {
         const FILE_SHARE_WRITE: u32 = 0x2;
 
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/out.txt")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/out.txt").unwrap();
         maybe_locked_write(
             project.path(),
             path,

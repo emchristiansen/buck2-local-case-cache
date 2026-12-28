@@ -11,42 +11,17 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use buck2_e2e::golden::sanitize_hashes;
+use anyhow::Context;
 use buck2_e2e::prelude::*;
-use buck2_e2e::utils::expect_exec_count;
-use buck2_e2e::utils::replace_in_file;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use regex::Regex;
-
-fn configure_active_unmaterialization(
-    buck: &Buck,
-    enabled: bool,
-    scheduled: bool,
-) -> std::io::Result<()> {
-    std::fs::write(
-        buck.cwd().join(".buckconfig.local"),
-        format!(
-            "
-[buck2]
-ttl_refresh_enabled = true
-clean_stale_enabled = {scheduled}
-clean_stale_artifact_ttl_hours = 8
-clean_stale_start_offset_hours = 0.001
-clean_stale_period_hours = 0.0001
-clean_stale_low_disk_threshold = 100.0
-clean_stale_low_disk_adaptive_enabled = true
-clean_stale_low_disk_adaptive_min_ttl_hours = 24
-clean_stale_low_disk_adaptive_unmaterialize_active = {enabled}
-clean_stale_unmaterialize_upload_enabled = {enabled}
-        "
-        ),
-    )
-}
+use serde_json::Value;
 
 fn configure_clean_stale(buck: &Buck, settings: &str) -> std::io::Result<()> {
     std::fs::write(
@@ -55,39 +30,42 @@ fn configure_clean_stale(buck: &Buck, settings: &str) -> std::io::Result<()> {
     )
 }
 
-async fn audit_entry(buck: &Buck, artifact_name: &str) -> anyhow::Result<String> {
-    let entries = buck.audit(&["deferred-materializer", "list"]).await?.stdout;
-    let matches: Vec<&str> = entries
-        .lines()
-        .filter(|entry| {
-            entry
-                .split_once('\t')
-                .is_some_and(|(path, _)| path.contains(artifact_name))
-        })
-        .collect();
-    assert_eq!(
-        matches.len(),
-        1,
-        "expected one entry for {artifact_name}: {matches:?}"
-    );
-    Ok(matches[0].to_owned())
+/// How long a scheduled clean gets. One under the adaptive low-disk policy syncs the filesystem
+/// that holds buck-out, however busy that filesystem is.
+const SCHEDULED_CLEAN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Waits for a scheduled clean to delete `path`.
+async fn wait_for_scheduled_clean_of(path: &Path) -> anyhow::Result<()> {
+    let start = Instant::now();
+    while tokio::fs::try_exists(path).await? {
+        anyhow::ensure!(
+            Instant::now() - start < SCHEDULED_CLEAN_TIMEOUT,
+            "No scheduled clean deleted `{}` within {} seconds",
+            path.display(),
+            SCHEDULED_CLEAN_TIMEOUT.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
-/// The path, relative to the project, that a `deferred-materializer list` entry is for.
-fn entry_path(entry: &str) -> &str {
-    entry.split_once('\t').map_or(entry, |(path, _)| path)
-}
-
-fn golden_audit_entries(entries: &[String], rel_path: &str) {
-    let output = Regex::new(r"ts=[^,)]*")
-        .unwrap()
-        .replace_all(&entries.join("\n"), "ts=<TIMESTAMP>")
-        .into_owned();
-    let output = Regex::new(r"retrieved [0-9.]+ seconds ago with ttl = [0-9.]+ seconds")
-        .unwrap()
-        .replace_all(&output, "retrieved <AGE> ago with ttl = <TTL>")
-        .into_owned();
-    golden(&sanitize_hashes(&output), rel_path);
+/// Waits until a scheduled clean that scanned buck-out after this call has finished.
+///
+/// A clean deletes what it finds in buck-out that the materializer does not track. Cleans run
+/// one at a time, and each scans before it deletes: the clean that deletes the second file
+/// scanned after this call, and it has finished once another has deleted the third.
+async fn wait_for_scheduled_clean(buck: &Buck) -> anyhow::Result<()> {
+    let untracked = buck
+        .cwd()
+        .join("buck-out")
+        .join("v2")
+        .join("art")
+        .join("untracked");
+    for _ in 0..3 {
+        tokio::fs::write(&untracked, "").await?;
+        wait_for_scheduled_clean_of(&untracked).await?;
+    }
+    Ok(())
 }
 
 fn unix_time(time: SystemTime) -> anyhow::Result<u64> {
@@ -97,23 +75,6 @@ fn unix_time(time: SystemTime) -> anyhow::Result<u64> {
 /// Seven weeks from now, in seconds since the epoch.
 fn future_time() -> anyhow::Result<u64> {
     unix_time(SystemTime::now() + Duration::from_secs(7 * 7 * 24 * 60 * 60))
-}
-
-/// Makes `path` writable by its owner, as `chmod u+w` does.
-fn make_writable(path: &Path) -> std::io::Result<()> {
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(permissions.mode() | 0o200);
-    }
-    #[cfg(not(unix))]
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "only the owner gets to write on Windows"
-    )]
-    permissions.set_readonly(false);
-    std::fs::set_permissions(path, permissions)
 }
 
 /// Sets the permission bits of `path`; only a test that runs on Linux uses it.
@@ -128,7 +89,7 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     unimplemented!("permission bits are Unix-only")
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace")])]
 async fn test_artifact_access_time(buck: &Buck) -> anyhow::Result<()> {
     // drop microseconds to match 1s precision from materializer
     let start = Timestamp::from_second(Timestamp::now().as_second())?;
@@ -140,7 +101,7 @@ async fn test_artifact_access_time(buck: &Buck) -> anyhow::Result<()> {
     // `tracked`; both carry the access time the same way.
     async fn audit_materialized(buck: &Buck) -> anyhow::Result<Vec<String>> {
         Ok(buck
-            .audit(&["deferred-materializer", "list"])
+            .audit(&["materializer", "list"])
             .await?
             .stdout
             .trim()
@@ -183,7 +144,7 @@ async fn test_artifact_access_time(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
 async fn test_clean_stale_artifacts(buck: &Buck) -> anyhow::Result<()> {
     let target_1 = "root//:copy";
     let result_1 = buck.build(&[target_1]).await?;
@@ -230,7 +191,7 @@ async fn test_clean_stale_artifacts(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace")])]
 async fn test_clean_stale_artifact_dir(buck: &Buck) -> anyhow::Result<()> {
     let target_1 = "root//:copy";
     let result_1 = buck.build(&[target_1]).await?;
@@ -259,7 +220,7 @@ async fn test_clean_stale_buck_out_empty(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
 async fn test_clean_stale_actions(buck: &Buck) -> anyhow::Result<()> {
     let query_res = buck.cquery(&["root//..."]).await?;
     let targets: Vec<&str> = query_res
@@ -401,11 +362,8 @@ clean_stale_period_hours = 0.0001
     buck.kill().await?;
     // Create a new daemon and build something else (could be any command that starts a daemon).
     buck.build(&["//declared:declared"]).await?;
-    // Wait for at least one clean to run (but should have finished multiple cleans).
-    tokio::time::sleep(Duration::from_secs(3)).await;
     // Original output should be cleaned.
-    assert!(!output.exists());
-    Ok(())
+    wait_for_scheduled_clean_of(&output).await
 }
 
 #[buck_test]
@@ -456,11 +414,8 @@ clean_stale_low_disk_artifact_ttl_hours = 0.0
     buck.kill().await?;
     // Create a new daemon and build something else (could be any command that starts a daemon).
     buck.build(&["//declared:declared"]).await?;
-    // Wait for at least one clean to run (but should have finished multiple cleans).
-    tokio::time::sleep(Duration::from_secs(3)).await;
     // Original output should be cleaned.
-    assert!(!output.exists());
-    Ok(())
+    wait_for_scheduled_clean_of(&output).await
 }
 
 #[buck_test]
@@ -488,9 +443,7 @@ clean_stale_low_disk_adaptive_min_ttl_hours = 0
     assert!(output.exists());
     buck.kill().await?;
     buck.build(&["//declared:declared"]).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(!output.exists());
-    Ok(())
+    wait_for_scheduled_clean_of(&output).await
 }
 
 #[buck_test]
@@ -519,7 +472,7 @@ clean_stale_low_disk_adaptive_min_ttl_hours = 0
     assert!(output.exists());
     buck.kill().await?;
     buck.build(&["//declared:declared"]).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_for_scheduled_clean(buck).await?;
     assert!(output.exists());
     Ok(())
 }
@@ -551,7 +504,7 @@ clean_stale_low_disk_adaptive_min_ttl_hours = 24
     assert!(output.exists());
     buck.kill().await?;
     buck.build(&["//declared:declared"]).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_for_scheduled_clean(buck).await?;
     assert!(output.exists());
     Ok(())
 }
@@ -601,237 +554,6 @@ async fn test_clean_stale_cli_adaptive_min_ttl_protects_recent(buck: &Buck) -> a
     ])
     .await?;
     assert!(output.exists());
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"], meta_only = "remote execution")]
-async fn test_adaptive_unmaterializes_active_remote_intermediate(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, true, true)?;
-    let result = buck
-        .build(&["root//:consume_remote", "--no-remote-cache"])
-        .await?;
-    let output = result
-        .build_report()?
-        .output_for_target("root//:consume_remote")?;
-    assert!(output.exists());
-
-    // Whether an adaptive pass has already run by the time the build returns is a race, so the
-    // intermediate's state is only recorded once it has certainly had the chance to.
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    let mut audit_entries = vec![audit_entry(buck, "__remote_write__").await?];
-
-    let remote = buck.build(&["root//:remote_write"]).await?;
-    expect_exec_count(buck, 0).await?;
-    assert!(
-        remote
-            .build_report()?
-            .output_for_target("root//:remote_write")?
-            .exists()
-    );
-    audit_entries.push(audit_entry(buck, "__remote_write__").await?);
-    golden_audit_entries(
-        &audit_entries,
-        "golden/test_adaptive_unmaterializes_active_remote_intermediate.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"], meta_only = "remote execution")]
-async fn test_adaptive_unmaterializes_active_write_intermediate(buck: &Buck) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, true, false)?;
-    // This build materializes `root//:write` as intermediate artifact
-    let result = buck
-        .build(&["root//:consume_local", "--local-only", "--no-remote-cache"])
-        .await?;
-    assert!(
-        result
-            .build_report()?
-            .output_for_target("root//:consume_local")?
-            .exists()
-    );
-    let mut audit_entries = vec![audit_entry(buck, "__write__").await?];
-    let artifact_path = entry_path(&audit_entries[0]).to_owned();
-
-    // `root//:write` should get unmaterialized here
-    buck.clean(&["--stale"]).await?;
-    audit_entries.push(audit_entry(buck, &artifact_path).await?);
-
-    // Now we request `root//:write` as final output, which should require the unmaterialized
-    // artifact to be re-materialized.
-    let write = buck.build(&["root//:write"]).await?;
-    expect_exec_count(buck, 0).await?;
-    assert!(
-        write
-            .build_report()?
-            .output_for_target("root//:write")?
-            .exists()
-    );
-    audit_entries.push(audit_entry(buck, &artifact_path).await?);
-    golden_audit_entries(
-        &audit_entries,
-        "golden/test_adaptive_unmaterializes_active_write_intermediate.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"])]
-async fn test_adaptive_unmaterialization_fails_for_modified_local_intermediate(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, true, false)?;
-    let original = format!(
-        "ORIGINAL-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    );
-    replace_in_file(
-        r#"content = "HELLO""#,
-        &format!(r#"content = "{original}""#),
-        &buck.cwd().join("TARGETS.fixture"),
-    );
-    let result = buck
-        .build(&["root//:consume_local", "--local-only", "--no-remote-cache"])
-        .await?;
-    assert!(
-        result
-            .build_report()?
-            .output_for_target("root//:consume_local")?
-            .exists()
-    );
-
-    let entry = audit_entry(buck, "__write__").await?;
-    assert!(entry.contains("\tmaterialized"));
-    let artifact = buck.cwd().join(entry_path(&entry));
-    assert_eq!(std::fs::read_to_string(&artifact)?, original);
-    // Tracked outputs are read-only (`buck2.readonly_outputs`); the edit is what a user
-    // would do after a `chmod`.
-    make_writable(&artifact)?;
-    std::fs::write(&artifact, "EDITED")?;
-
-    buck.clean(&["--stale"]).await?;
-
-    assert!(
-        audit_entry(buck, "__write__")
-            .await?
-            .contains("\tmaterialized")
-    );
-    assert_eq!(std::fs::read_to_string(&artifact)?, "EDITED");
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"], meta_only = "remote execution")]
-async fn test_adaptive_unmaterializes_active_local_copy_intermediate(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, true, false)?;
-    let result = buck
-        .build(&["root//:consume_copy", "--local-only", "--no-remote-cache"])
-        .await?;
-    assert!(
-        result
-            .build_report()?
-            .output_for_target("root//:consume_copy")?
-            .exists()
-    );
-    let mut audit_entries = vec![audit_entry(buck, "__consume_local__").await?];
-    let artifact_path = entry_path(&audit_entries[0]).to_owned();
-
-    buck.clean(&["--stale"]).await?;
-    audit_entries.push(audit_entry(buck, &artifact_path).await?);
-
-    let copied = buck.build(&["root//:consume_local"]).await?;
-    expect_exec_count(buck, 0).await?;
-    assert!(
-        copied
-            .build_report()?
-            .output_for_target("root//:consume_local")?
-            .exists()
-    );
-    audit_entries.push(audit_entry(buck, &artifact_path).await?);
-    golden_audit_entries(
-        &audit_entries,
-        "golden/test_adaptive_unmaterializes_active_local_copy_intermediate.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"], meta_only = "remote execution")]
-async fn test_adaptive_unmaterializes_active_local_action_intermediate(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, true, false)?;
-    let result = buck
-        .build(&["root//:consume_action", "--local-only", "--no-remote-cache"])
-        .await?;
-    assert!(
-        result
-            .build_report()?
-            .output_for_target("root//:consume_action")?
-            .exists()
-    );
-    let mut audit_entries = vec![audit_entry(buck, "__copy_dir__").await?];
-
-    buck.clean(&["--stale"]).await?;
-    audit_entries.push(audit_entry(buck, "__copy_dir__").await?);
-
-    let action = buck.build(&["root//:copy_dir"]).await?;
-    expect_exec_count(buck, 0).await?;
-    assert!(
-        action
-            .build_report()?
-            .output_for_target("root//:copy_dir")?
-            .exists()
-    );
-    audit_entries.push(audit_entry(buck, "__copy_dir__").await?);
-    golden_audit_entries(
-        &audit_entries,
-        "golden/test_adaptive_unmaterializes_active_local_action_intermediate.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"])]
-async fn test_adaptive_does_not_unmaterialize_active_final_output(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, true, true)?;
-    let result = buck.build(&["root//:remote_write"]).await?;
-    assert!(
-        result
-            .build_report()?
-            .output_for_target("root//:remote_write")?
-            .exists()
-    );
-
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    golden_audit_entries(
-        &[audit_entry(buck, "__remote_write__").await?],
-        "golden/test_adaptive_does_not_unmaterialize_active_final_output.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"])]
-async fn test_adaptive_does_not_unmaterialize_when_disabled(buck: &Buck) -> anyhow::Result<()> {
-    configure_active_unmaterialization(buck, false, true)?;
-    let result = buck
-        .build(&["root//:consume_remote", "--no-remote-cache"])
-        .await?;
-    assert!(
-        result
-            .build_report()?
-            .output_for_target("root//:consume_remote")?
-            .exists()
-    );
-    let mut audit_entries = vec![audit_entry(buck, "__remote_write__").await?];
-
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    audit_entries.push(audit_entry(buck, "__remote_write__").await?);
-    golden_audit_entries(
-        &audit_entries,
-        "golden/test_adaptive_does_not_unmaterialize_when_disabled.golden.txt",
-    );
     Ok(())
 }
 
@@ -888,5 +610,105 @@ async fn test_clean_scratch_on_idle(buck: &Buck) -> anyhow::Result<()> {
 
     assert!(!dead.exists());
     assert!(!unreadable.exists());
+    Ok(())
+}
+
+async fn daemon_identity(buck: &Buck) -> anyhow::Result<(String, i64)> {
+    let status = buck.status(&[]).await?;
+    let json: Value = serde_json::from_str(&status.stdout)?;
+    let daemon_id = json["daemon_constraints"]["daemon_id"]
+        .as_str()
+        .context("No `daemon_constraints.daemon_id`")?
+        .to_owned();
+    let pid = json["process_info"]["pid"]
+        .as_i64()
+        .context("No `process_info.pid`")?;
+    Ok((daemon_id, pid))
+}
+
+#[buck_test]
+async fn test_clean_stale_no_replace_daemon(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&["root//:copy"])
+        .env("SANDCASTLE_ID", "build-job")
+        .await?;
+    let initial = daemon_identity(buck).await?;
+
+    // CLI flag refuses to replace an incompatible live daemon.
+    let skipped_flag = buck
+        .clean(&["--stale", "--no-replace-daemon"])
+        .env("SANDCASTLE_ID", "other-job")
+        .await?;
+    assert!(
+        skipped_flag.stderr.contains("Skipping clean-stale:"),
+        "{}",
+        skipped_flag.stderr
+    );
+    assert!(
+        skipped_flag.stderr.contains("User version mismatch"),
+        "{}",
+        skipped_flag.stderr
+    );
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // BUCK2_CLEANALL=1 also refuses to replace an incompatible live daemon.
+    let skipped_env = buck
+        .clean(&["--stale"])
+        .env("SANDCASTLE_ID", "other-job")
+        .env("BUCK2_CLEANALL", "1")
+        .await?;
+    assert!(
+        skipped_env.stderr.contains("Skipping clean-stale:"),
+        "{}",
+        skipped_env.stderr
+    );
+    assert!(
+        skipped_env.stderr.contains("User version mismatch"),
+        "{}",
+        skipped_env.stderr
+    );
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // `--no-buckd` is rejected rather than killing the live daemon under `--no-replace-daemon`.
+    buck.clean(&["--stale", "--no-replace-daemon", "--no-buckd"])
+        .env("SANDCASTLE_ID", "other-job")
+        .await
+        .expect_failure()
+        .assert_stderr_matches("--no-buckd");
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // Compatible live daemon connects and runs stale cleanup without restarting.
+    let compatible = buck
+        .clean(&["--stale=0s", "--no-replace-daemon"])
+        .env("SANDCASTLE_ID", "build-job")
+        .await?;
+    assert!(
+        compatible.stderr.contains("Found "),
+        "{}",
+        compatible.stderr
+    );
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // Cold checkout (no daemon running) still starts a daemon and runs stale cleanup.
+    buck.kill().await?;
+    let cold = buck
+        .clean(&["--stale=0s", "--no-replace-daemon"])
+        .env("SANDCASTLE_ID", "build-job")
+        .await?;
+    assert!(cold.stderr.contains("Found "), "{}", cold.stderr);
+    let restarted = daemon_identity(buck).await?;
+    assert_ne!(restarted.0, initial.0);
+
+    // Default `clean --stale` keeps replacing an incompatible daemon.
+    buck.clean(&["--stale"])
+        .env("SANDCASTLE_ID", "other-job")
+        .await?;
+    let replaced = daemon_identity(buck).await?;
+    assert_ne!(replaced.0, restarted.0);
+
+    // `--no-replace-daemon` requires `--stale`.
+    buck.clean(&["--no-replace-daemon"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("--stale");
     Ok(())
 }

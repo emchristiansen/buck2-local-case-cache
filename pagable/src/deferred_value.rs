@@ -34,18 +34,18 @@ use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 
 use crate::PagableDeserializer;
-use crate::PagableDeserializerRecipe;
 use crate::PagableSerialize;
 use crate::PagableSerializer;
 use crate::arc_erase::ArcErase;
-use crate::arc_erase::ArcEraseDyn;
 use crate::arc_erase::deserialize_arc;
+use crate::arc_erase::deserialize_erased;
 use crate::read_failures::DeferredReadError;
 use crate::read_failures::DeferredReadFailures;
 use crate::read_failures::ReadRefused;
 use crate::storage::data::DataKey;
 use crate::storage::handle::PagableStorageHandle;
 use crate::storage::handle::WeakPagableStorageHandle;
+use crate::traits::StorageState;
 
 /// A resident value, or a fallible loader shared by all clones of the field.
 ///
@@ -83,6 +83,8 @@ struct PendingValue<T, M> {
 enum Loader<T> {
     /// A stored arc, restored by key.
     Arc(ArcLoader<T>),
+    /// A value handed over in place of the stored one; see [`DeferredValue::adopt`].
+    Adopted(T),
     #[cfg(test)]
     Custom(#[allocative(skip)] Box<dyn Fn() -> crate::Result<T> + Send + Sync>),
 }
@@ -95,16 +97,6 @@ struct ArcLoader<T> {
     key: DataKey,
     #[allocative(skip)]
     restore: fn(&PagableStorageHandle, DataKey) -> crate::Result<T>,
-}
-
-impl<T> Loader<T> {
-    fn load(&self) -> crate::Result<T> {
-        match self {
-            Loader::Arc(loader) => loader.load(),
-            #[cfg(test)]
-            Loader::Custom(load) => load(),
-        }
-    }
 }
 
 impl<T> ArcLoader<T> {
@@ -123,13 +115,31 @@ impl<T> ArcLoader<T> {
 }
 
 impl<T, M> PendingValue<T, M> {
+    /// Whether the value to load was handed over by [`DeferredValue::adopt`], so that
+    /// loading it reads no storage. False while another thread is loading.
+    fn is_adopted(&self) -> bool {
+        self.load
+            .try_lock()
+            .is_some_and(|loader| matches!(*loader, Some(Loader::Adopted(_))))
+    }
+
     fn load(&self) -> crate::Result<T> {
         let mut loader = self.load.lock();
-        let value = loader
+        let value = match loader
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("resolved native field has no loader"))?
-            .load()?;
-        // A resident value no longer needs the loader's resources.
+        {
+            Loader::Arc(loader) => loader.load()?,
+            Loader::Adopted(_) => {
+                let Some(Loader::Adopted(value)) = loader.take() else {
+                    unreachable!("the adopted loader is locked");
+                };
+                return Ok(value);
+            }
+            #[cfg(test)]
+            Loader::Custom(load) => load()?,
+        };
+        // Keep the loader on errors and unwinding; release it only after success.
         *loader = None;
         Ok(value)
     }
@@ -245,6 +255,11 @@ impl<T, M> DeferredValue<T, M> {
             DeferredValueState::Pending(pending) => match pending.value.get() {
                 Some(value) => Ok(value),
                 None => {
+                    // Nothing to wait for, so no need to tell the runtime that this
+                    // thread will block.
+                    if pending.is_adopted() {
+                        return Ok(pending.value.get_or_try_init(|| pending.load())?);
+                    }
                     if holding_cell() {
                         return Err(ReadRefused(
                             "Cold deferred field read while this thread is restoring another value; refused because it could deadlock",
@@ -333,6 +348,23 @@ impl<T, M> DeferredValue<T, M> {
         }
     }
 
+    /// Hand an unread field the value it would load, so that reading it needs no storage
+    /// access. The caller must make `value` equal to the stored one.
+    ///
+    /// Never waits: a field that is resolved, or that another thread is loading right now,
+    /// is left as it is.
+    pub fn adopt(&self, value: T) {
+        let DeferredValueState::Pending(pending) = &self.0 else {
+            return;
+        };
+        // A load in progress holds this lock for as long as it takes.
+        if let Some(mut loader) = pending.load.try_lock()
+            && loader.is_some()
+        {
+            *loader = Some(Loader::Adopted(value));
+        }
+    }
+
     /// Whether reading this field can return without invoking its loader.
     pub fn is_resolved(&self) -> bool {
         match &self.0 {
@@ -367,13 +399,11 @@ impl<A: ArcErase, M> DeferredValue<A, M> {
                 storage: &PagableStorageHandle,
                 key: DataKey,
             ) -> crate::Result<A> {
-                fn decode<A: ArcErase>(
-                    deserializer: &mut dyn PagableDeserializer<'_>,
-                    _recipe: Arc<dyn PagableDeserializerRecipe>,
-                ) -> crate::Result<Box<dyn ArcEraseDyn>> {
-                    Ok(Box::new(A::deserialize_inner(deserializer)?))
-                }
-                let value = storage.deserialize_arc_by_key(key, TypeId::of::<A>(), decode::<A>)?;
+                let value = storage.deserialize_arc_by_key(
+                    key,
+                    TypeId::of::<A>(),
+                    deserialize_erased::<A>,
+                )?;
                 value
                     .as_arc_any()
                     .downcast_ref::<A>()
@@ -390,6 +420,25 @@ impl<A: ArcErase, M> DeferredValue<A, M> {
             ));
         }
         Ok(Self::new(deserialize_arc(deserializer)?))
+    }
+}
+
+/// Storage state that has deferred fields read from storage when they are first used.
+/// Without it they are read with the value that holds them.
+pub struct DeferredFieldReadsEnabled;
+
+impl StorageState for DeferredFieldReadsEnabled {}
+
+/// Deferred where the storage has [`DeferredFieldReadsEnabled`].
+impl<'de, A: ArcErase> crate::PagableDeserialize<'de> for DeferredValue<A> {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> crate::Result<Self> {
+        let enabled = deserializer
+            .storage_context()
+            .get::<DeferredFieldReadsEnabled>()
+            .is_some();
+        Self::deserialize_arc(deserializer, enabled)
     }
 }
 
@@ -457,6 +506,59 @@ mod tests {
         assert_eq!(loads.load(Ordering::Relaxed), 2);
         let ready = DeferredValue::new(17);
         assert_eq!(value.metadata_or_else(|v| v), ready.metadata_or_else(|v| v));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_value_is_read_without_loading() -> crate::Result<()> {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let count = loads.clone();
+        let value = DeferredValue::pending(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(1)
+        });
+
+        value.adopt(2);
+        assert_eq!(*value.read()?, 2);
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            0,
+            "the loader should not run"
+        );
+
+        value.adopt(3);
+        assert_eq!(*value.read()?, 2, "a resolved field keeps its value");
+
+        let ready = DeferredValue::<u32>::new(5);
+        ready.adopt(6);
+        assert_eq!(
+            *ready.read()?,
+            5,
+            "a field that was never deferred keeps its value"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_does_not_wait_for_a_load_in_progress() -> crate::Result<()> {
+        let started = Arc::new(Barrier::new(2));
+        let finish = Arc::new(Barrier::new(2));
+        let (loader_started, loader_finish) = (started.clone(), finish.clone());
+        let value = DeferredValue::pending(move || {
+            loader_started.wait();
+            loader_finish.wait();
+            Ok(1)
+        });
+
+        let reader = value.clone();
+        let read = std::thread::spawn(move || reader.read().copied());
+        started.wait();
+        // The load is blocked until `finish`; this returns anyway.
+        value.adopt(2);
+        finish.wait();
+
+        assert_eq!(read.join().expect("reader should not panic")?, 1);
+        assert_eq!(*value.read()?, 1, "the load in progress decides the value");
         Ok(())
     }
 
@@ -575,6 +677,17 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(not(miri), target_os = "linux"))]
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn single_thread_runtime_reads_an_adopted_value() -> crate::Result<()> {
+        // Such a read loads nothing, so it does not ask the runtime for a thread to block.
+        let value = DeferredValue::pending(|| Ok(1));
+        value.adopt(2);
+        assert_eq!(*value.read()?, 2);
+        Ok(())
+    }
+
     #[test]
     fn unread_field_reports_its_loader_to_allocative() -> crate::Result<()> {
         use crate::storage::in_memory::InMemoryPagableStorage;
@@ -601,6 +714,40 @@ mod tests {
         graph.visit_root(&deferred);
         let flame = graph.finish_and_write_flame_graph();
         assert!(flame.contains("ArcLoader"), "{flame}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_is_deferred_where_the_storage_says_so() -> crate::Result<()> {
+        use crate::PagableDeserialize;
+        use crate::storage::in_memory::InMemoryPagableStorage;
+        use crate::storage::support::SerializerForPaging;
+        use crate::storage::traits::ArcSerCache;
+
+        for defer in [true, false] {
+            let mem = InMemoryPagableStorage::new();
+            let storage = mem.handle();
+            if defer {
+                storage
+                    .storage_context()
+                    .get_or_init(|| DeferredFieldReadsEnabled);
+            }
+            let field: DeferredValue<Arc<Vec<u8>>> = DeferredValue::new(Arc::new(vec![4, 5, 6]));
+            let mut serializer = SerializerForPaging::new(storage.storage_context());
+            field.pagable_serialize(&mut serializer)?;
+            let (data, arcs) = serializer.finish();
+            let key = storage
+                .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            storage.arc_cache().clear();
+            let handle = PagableStorageHandle::new(storage.clone());
+            let row = storage.fetch_data_blocking(&key)?;
+            let read: DeferredValue<Arc<Vec<u8>>> =
+                PagableDeserialize::pagable_deserialize(&mut handle.root_deserializer(key, &row))?;
+
+            assert_eq!(read.is_resolved(), !defer);
+            assert_eq!(**read.read()?, [4, 5, 6]);
+        }
         Ok(())
     }
 

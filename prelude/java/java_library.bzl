@@ -56,7 +56,7 @@ load(
     "get_java_version_attributes",
     "to_java_version",
 )
-load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
 load("@prelude//jvm:cd_jar_creator_util.bzl", "postprocess_jar")
 load("@prelude//jvm:nullsafe.bzl", "get_nullsafe_info")
 load("@prelude//linking:shared_libraries.bzl", "SharedLibraryInfo")
@@ -404,8 +404,6 @@ def compile_to_jar(
     if not source_only_abi_deps:
         source_only_abi_deps = []
 
-    # TODO(cjhopman): Should verify that source_only_abi_deps are contained within the normal classpath.
-
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
     if not source_level:
         source_level = to_java_version(java_toolchain.source_level)
@@ -551,7 +549,9 @@ def _create_jar_artifact(
 
     abi = (
         None
-        if (not srcs and not additional_compiled_srcs) or abi_generation_mode == AbiGenerationMode("none") or java_toolchain.is_bootstrap_toolchain
+        if (not srcs and not additional_compiled_srcs and not resources)
+        or abi_generation_mode == AbiGenerationMode("none")
+        or java_toolchain.is_bootstrap_toolchain
         else create_abi(ctx.actions, java_toolchain.class_abi_generator, jar_out, getattr(ctx.attrs, "keep_synthetics_in_class_abi", False) or False)
     )
 
@@ -572,15 +572,18 @@ def _create_jar_artifact(
     jar_snapshot = generate_java_classpath_snapshot(
         ctx.actions, java_toolchain.cp_snapshot_generator, ClasspathSnapshotGranularity("CLASS_MEMBER_LEVEL"), abi or final_jar, actions_identifier
     )
+    compiling_deps = get_compiling_deps_tset(ctx.actions, deps, [additional_classpath_entries] if additional_classpath_entries else [])
     # Classic javac is not counted, but preserve compiler depth through its inputs.
     compiler_depth = compiler_depth_for_action(
         label,
         "javac_and_jar",
-        get_compiling_deps_tset(ctx.actions, deps, [additional_classpath_entries] if additional_classpath_entries else []) if not skip_javac else None,
+        compiling_deps if not skip_javac else None,
     )
     return make_compile_outputs(
         full_library = final_jar,
         preprocessed_library = jar_out,
+        compiler_deps = compiling_deps,
+        compiler_deps_ordering = "preorder",
         class_abi = abi,
         required_for_source_only_abi = required_for_source_only_abi,
         annotation_processor_output = generated_sources_dir,
@@ -698,6 +701,7 @@ def build_java_library(
     extra_sub_targets: dict = {},
     validation_deps_outputs: [list[Artifact], None] = None,
     extra_arguments = [],
+    compiling_language = "java",
 ) -> JavaProviders:
     expect(
         not getattr(ctx.attrs, "_build_only_native_code", False),
@@ -839,6 +843,13 @@ def build_java_library(
         gwt_module = gwt_output,
         preprocessed_library = outputs.preprocessed_library if outputs else None,
         used_jars_json = outputs.used_jars_json if outputs else None,
+        compiling_bootclasspath = custom_jdk_info.bootclasspath if custom_jdk_info else [],
+        compiler_deps = outputs.compiler_deps
+        if outputs
+        else get_compiling_deps_tset(ctx.actions, first_order_deps, [additional_classpath_entries] if additional_classpath_entries else []),
+        compiler_deps_ordering = outputs.compiler_deps_ordering if outputs else "topological",
+        compiling_java_version = target_level,
+        compiling_language = compiling_language,
     )
 
     validation_specs = get_attrs_validation_specs(ctx)
@@ -1068,6 +1079,7 @@ java_library = prelude_rule(
             "_dex_toolchain": toolchains_common.dex(),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": is_building_android_binary_attr(),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_toolchain": toolchains_common.java(),
         }
         | buck.licenses_arg()

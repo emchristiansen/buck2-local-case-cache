@@ -8,7 +8,7 @@
 
 load("@prelude//:artifacts.bzl", "ArtifactGroupInfo")
 load("@prelude//:paths.bzl", "paths")
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "MultiArchFatCompile")
 load(
     "@prelude//linking:link_info.bzl",
     "LibOutputStyle",
@@ -222,6 +222,7 @@ def rewrite_static_symbols(
     cxx_toolchain: CxxToolchainInfo,
     suffix_all: bool = False,
     suffix_exclude_rtti: bool = False,
+    group_toolchain_info = None,
 ) -> dict[LibOutputStyle, LinkInfos]:
     symbols_file = _write_syms_file(
         ctx = ctx,
@@ -231,8 +232,9 @@ def rewrite_static_symbols(
         cxx_toolchain = cxx_toolchain,
         suffix_all = suffix_all,
         suffix_exclude_rtti = suffix_exclude_rtti,
+        group_toolchain_info = group_toolchain_info,
     )
-    static_objects, stripped_static_objects = suffix_symbols(ctx, suffix, non_pic_objects, symbols_file, cxx_toolchain)
+    static_objects, stripped_static_objects = suffix_symbols(ctx, suffix, non_pic_objects, symbols_file, cxx_toolchain, group_toolchain_info)
 
     symbols_file_pic = _write_syms_file(
         ctx = ctx,
@@ -242,10 +244,11 @@ def rewrite_static_symbols(
         cxx_toolchain = cxx_toolchain,
         suffix_all = suffix_all,
         suffix_exclude_rtti = suffix_exclude_rtti,
+        group_toolchain_info = group_toolchain_info,
     )
-    static_pic_objects, stripped_static_pic_objects = suffix_symbols(ctx, suffix, pic_objects, symbols_file_pic, cxx_toolchain)
+    static_pic_objects, stripped_static_pic_objects = suffix_symbols(ctx, suffix, pic_objects, symbols_file_pic, cxx_toolchain, group_toolchain_info)
 
-    debuggable_static_pic_objects, _ = suffix_symbols(ctx, suffix, debuggable_pic_objects, symbols_file_pic, cxx_toolchain)
+    debuggable_static_pic_objects, _ = suffix_symbols(ctx, suffix, debuggable_pic_objects, symbols_file_pic, cxx_toolchain, group_toolchain_info)
 
     static_info = libraries[LibOutputStyle("archive")].default
     updated_static_info = LinkInfo(
@@ -326,17 +329,21 @@ def _write_syms_file(
     cxx_toolchain: CxxToolchainInfo,
     suffix_all: bool = False,
     suffix_exclude_rtti: bool = False,
+    group_toolchain_info = None,
 ) -> Artifact:
     """
     Take a list of objects and append a suffix to all  defined symbols.
     """
-    nm = cxx_toolchain.binary_utilities_info.nm
+    toolchain = group_toolchain_info or cxx_toolchain
+    nm = toolchain.binary_utilities_info.nm
+    exec_group = MultiArchFatCompile if group_toolchain_info else None
     symbols_file = ctx.actions.declare_output(name, has_content_based_path = True)
 
     objects_argsfile = ctx.actions.write(name + ".py_objects_argsfile", objects, has_content_based_path = True)
     objects_args = cmd_args(objects_argsfile, hidden = objects)
 
     script_env = {
+        "LC_ALL": "C",
         "NM": nm,
         "OBJECTS": objects_args,
         "SYMSFILE": symbols_file.as_output(),
@@ -383,17 +390,20 @@ def _write_syms_file(
         env = script_env,
         category = "write_syms_file",
         identifier = "{}_write_syms_file".format(symbols_file.basename),
+        exec_group = exec_group,
     )
 
     return symbols_file
 
 def suffix_symbols(
-    ctx: AnalysisContext, suffix: str, objects: list[Artifact], symbols_file: Artifact, cxx_toolchain: CxxToolchainInfo
+    ctx: AnalysisContext, suffix: str, objects: list[Artifact], symbols_file: Artifact, cxx_toolchain: CxxToolchainInfo, group_toolchain_info = None
 ) -> (ObjectsLinkable, ObjectsLinkable):
     """
     Take a list of objects and append a suffix to all  defined symbols.
     """
-    objcopy = cxx_toolchain.binary_utilities_info.objcopy
+    toolchain = group_toolchain_info or cxx_toolchain
+    objcopy = toolchain.binary_utilities_info.objcopy
+    exec_group = MultiArchFatCompile if group_toolchain_info else None
 
     artifacts = []
     stripped_artifacts = []
@@ -425,6 +435,7 @@ def suffix_symbols(
             env = script_env,
             category = "suffix_symbols",
             identifier = updated_name,
+            exec_group = exec_group,
         )
 
         artifacts.append(artifact)

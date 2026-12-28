@@ -21,7 +21,7 @@ load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//java:java_providers.bzl", "JavaLibraryInfo")
 load("@prelude//java:java_test.bzl", "build_junit_test")
 load("@prelude//java:java_toolchain.bzl", "JavaToolchainInfo")
-load("@prelude//jvm:attrs.bzl", "jvm_common")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common")
 load("@prelude//test:inject_test_run_info.bzl", "inject_test_run_info")
 load("@prelude//utils:argfile.bzl", "argfile")
 load("@prelude//utils:expect.bzl", "expect")
@@ -232,6 +232,7 @@ robolectric_test = prelude_rule(
             "_build_only_native_code": attrs.default_only(attrs.bool(default = is_build_only_native_code())),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": attrs.default_only(attrs.bool(default = False)),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_test_toolchain": toolchains_common.java_test(),
             "_java_toolchain": toolchains_common.java_for_host_test(),
             "_kotlin_toolchain": toolchains_common.kotlin(),
@@ -244,6 +245,7 @@ robolectric_test = prelude_rule(
         | jvm_common.plugins()
         | jvm_common.kotlin_compiler_plugins()
         | jvm_common.classic_java_content_based_paths()
+        | jvm_common.flatten_classpath()
         | re_test_common.test_args()
         | test_common.attributes()
         | buck.licenses_arg()

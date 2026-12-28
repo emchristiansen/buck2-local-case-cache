@@ -188,6 +188,7 @@ where
 mod tests {
     use buck2_fs::paths::abs_path::AbsPath;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use buck2_fs::symlink::symlink_inferring_kind;
     use tempfile::TempDir;
 
     use super::*;
@@ -218,11 +219,11 @@ mod tests {
                     fs_util::create_dir_all(abs.join(dir))?;
                 }
                 Entry::RelativeSymlink(symlink) => {
-                    fs_util::symlink(symlink.target, abs.join(symlink.link))
+                    symlink_inferring_kind(symlink.target, abs.join(symlink.link))
                         .categorize_internal()?;
                 }
                 Entry::AbsoluteSymlink(symlink) => {
-                    fs_util::symlink(
+                    symlink_inferring_kind(
                         working_dir.path().join(symlink.target),
                         abs.join(symlink.link),
                     )
@@ -253,7 +254,7 @@ mod tests {
         let external_link = ExternalSymlink {
             link: ProjectRelativePathBuf::unchecked_new("foo/bar/baz".to_owned()),
             target: AbsPathBuf::new("/some/absolute/path")?,
-            remaining_path: Some(ForwardRelativePathBuf::new("and/some/extra".to_owned())?),
+            remaining_path: Some(ForwardRelativePathBuf::new("and/some/extra".to_owned()).unwrap()),
         };
         assert_eq!(
             AbsPathBuf::new("/some/absolute/path/and/some/extra")?,
@@ -294,7 +295,7 @@ mod tests {
                 .join(ForwardRelativePath::unchecked_new("foo/bar/baz"))
                 .as_abs_path()
                 .to_owned(),
-            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned())?),
+            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned()).unwrap()),
         };
 
         assert_eq!(
@@ -331,7 +332,7 @@ mod tests {
                 .join(ForwardRelativePath::unchecked_new("foo/bar/baz"))
                 .as_abs_path()
                 .to_owned(),
-            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned())?),
+            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned()).unwrap()),
         };
 
         assert_eq!(

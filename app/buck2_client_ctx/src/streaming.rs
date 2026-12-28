@@ -19,10 +19,12 @@ use buck2_common::invocation_paths::DEFAULT_ISOLATION_DIR;
 use buck2_common::invocation_paths::InvocationPaths;
 use buck2_error::ErrorTag;
 use buck2_error::ExitCode;
+use buck2_error::buck2_error;
 use buck2_event_log::write::EventLogFiles;
 use buck2_event_observer::span_tracker::EventTimestamp;
 use buck2_settings::BuckconfigSource;
 use buck2_settings::BuildMetrics;
+use buck2_wrapper_common::BUCK2_SKIPPED_LIVE_DAEMON_MARKER;
 use dupe::Dupe;
 
 use crate::client_ctx::AgentAdvice;
@@ -37,11 +39,14 @@ use crate::common::ui::get_console_with_root;
 use crate::daemon::client::BuckdClientConnector;
 use crate::daemon::client::connect::BuckdConnectDaemonOptions;
 use crate::daemon::client::connect::BuckdConnectOptions;
+use crate::daemon::client::connect::BuckdConnectOutcome;
 use crate::daemon::client::connect::DaemonConstraintsRequest;
+use crate::daemon::client::connect::DaemonReplacementPolicy;
 use crate::daemon::client::connect::DaemonStartupMode;
 use crate::daemon::client::connect::DesiredTraceIoState;
-use crate::daemon::client::connect::connect_buckd;
+use crate::daemon::client::connect::client_declined_to_connect;
 use crate::daemon::client::connect::remove_in_process_daemon_info;
+use crate::daemon::client::connect::try_connect_buckd;
 use crate::events_ctx::EventsCtx;
 use crate::exit_result::ExitResult;
 use crate::path_arg::PathArg;
@@ -49,6 +54,7 @@ use crate::restarter::RestartState;
 use crate::signal_handler::with_simple_sigint_handler;
 use crate::subscribers::build_graph_stats::BuildGraphStats;
 use crate::subscribers::build_id_writer::BuildIdWriter;
+use crate::subscribers::daemon_event_log_upload::DaemonEventLogUpload;
 use crate::subscribers::event_log::EventLog;
 use crate::subscribers::health_check_subscriber::HealthCheckSubscriber;
 #[cfg(fbcode_build)]
@@ -122,16 +128,12 @@ fn update_events_ctx<T: StreamingCommand>(
         }
 
         if !event_log_opts.no_event_log {
-            // The daemon otherwise writes the command's log.
-            let log = ctx
-                .daemon_event_log
-                .is_none()
-                .then(|| command_event_log::<T>(ctx, paths));
-            let copies = event_log_copies(cmd, ctx);
-            if log.is_some() || copies.is_some() {
+            if ctx.daemon_event_log.is_some() {
+                subscribers.push(Box::<DaemonEventLogUpload>::default());
+            } else {
                 subscribers.push(Box::new(EventLog::new(
-                    log,
-                    copies,
+                    command_event_log::<T>(ctx, paths),
+                    event_log_copies(cmd, ctx),
                     ctx.working_dir.clone(),
                     cmd.sanitize_argv(ctx.argv.clone()),
                     ctx.start_time,
@@ -208,6 +210,10 @@ pub trait StreamingCommand: Sized + Send + Sync {
         DaemonStartupMode::Standard
     }
 
+    fn daemon_replacement_policy(&self) -> DaemonReplacementPolicy {
+        DaemonReplacementPolicy::Allow
+    }
+
     fn console_opts(&self) -> &CommonConsoleOptions;
 
     fn event_log_opts(&self) -> &CommonEventLogOptions;
@@ -254,6 +260,17 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         mut ctx: ClientCommandContext<'_>,
         events_ctx: &mut EventsCtx,
     ) -> ExitResult {
+        if ctx.start_in_process_daemon.is_some()
+            && matches!(
+                self.daemon_replacement_policy(),
+                DaemonReplacementPolicy::Refuse
+            )
+        {
+            return ExitResult::bail(format!(
+                "`--no-buckd` cannot be used when `{}` refuses to replace a live daemon",
+                T::COMMAND_NAME
+            ));
+        }
         let in_process_daemon_dir = match &ctx.start_in_process_daemon {
             None => None,
             Some(_) => Some(ctx.paths()?.daemon_dir()?),
@@ -270,6 +287,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                 BuckdConnectOptions::Options(BuckdConnectDaemonOptions {
                     constraints: req,
                     daemon_startup_mode: T::daemon_startup_mode(),
+                    replacement_policy: self.daemon_replacement_policy(),
                     new_isolation_dir_advice: if ctx.paths()?.isolation.as_str()
                         == DEFAULT_ISOLATION_DIR
                     {
@@ -285,7 +303,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                 })
             };
             let buckd = match ctx.start_in_process_daemon.take() {
-                None => connect_buckd(connect_options, events_ctx, ctx.paths()?).await,
+                None => try_connect_buckd(connect_options, events_ctx, ctx.paths()?).await,
                 Some(start_in_process_daemon) => {
                     // Start in-process daemon, wait until it is ready to accept connections.
                     start_in_process_daemon()?;
@@ -294,20 +312,39 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                     // Connect should not fail.
                     connect_options = BuckdConnectOptions::ExistingOnly;
 
-                    connect_buckd(connect_options, events_ctx, ctx.paths()?).await
+                    try_connect_buckd(connect_options, events_ctx, ctx.paths()?).await
                 }
             };
 
             let mut buckd = match buckd {
-                Ok(buckd) => buckd,
-                Err(e) if e.has_tag(ErrorTag::AgentAdviceBlocked) => return ExitResult::err(e),
+                Ok(BuckdConnectOutcome::Connected(buckd)) => buckd,
+                Ok(BuckdConnectOutcome::SkippedLiveDaemon(reason)) => {
+                    if matches!(events_ctx.restart_state, RestartState::Restarted(_)) {
+                        return ExitResult::err_with_exit_code(
+                            buck2_error!(
+                                ErrorTag::DaemonConnect,
+                                "Cannot restart {}: {reason}; {BUCK2_SKIPPED_LIVE_DAEMON_MARKER}",
+                                T::COMMAND_NAME
+                            ),
+                            ExitCode::ConnectError,
+                        );
+                    }
+                    events_ctx
+                        .eprintln(&format!(
+                            "Skipping {}: {reason}; {BUCK2_SKIPPED_LIVE_DAEMON_MARKER}",
+                            T::COMMAND_NAME
+                        ))
+                        .await?;
+                    return ExitResult::success();
+                }
+                Err(e) if client_declined_to_connect(&e) => return ExitResult::err(e),
                 Err(e) => {
                     return ExitResult::err_with_exit_code(e, ExitCode::ConnectError);
                 }
             };
 
             events_ctx.daemon_pid = Some(buckd.daemon_pid);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             events_ctx.monitor_daemon_exit(buckd.daemon_pid);
             events_ctx.cgroup_path_of_buck2_daemon = buckd.cgroup_path_of_buck2_daemon.clone();
             events_ctx.daemon_start_instant = buckd.daemon_start_instant;
@@ -323,6 +360,8 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         let result = with_simple_sigint_handler(work)
             .await
             .unwrap_or_else(ExitResult::signal_interrupt);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        events_ctx.stop_monitoring_daemon_exit();
 
         // The in-process daemon dies with this client: by exit, or by `run` replacing the client
         // with the target. The command is done or interrupted, so the record goes now, before
@@ -347,6 +386,10 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         self.event_log_opts()
     }
 
+    fn user_event_log(&self) -> &Option<PathArg> {
+        self.user_event_log()
+    }
+
     fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
         self.sanitize_argv(argv)
     }
@@ -368,6 +411,7 @@ fn command_event_log<T: StreamingCommand>(
             .buck_settings()
             .map(|settings| settings.invocation.event_log.retained_logs())
             .unwrap_or_else(|_| buck2_settings::EventLog::default().retained_logs()),
+        recompressed_for_upload: false,
     }
 }
 

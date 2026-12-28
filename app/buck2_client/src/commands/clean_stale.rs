@@ -20,7 +20,9 @@ use buck2_client_ctx::common::CommonStarlarkOptions;
 use buck2_client_ctx::common::ui::CommonConsoleOptions;
 use buck2_client_ctx::daemon::client::BuckdClientConnector;
 use buck2_client_ctx::daemon::client::NoPartialResultHandler;
+use buck2_client_ctx::daemon::client::connect::DaemonReplacementPolicy;
 use buck2_client_ctx::daemon::client::connect::DaemonStartupMode;
+use buck2_client_ctx::daemon::client::namespaces::prune_exited_unidaemon_namespaces_to_completion;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::streaming::StreamingCommand;
@@ -48,6 +50,7 @@ pub struct CleanStaleCommand {
     /// Adaptive min-TTL floor. None means use the daemon-side default (12h).
     pub adaptive_min_ttl: Option<std::time::Duration>,
     pub adaptive_unmaterialize_active: bool,
+    pub no_replace_daemon: bool,
 }
 
 /// Specifies the maximum age of artifacts to keep
@@ -75,8 +78,12 @@ pub fn parse_clean_stale_args(
     Ok(arg)
 }
 
+fn is_cleanall() -> bool {
+    std::env::var_os(BUCK2_CLEANALL_ENV_VAR).is_some_and(|value| value == "1")
+}
+
 fn origin() -> Origin {
-    if std::env::var_os(BUCK2_CLEANALL_ENV_VAR).is_some_and(|value| value == "1") {
+    if is_cleanall() {
         Origin::CleanallCommand
     } else {
         Origin::CleanCommand
@@ -132,6 +139,14 @@ impl StreamingCommand for CleanStaleCommand {
 
     fn daemon_startup_mode() -> DaemonStartupMode {
         DaemonStartupMode::CleanStale
+    }
+
+    fn daemon_replacement_policy(&self) -> DaemonReplacementPolicy {
+        if self.no_replace_daemon || is_cleanall() {
+            DaemonReplacementPolicy::Refuse
+        } else {
+            DaemonReplacementPolicy::Allow
+        }
     }
 
     async fn exec_impl(
@@ -209,6 +224,18 @@ impl StreamingCommand for CleanStaleCommand {
                 &mut NoPartialResultHandler,
             )
             .await??;
+
+        if !self.dry_run {
+            let paths = ctx.paths()?;
+            let current = paths.unidaemon_key();
+            prune_exited_unidaemon_namespaces_to_completion(
+                ctx,
+                events_ctx,
+                paths,
+                current.as_ref(),
+            )
+            .await;
+        }
 
         if let Some(message) = response.message {
             buck2_client_ctx::eprintln!("{}", message)?;

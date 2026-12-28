@@ -24,9 +24,7 @@ pub(crate) fn register_read_config(globals: &mut GlobalsBuilder) {
     /// being evaluated: the `BUCK`, `PACKAGE` or `bxl` file, also when the call is in a
     /// function that the file loaded from another cell.
     ///
-    /// At the top level of a `.bzl` file, that is the cell of the `.bzl` file if the root
-    /// cell sets `buck2.eval_bzl_in_own_cell = true`. Otherwise it is the cell of the file
-    /// that loads the `.bzl` file, and the `.bzl` file is evaluated once for each such cell.
+    /// At the top level of a `.bzl` file, that is the cell of the `.bzl` file.
     ///
     /// As an example, if that cell's .buckconfig contains:
     ///
@@ -64,7 +62,6 @@ pub(crate) fn register_read_config(globals: &mut GlobalsBuilder) {
 
     /// Like `read_config` but the project root `.buckconfig` is always consulted,
     /// regardless of the cell of the originating `BUCK` file.
-    #[starlark(speculative_exec_safe)]
     fn read_root_config<'v>(
         #[starlark(require = pos)] section: StringValue,
         #[starlark(require = pos)] key: StringValue,

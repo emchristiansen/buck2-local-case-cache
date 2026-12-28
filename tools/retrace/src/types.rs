@@ -32,14 +32,28 @@ use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
+use std::sync::Arc;
+
+use crate::conversion::Conversion;
 
 /// `Act::flags` bits.
 pub const F_FAILED: u8 = 1;
 pub const F_CACHE_HIT: u8 = 2;
-/// `cat` is `"cache"` or `"phase"`: context, NOT an action. The timeline
-/// still shows these rows, so they are kept as acts and flagged instead;
-/// graph/dag/analyses skip them.
+/// `cat` is `"cache"`, `"phase"`, `"test"` or `"command"`: context, NOT an action. The
+/// timeline still shows these rows, so they are kept as acts and flagged
+/// instead; graph/dag/analyses skip them.
 pub const F_NOT_RECIPE: u8 = 4;
+/// `cat` is `"test"`: a test listing or a test process of a `buck2 test` command. Such a
+/// row is no action, so it has [`F_NOT_RECIPE`] too, but it is work of the command that
+/// the timeline shows in a band of its own, and that a person can find and open.
+pub const F_TEST: u8 = 8;
+/// `cat` is `"command"`: a step of the command itself, such as a wait for another command
+/// or the sending of a file to a device. Such a row is no action, so it has
+/// [`F_NOT_RECIPE`] too, but it is work of the command that the timeline shows in a band of
+/// its own, and that a person can find and open.
+pub const F_STEP: u8 = 16;
+/// The rows that are work of the command and no action: its tests, and its own steps.
+pub const F_OWN_WORK: u8 = F_TEST | F_STEP;
 
 pub const NO_STR: u32 = u32::MAX;
 
@@ -58,10 +72,10 @@ pub fn micros_value(v: &serde_json::Value) -> Option<i64> {
     }
 }
 
-/// A labelled group of rows: the buck2 daemon's packed concurrency lanes,
-/// or the trailing cache/phase rows. Content occupies `base..base+nrows`
+/// A labelled group of rows: the tests of the command, the buck2 daemon's packed
+/// concurrency lanes, or the trailing cache/phase rows. Content occupies `base..base+nrows`
 /// with no row reserved for the label, so a row index is a lane number.
-#[derive(Debug)]
+#[derive(Debug, bincode::Encode, bincode::Decode)]
 pub struct Band {
     pub base: u32,
     pub nrows: u32,
@@ -69,7 +83,7 @@ pub struct Band {
     pub gutter: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, bincode::Encode, bincode::Decode)]
 pub struct Act {
     pub ts: i64,  // us, rebased to trace start
     pub dur: i64, // us
@@ -77,7 +91,10 @@ pub struct Act {
     pub color: u8, // index into COLORS/CLASS_NAMES
     pub flags: u8, // F_* bits above
     pub name: u32, // index into Trace::names
-    pub off: u64,  // byte offset of source line (lazy full-record load)
+    /// Where this action's whole row is in the trace's source, for a later read of all of
+    /// it: its byte offset and its length. A row that the source does not hold has length
+    /// zero: see [`Trace::holds_row`].
+    pub off: u64,
     pub len: u32,
     /// file order of this act (acts are re-sorted by lane); ts-sorted
     /// views must break ts ties on this so ordering matches the source.
@@ -92,7 +109,15 @@ pub struct Act {
     pub cache_bytes: Option<f64>,
 }
 
-#[derive(Debug)]
+impl Act {
+    /// Whether the row is bookkeeping, a cache or a phase row: it is drawn in the last
+    /// band, and it is not work of the command that a person finds or opens.
+    pub fn is_bookkeeping(&self) -> bool {
+        self.flags & (F_NOT_RECIPE | F_OWN_WORK) == F_NOT_RECIPE
+    }
+}
+
+#[derive(Debug, bincode::Encode, bincode::Decode)]
 pub struct Lane {
     pub start: u32,
     pub end: u32,
@@ -108,8 +133,6 @@ pub struct RunInfo {
     /// Exact RE correlation ID, when recorded; distinct from the build UUID.
     pub re_session: Option<String>,
     pub ts: i64,
-    /// job limit; buck2 runs unbounded, shown as "default (parallel)"
-    pub jobs: Option<i64>,
     pub ncpu: Option<i64>,
     /// the trace format's build-tool tag, always the literal "buck2" on
     /// buck2 captures.  For the machine, see `hostname`.
@@ -118,15 +141,11 @@ pub struct RunInfo {
     pub hostname: Option<String>,
     /// who (or which agent) ran the build
     pub user: Option<String>,
-    pub os: Option<String>,
-    pub arch: Option<String>,
-    pub mem: Option<i64>,
-    pub load: Option<String>,
-    pub version: Option<String>,
-    pub tool: Option<String>,
     /// the workspace root; popups confine trace-named paths to it
     pub cwd: Option<String>,
     pub argv: Option<String>,
+    /// What the run header says that running the command again takes.
+    pub recorded: crate::rerun::Recorded,
     /// stamp of the capture this trace was written from; the graph
     /// beside it must carry the same one (`graph::check_pair`)
     pub capture: Option<String>,
@@ -139,7 +158,6 @@ pub struct RunInfo {
     /// `igios-no-extensions` — the short name a human uses for the
     /// capture, as opposed to the whole `argv`
     pub targets: Option<Vec<String>>,
-    pub git: Option<String>,
     pub result: Option<i64>,
     /// how the build ended, as the `run_end` record says; a record with
     /// no result is `Unknown`, never success
@@ -147,12 +165,20 @@ pub struct RunInfo {
     /// the dependency capture's state as the `run_end` record says;
     /// `None` on traces written before the record carried one
     pub dep_capture: Option<CaptureState>,
-    pub remade: Option<i64>,
-    pub uptodate: Option<i64>,
     pub failed: Option<i64>,
     pub cache_hits: Option<i64>,
-    pub cache_misses: Option<i64>,
-    pub cache_stores: Option<i64>,
+    /// What the `run_end` record says of the tests of a `buck2 test` command: how many test
+    /// listings, test processes and test cases there were, how the cases ended and when
+    /// they ran. `None` for a command that ran no test.
+    pub tests: Option<serde_json::Value>,
+    /// What the `run_end` record says of buck2's memory-pressure scheduler: how many
+    /// commands it held back or stopped, for how long, and the most memory in use. `None`
+    /// for a log with no event of the scheduler, which says nothing of whether it held any.
+    pub guard: Option<serde_json::Value>,
+    /// What the `run_end` record says of the rows of the command's own steps: how many
+    /// there are, and how many more steps have no row. `None` for a command with no such
+    /// row.
+    pub steps: Option<serde_json::Value>,
     /// watcher-reported changed files (first 50) — the recorded root
     /// cause of an incremental rebuild — plus the untruncated count.
     pub file_changes: Option<Vec<String>>,
@@ -189,6 +215,16 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// What a command's recorded result says about how it ended, in the words the command
+    /// profile keeps it in. `None` when it kept none, or one that does not say.
+    pub fn from_recorded_result(result: Option<&str>) -> Option<Outcome> {
+        match result {
+            Some("success") => Some(Outcome::Success),
+            Some("failed" | "tests-failed") => Some(Outcome::Failed),
+            _ => None,
+        }
+    }
+
     /// The one reading of a `run_end` every consumer shares: the
     /// `outcome` string when the record carries one, else the
     /// `result`/`exit` integer. An absent or null value is unknown.
@@ -395,6 +431,7 @@ pub struct StructureCounts {
     pub definitions: Option<u64>,
     pub definition_events: Option<u64>,
     pub alias_events: Option<u64>,
+    pub lambda_input_events: Option<u64>,
     pub unproven: Option<u64>,
 }
 
@@ -407,8 +444,11 @@ fn false_flag(flag: &bool) -> bool {
 }
 
 impl StructureCapture {
-    fn count_pairs(&self) -> [(&'static str, Option<u64>, Option<u64>); 4] {
-        [
+    /// Each count the recorder declared, beside the count of what was read. A trace written
+    /// before lambda input events were counted has neither count of them: it is held to the
+    /// counts it has, as it was when it was written.
+    fn count_pairs(&self) -> Vec<(&'static str, Option<u64>, Option<u64>)> {
+        let mut pairs = vec![
             (
                 "structural definitions",
                 self.declared.definitions,
@@ -429,7 +469,15 @@ impl StructureCapture {
                 self.declared.unproven,
                 self.observed.unproven,
             ),
-        ]
+        ];
+        let lambda_inputs = (
+            self.declared.lambda_input_events,
+            self.observed.lambda_input_events,
+        );
+        if lambda_inputs != (None, None) {
+            pairs.insert(3, ("lambda input events", lambda_inputs.0, lambda_inputs.1));
+        }
+        pairs
     }
 
     pub fn is_complete(&self) -> bool {
@@ -813,6 +861,7 @@ mod capture_tests {
             definitions: Some(1),
             definition_events: Some(2),
             alias_events: Some(1),
+            lambda_input_events: Some(1),
             unproven: Some(0),
         };
         let complete = StructureCapture {
@@ -840,6 +889,28 @@ mod capture_tests {
         let mut unavailable = complete.clone();
         unavailable.complete = None;
         assert!(!unavailable.is_complete());
+        // A trace written before lambda input events were counted has neither count of them.
+        let mut uncounted = complete.clone();
+        uncounted.declared.lambda_input_events = None;
+        uncounted.observed.lambda_input_events = None;
+        assert!(uncounted.is_complete(), "{:?}", uncounted.problems());
+        assert!(uncounted.problems().is_empty());
+        // One count without the other is still a count that does not agree.
+        let mut undeclared = complete.clone();
+        undeclared.declared.lambda_input_events = None;
+        assert!(!undeclared.is_complete());
+        assert_eq!(
+            undeclared.problems(),
+            ["lambda input events: declared None, observed Some(1)"]
+        );
+        let mut unobserved = complete.clone();
+        unobserved.observed.lambda_input_events = None;
+        assert!(!unobserved.is_complete());
+        // And the other counts are never taken as agreeing when both are absent.
+        let mut no_aliases = complete.clone();
+        no_aliases.declared.alias_events = None;
+        no_aliases.observed.alias_events = None;
+        assert!(!no_aliases.is_complete());
         let state = CaptureState::Started(CaptureStatus {
             structure: Some(complete),
             ..Default::default()
@@ -1058,6 +1129,8 @@ mod capture_tests {
 
 #[derive(Debug)]
 pub struct Trace {
+    /// The trace file. For a build that was loaded from its event log in one pass, with no
+    /// trace file written, what names the log.
     pub path: String,
     /// The opened generation the offsets address. Never reopen `path`
     /// for a lazy read: another ingest may have replaced that name.
@@ -1088,7 +1161,7 @@ pub struct Trace {
     pub whys: Vec<String>,
     /// distinct `args.run` values
     pub run_ids: Vec<String>,
-    /// row bands; the daemon band plus, when present, cache/phase rows
+    /// row bands; the daemon band and, when present, the cache/phase rows after it
     pub bands: Vec<Band>,
 }
 
@@ -1114,6 +1187,9 @@ impl Trace {
             .unwrap_or(self.t0_abs)
     }
 
+    /// The selected run's actions in figures: how many, how many failed or were cache hits,
+    /// the lanes they sit on and the time from the first start to the last end. The summary
+    /// line, the overview and the header of `--json` all take them from here.
     pub fn selected_summary(&self, run: Option<&str>) -> SelectedSummary {
         let mut summary = SelectedSummary::default();
         let mut last_lane = None;
@@ -1138,8 +1214,29 @@ impl Trace {
         summary
     }
 
+    /// Whether every row of this trace can be read again from its file. A build loaded in
+    /// one pass has no file: only the rows it was asked to keep can be read again.
+    pub fn rows_are_in_a_file(&self) -> bool {
+        matches!(self.source.rows, Rows::File { .. })
+    }
+
+    /// Whether the whole row of `action` can be read again: see [`Self::source_reader`].
+    pub fn holds_row(&self, action: &Act) -> bool {
+        self.rows_are_in_a_file() || action.len != 0
+    }
+
+    /// The conversion file that this trace was read from, or that its rows were written
+    /// to as they were made. What each action ran is a part of that file, and so is the
+    /// per-action table. `None` for a trace file, and for a build read in one pass.
+    pub(crate) fn conversion(&self) -> Option<&Arc<Conversion>> {
+        self.source.conversion.as_ref()
+    }
+
     /// A separate positional cursor over the parsed generation. A lazy
     /// consumer must also validate after reading, before publishing data.
+    ///
+    /// For a build loaded in one pass the cursor is over the rows that were kept, and no
+    /// others: an [`Act`] whose row was not kept has no length.
     pub fn source_reader(&self) -> anyhow::Result<TraceReader<'_>> {
         self.validate_source()?;
         Ok(TraceReader {
@@ -1161,11 +1258,17 @@ impl Trace {
     /// on the command line. Empty when the capture records none and the
     /// argv recovery found nothing.
     pub fn run_targets(&self, run_id: Option<&str>) -> &[String] {
-        let r = match run_id {
+        self.run_named(run_id)
+            .and_then(|r| r.targets.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// The run with the Command ID `run_id`, or the trace's first run when none is asked for.
+    pub fn run_named(&self, run_id: Option<&str>) -> Option<&RunInfo> {
+        match run_id {
             Some(id) => self.runs.iter().find(|r| r.run == id),
             None => self.runs.first(),
-        };
-        r.and_then(|r| r.targets.as_deref()).unwrap_or(&[])
+        }
     }
 }
 
@@ -1202,14 +1305,69 @@ impl SourceStamp {
 
 #[derive(Debug)]
 pub(crate) struct TraceSource {
-    file: File,
-    stamp: SourceStamp,
+    rows: Rows,
+    /// The conversion file that the rows are a part of, where they are a part of one.
+    conversion: Option<Arc<Conversion>>,
+}
+
+/// Where the rows of a trace can be read again.
+#[derive(Debug)]
+enum Rows {
+    /// The file that holds the trace, as it was when the trace was parsed. The trace is the
+    /// `len` bytes that start `at` bytes into it: all of a trace file, and a part of a
+    /// file that holds more.
+    File {
+        file: File,
+        stamp: SourceStamp,
+        at: u64,
+        len: u64,
+    },
+    /// No file: the rows that were kept as text while the trace was made, one after another.
+    Kept(Vec<u8>),
 }
 
 impl TraceSource {
     pub(crate) fn new(file: File) -> io::Result<Self> {
         let stamp = SourceStamp::read(&file)?;
-        Ok(Self { file, stamp })
+        let (at, len) = (0, stamp.len);
+        Ok(Self {
+            rows: Rows::File {
+                file,
+                stamp,
+                at,
+                len,
+            },
+            conversion: None,
+        })
+    }
+
+    /// The source of a trace whose rows are a part of the conversion file `conversion`,
+    /// which is open as `file`: the `len` bytes that start `at` bytes into it. A row's
+    /// place is counted from where the rows start.
+    pub(crate) fn part(
+        conversion: Arc<Conversion>,
+        file: File,
+        at: u64,
+        len: u64,
+    ) -> io::Result<Self> {
+        let stamp = SourceStamp::read(&file)?;
+        Ok(Self {
+            rows: Rows::File {
+                file,
+                stamp,
+                at,
+                len,
+            },
+            conversion: Some(conversion),
+        })
+    }
+
+    /// The source of a trace that is in no file. `rows` are the rows to read again later.
+    pub(crate) fn kept(rows: Vec<u8>) -> Self {
+        Self {
+            rows: Rows::Kept(rows),
+            conversion: None,
+        }
     }
 
     pub(crate) fn reader(&self) -> TraceReader<'_> {
@@ -1220,12 +1378,25 @@ impl TraceSource {
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
-        if SourceStamp::read(&self.file)? != self.stamp {
-            return Err(io::Error::other(
-                "the parsed trace file changed; cached byte offsets are no longer valid",
-            ));
+        match &self.rows {
+            Rows::File { file, stamp, .. } => {
+                if SourceStamp::read(file)? != *stamp {
+                    return Err(io::Error::other(
+                        "the parsed trace file changed; cached byte offsets are no longer valid",
+                    ));
+                }
+                Ok(())
+            }
+            // what was kept cannot change
+            Rows::Kept(_) => Ok(()),
         }
-        Ok(())
+    }
+
+    fn len(&self) -> u64 {
+        match &self.rows {
+            Rows::File { len, .. } => *len,
+            Rows::Kept(rows) => rows.len() as u64,
+        }
     }
 }
 
@@ -1239,10 +1410,25 @@ pub struct TraceReader<'a> {
 impl Read for TraceReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.source.validate()?;
-        #[cfg(unix)]
-        let n = self.source.file.read_at(buf, self.pos)?;
-        #[cfg(windows)]
-        let n = self.source.file.seek_read(buf, self.pos)?;
+        let n = match &self.source.rows {
+            Rows::File { file, at, len, .. } => {
+                // no further than the trace goes, where the file goes on
+                let most = usize::try_from(len.saturating_sub(self.pos)).unwrap_or(usize::MAX);
+                let most = buf.len().min(most);
+                let buf = &mut buf[..most];
+                #[cfg(unix)]
+                let read = file.read_at(buf, at + self.pos)?;
+                #[cfg(windows)]
+                let read = file.seek_read(buf, at + self.pos)?;
+                read
+            }
+            Rows::Kept(rows) => {
+                let from = usize::try_from(self.pos).map_or(rows.len(), |at| at.min(rows.len()));
+                let n = buf.len().min(rows.len() - from);
+                buf[..n].copy_from_slice(&rows[from..from + n]);
+                n
+            }
+        };
         self.pos += n as u64;
         Ok(n)
     }
@@ -1252,7 +1438,7 @@ impl Seek for TraceReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let next = match pos {
             SeekFrom::Start(n) => i128::from(n),
-            SeekFrom::End(n) => i128::from(self.source.stamp.len) + i128::from(n),
+            SeekFrom::End(n) => i128::from(self.source.len()) + i128::from(n),
             SeekFrom::Current(n) => i128::from(self.pos) + i128::from(n),
         };
         self.pos = u64::try_from(next)
@@ -1261,7 +1447,7 @@ impl Seek for TraceReader<'_> {
     }
 }
 
-pub const CLASS_NAMES: [&str; 7] = [
+pub const CLASS_NAMES: [&str; 8] = [
     "object",
     "library",
     "binary",
@@ -1269,7 +1455,13 @@ pub const CLASS_NAMES: [&str; 7] = [
     "script",
     "other",
     "cache",
+    "test",
 ];
+
+/// The class of a test's row, as `Act::color` has it: its place in [`CLASS_NAMES`].
+pub const CLASS_TEST: u8 = 7;
+/// The class of a row that is of no other class.
+pub const CLASS_OTHER: u8 = 5;
 
 pub fn fmt_us(us: f64) -> String {
     if us >= 1e6 {

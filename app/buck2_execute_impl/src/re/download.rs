@@ -32,6 +32,7 @@ use buck2_events::dispatch::span_async;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::digest::CasDigestFromReExt;
 use buck2_execute::digest_config::DigestConfig;
+use buck2_execute::directory::ActionDirectoryBuilder;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::extract_artifact_value;
 use buck2_execute::directory::re_tree_to_directory;
@@ -59,6 +60,7 @@ use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_execute::re::remote_action_result::RemoteActionResult;
 use buck2_execute::re::ttl::re_expiration_from_ttl;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutInsertionMap;
@@ -101,7 +103,8 @@ pub async fn download_action_results<'a>(
     let std_streams = response.std_streams(re_client, digest_config);
     let std_streams = async {
         if request.prefetch_lossy_stderr() {
-            std_streams.prefetch_lossy_stderr().await
+            let always_shown = action_exit_code != 0 || request.always_print_stderr();
+            std_streams.prefetch_lossy_stderr(always_shown).await
         } else {
             std_streams
         }
@@ -170,6 +173,8 @@ pub async fn download_action_results<'a>(
                         stage: Some(buck2_data::MaterializeFailedInputs {}.into()),
                     },
                     async move {
+                        // Read after the command, by whoever reads the action's error: kept
+                        // as the build's outputs are.
                         match materialize_inputs(
                             artifact_fs,
                             materializer,
@@ -177,6 +182,7 @@ pub async fn download_action_results<'a>(
                             digest_config,
                             invocation_re_use_case,
                             Vec::new(),
+                            MaterializationPurpose::FinalOutput { required: true },
                         )
                         .await
                         {
@@ -291,7 +297,7 @@ async fn materialize_failed_build_outputs(
             .materialize(MaterializeRequest {
                 artifacts,
                 outputs: Vec::new(),
-                purpose: MaterializationPurpose::IntermediateOnly,
+                purpose: MaterializationPurpose::FinalOutput { required: true },
                 re_use_case,
             })
             .await?;
@@ -299,8 +305,9 @@ async fn materialize_failed_build_outputs(
             result?;
         }
         // These are read after the command, by a human or by whatever reads the paths the event
-        // names, which no lease can cover; the error handler reads its outputs under one of its
-        // own (`materialize_outputs_for_error_handler`).
+        // names, which no lease can cover, so they are kept as the build's outputs are; the
+        // error handler reads its outputs under a lease of its own
+        // (`materialize_outputs_for_error_handler`).
         drop(response.lease);
     }
 
@@ -322,7 +329,6 @@ struct DownloadPhases {
     tree_admission: Option<Duration>,
     tree_fetch: Option<Duration>,
     local_bookkeeping: Option<Duration>,
-    declare: Option<Duration>,
     tree_count: u64,
 }
 
@@ -333,7 +339,7 @@ impl DownloadPhases {
             tree_admission_us: us(self.tree_admission),
             tree_fetch_us: us(self.tree_fetch),
             local_bookkeeping_us: us(self.local_bookkeeping),
-            declare_us: us(self.declare),
+            declare_us: None,
             tree_count: self.tree_count,
         }
     }
@@ -416,9 +422,8 @@ impl CasDownloader<'_> {
             now,
             ttl,
         );
-        let artifacts = self
+        let outputs = self
             .extract_artifacts(
-                artifact_fs,
                 identity,
                 paths,
                 requested_outputs,
@@ -429,8 +434,8 @@ impl CasDownloader<'_> {
             )
             .await;
 
-        let artifacts = match artifacts {
-            Ok(artifacts) => artifacts,
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
             Err(e) => {
                 let error: buck2_error::Error =
                     e.context(format!("action_digest={}", details.action_digest));
@@ -452,41 +457,27 @@ impl CasDownloader<'_> {
             }
         };
 
-        let (manager, outputs) = match self.paranoid {
+        let manager = match self.paranoid {
             Some(paranoid) => {
-                let manager = paranoid
-                    .declare_cas_many(
-                        self.materializer,
-                        manager,
-                        info,
-                        artifacts.to_declare,
-                        cancellations,
-                    )
-                    .await
-                    .map_break(DownloadResult::Result)?;
-                (manager, artifacts.mapped_outputs)
-            }
-            None => {
-                // Claim the request before starting the download.
-                let start = Instant::now();
-                let manager = manager.claim().await;
-                *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
-
-                let start = Instant::now();
-                let outputs = self.materialize_outputs(artifacts, info).await;
-                phases.declare = Some(Instant::now() - start);
-
-                let outputs = match outputs {
-                    Ok(outputs) => outputs,
+                let to_download = match output_payloads(artifact_fs, &outputs) {
+                    Ok(to_download) => to_download,
                     Err(e) => {
                         return ControlFlow::Break(DownloadResult::Result(manager.error(
-                            "materialize_outputs",
+                            "extract_artifacts",
                             e.context(format!("action_digest={}", details.action_digest)),
                         )));
                     }
                 };
-
-                (manager, outputs)
+                paranoid
+                    .declare_cas_many(self.materializer, manager, info, to_download, cancellations)
+                    .await
+                    .map_break(DownloadResult::Result)?
+            }
+            None => {
+                let start = Instant::now();
+                let manager = manager.claim().await;
+                *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
+                manager
             }
         };
 
@@ -495,7 +486,6 @@ impl CasDownloader<'_> {
 
     async fn extract_artifacts<'a>(
         &self,
-        artifact_fs: &ArtifactFs,
         identity: &ReActionIdentity<'_>,
         paths: &CommandExecutionPaths,
         requested_outputs: impl IntoIterator<Item = CommandExecutionOutputRef<'a>>,
@@ -503,7 +493,7 @@ impl CasDownloader<'_> {
         expires: Timestamp,
         info: &CasDownloadInfo,
         phases: &mut DownloadPhases,
-    ) -> buck2_error::Result<ExtractedArtifacts> {
+    ) -> buck2_error::Result<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>> {
         // Download process:
         // 1. merges all the outputs (files and trees) into the inputs structure
         // 2. computes the ArtifactValue for all outputs from that merged structure
@@ -531,112 +521,116 @@ impl CasDownloader<'_> {
         }
 
         for x in output_spec.output_symlinks() {
-            let entry = DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(
-                Symlink::new(RelativePathBuf::from_system_path(Path::new(&x.target))?),
-            )));
+            let entry =
+                DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(Symlink::new(
+                    RelativePathBuf::from_system_path(Path::new(&x.target))
+                        .categorize_internal()?,
+                ))));
             input_dir.insert(re_forward_path(x.name.as_str())?, entry)?;
         }
         *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
 
+        let output_directories = output_spec.output_directories();
+        let remote_digests: Vec<_> = output_directories
+            .iter()
+            .map(|dir| &dir.tree_digest)
+            .filter(|digest| !self.digest_config.is_empty_re_tree(digest))
+            .cloned()
+            .collect();
+
+        let tree_permit = if let Some(semaphore) = self.output_trees_download_config.semaphore()
+            && !remote_digests.is_empty()
         {
-            let _permit = if let Some(semaphore) = self.output_trees_download_config.semaphore() {
-                let blob_size = output_spec
-                    .output_directories()
-                    .iter()
-                    .map(|x| x.tree_digest.size_in_bytes)
-                    .sum::<i64>();
+            let blob_size = remote_digests
+                .iter()
+                .map(|digest| digest.size_in_bytes)
+                .sum::<i64>();
+            let blob_size: u32 = blob_size
+                .try_into()
+                .unwrap_or(semaphore.max_concurrent_bytes);
 
-                let blob_size: u32 = blob_size
-                    .try_into()
-                    .unwrap_or(semaphore.max_concurrent_bytes);
+            start = Instant::now();
+            let permit = semaphore
+                .semaphore
+                .acquire_many(blob_size.min(semaphore.max_concurrent_bytes))
+                .await?;
+            phases.tree_admission = Some(Instant::now() - start);
+            Some(permit)
+        } else {
+            None
+        };
 
-                start = Instant::now();
-                let permit = semaphore
-                    .semaphore
-                    .acquire_many(blob_size.min(semaphore.max_concurrent_bytes))
-                    .await?;
-                phases.tree_admission = Some(Instant::now() - start);
-                Some(permit)
-            } else {
-                None
-            };
-
-            // Compute the re_outputs from the output_directories
-            // This requires traversing the trees to find symlinks that point outside such trees
+        let mut remote_trees = if remote_digests.is_empty() {
+            Vec::new().into_iter()
+        } else {
             start = Instant::now();
             let trees = self
                 .re_client
-                .download_typed_blobs::<RE::Tree>(
-                    Some(identity),
-                    output_spec
-                        .output_directories()
-                        .iter()
-                        .map(|x| x.tree_digest.clone())
-                        .collect::<Vec<_>>(),
-                    info,
-                )
+                .download_typed_blobs::<RE::Tree>(Some(identity), remote_digests, info)
                 .boxed()
                 .await
                 .buck_error_context("Failed to download trees")?;
             phases.tree_fetch = Some(Instant::now() - start);
+            trees.into_iter()
+        };
 
-            start = Instant::now();
-            for (dir, tree) in output_spec.output_directories().iter().zip(trees) {
-                let entry = re_tree_to_directory(&tree, &expires, self.digest_config)?;
-                input_dir.insert(
-                    re_forward_path(dir.path.as_str())?,
-                    DirectoryEntry::Dir(entry),
-                )?;
-            }
+        start = Instant::now();
+        for dir in output_directories {
+            let entry = if self.digest_config.is_empty_re_tree(&dir.tree_digest) {
+                ActionDirectoryBuilder::empty_exhaustive()
+            } else {
+                let tree = remote_trees.next().ok_or_else(|| {
+                    buck2_error::buck2_error!(
+                        buck2_error::ErrorTag::CasBlobCountMismatch,
+                        "Missing downloaded tree for `{}`",
+                        dir.tree_digest
+                    )
+                })?;
+                re_tree_to_directory(&tree, &expires, self.digest_config)?
+            };
+            input_dir.insert(
+                re_forward_path(dir.path.as_str())?,
+                DirectoryEntry::Dir(entry),
+            )?;
         }
+        drop(tree_permit);
 
-        let mut to_declare = Vec::with_capacity(output_paths.len());
-        let mut mapped_outputs = BuckMutInsertionMap::with_capacity(output_paths.len());
+        let mut outputs = BuckMutInsertionMap::with_capacity(output_paths.len());
 
         for (requested, (path, _)) in requested_outputs.into_iter().zip(output_paths.iter()) {
             let value = extract_artifact_value(&input_dir, path, self.digest_config)?;
             if let Some(value) = value {
-                to_declare.push(DeclareArtifactPayload {
-                    path: requested
-                        .resolve(
-                            artifact_fs,
-                            if requested.has_content_based_path() {
-                                Some(value.content_based_path_hash())
-                            } else {
-                                None
-                            }
-                            .as_ref(),
-                        )?
-                        .path
-                        .to_owned(),
-                    artifact: value.dupe(),
-                });
-                mapped_outputs.insert(requested.cloned(), value);
+                outputs.insert(requested.cloned(), value);
             }
         }
 
         *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
 
-        Ok(ExtractedArtifacts {
-            to_declare,
-            mapped_outputs,
+        Ok(outputs)
+    }
+}
+
+/// The outputs at the paths they resolve to, for the paranoid download to put there.
+fn output_payloads(
+    artifact_fs: &ArtifactFs,
+    outputs: &BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
+) -> buck2_error::Result<Vec<DeclareArtifactPayload>> {
+    outputs
+        .iter()
+        .map(|(output, value)| {
+            let content_hash = output
+                .has_content_based_path()
+                .then(|| value.content_based_path_hash());
+            Ok(DeclareArtifactPayload {
+                path: output
+                    .as_ref()
+                    .resolve(artifact_fs, content_hash.as_ref())?
+                    .path
+                    .to_owned(),
+                artifact: value.dupe(),
+            })
         })
-    }
-
-    async fn materialize_outputs(
-        &self,
-        artifacts: ExtractedArtifacts,
-        info: CasDownloadInfo,
-    ) -> buck2_error::Result<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>> {
-        // Declare the outputs to the materializer
-        self.materializer
-            .declare_cas_many(Arc::new(info), artifacts.to_declare)
-            .boxed()
-            .await
-            .buck_error_context("Failed to declare in materializer")?;
-
-        Ok(artifacts.mapped_outputs)
-    }
+        .collect()
 }
 
 /// Takes a path that came from RE and tries to convert it to
@@ -645,12 +639,8 @@ impl CasDownloader<'_> {
 fn re_forward_path(re_path: &str) -> buck2_error::Result<&ForwardRelativePath> {
     // RE sends us paths with trailing slash.
     ForwardRelativePath::new_trim_trailing_slashes(re_path)
+        .categorize_internal()
         .buck_error_context("Path received from RE is not normalized.")
-}
-
-struct ExtractedArtifacts {
-    to_declare: Vec<DeclareArtifactPayload>,
-    mapped_outputs: BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
 }
 
 /// Did this download work out?
@@ -678,7 +668,6 @@ mod tests {
             tree_admission: None,
             tree_fetch: Some(Duration::from_micros(2)),
             local_bookkeeping: Some(Duration::from_micros(3)),
-            declare: Some(Duration::from_micros(4)),
             tree_count: 1,
         };
         assert_eq!(
@@ -687,7 +676,7 @@ mod tests {
                 tree_admission_us: None,
                 tree_fetch_us: Some(2),
                 local_bookkeeping_us: Some(3),
-                declare_us: Some(4),
+                declare_us: None,
                 tree_count: 1,
             },
             "each phase goes to its own field, and an unmeasured one stays unset"

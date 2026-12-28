@@ -19,16 +19,13 @@
 
 use crate::assert;
 use crate::collections::SmallMap;
+use crate::typing::Ty;
 use crate::values::Heap;
 use crate::values::dict::Dict;
 use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matchers::IsAnyOfTwo;
-use crate::values::typing::type_compiled::matchers::IsDictOf;
-use crate::values::typing::type_compiled::matchers::IsInt;
-use crate::values::typing::type_compiled::matchers::IsStr;
+use crate::values::typing::type_compiled::matcher::Matcher;
 
 #[test]
 fn test_types() {
@@ -133,7 +130,7 @@ isinstance([1,2,"test"], list)
     );
 
     // Checking types fails for invalid types
-    a.fail("isinstance(None, isinstance)", "not a valid type");
+    a.fail("isinstance(None, isinstance)", "expected `type`");
     a.fail("isinstance(None, [])", "expected `type`");
     a.fail("isinstance(None, [None, int])", "expected `type`");
     a.fail("isinstance(None, {'1': '', '2': ''})", "expected `type`");
@@ -208,6 +205,21 @@ fn test_type_compiled_starlark_api() {
 #[test]
 fn test_eval_type_eval_type() {
     assert::is_true("isinstance(1, eval_type(eval_type(int)))");
+}
+
+/// A value that is not a type is said to be none, without a hint to write the type as a
+/// string: a string is not a type either.
+#[test]
+fn test_a_value_that_is_not_a_type() {
+    assert::fail(
+        "def f(x: len): pass",
+        "Type `len` is not a valid type annotation",
+    );
+    // A record type that was never named has a `type` attribute, the string `"record"`.
+    assert::fail(
+        "eval_type([record(a = int)][0])",
+        "Type `record(a=field(int))` is not a valid type annotation",
+    );
 }
 
 #[test]
@@ -475,8 +487,8 @@ fn test_dict_type_agrees_with_testing_every_entry() {
     // with it, so each finds what the other left behind.
     Heap::temp(|heap| {
         let d = heap.alloc(Dict::new(SmallMap::new())).to_value();
-        let narrow = IsDictOf::new(IsStr, IsInt);
-        let wide = IsDictOf::new(IsStr, IsAnyOfTwo(IsInt, IsStr));
+        let narrow = Matcher::of(&Ty::dict(Ty::string(), Ty::int()));
+        let wide = Matcher::of(&Ty::dict(Ty::string(), Ty::union2(Ty::int(), Ty::string())));
         let mut seed = 0x2545f4914f6cdd1du64;
         let mut next = |n: u64| {
             seed ^= seed << 13;

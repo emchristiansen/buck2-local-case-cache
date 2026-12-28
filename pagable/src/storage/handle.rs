@@ -22,10 +22,15 @@ use crate::arc_erase::ArcErase;
 use crate::arc_erase::ArcEraseDyn;
 use crate::context::PagableDeserializerImpl;
 use crate::deferred_value::HeldCell;
+use crate::deser_recipe::DecodedRowCache;
+use crate::deser_recipe::DetachedRows;
 use crate::deser_recipe::PagableDeserializerRecipeImpl;
 use crate::pagable_arc::PagableArc;
 use crate::storage::data::DataKey;
 use crate::storage::data::PagableData;
+#[cfg(feature = "tokio")]
+use crate::storage::overlap::WaitedFor;
+use crate::storage::overlap::row_was_read;
 use crate::storage::traits::PagableStorage;
 use crate::traits::StorageContext;
 
@@ -59,16 +64,24 @@ impl PagableStorageHandle {
     /// the first failure. Returns only once every load has finished, so a
     /// load may use data the caller keeps alive for the call. Blocks the
     /// calling thread; a runtime worker hands off its queue first.
+    ///
+    /// A thread that holds a [`WaitedFor`] runs the loads itself, one after
+    /// another. Nothing keeps track of the wait for the pool, so a load that
+    /// came to wait for the thread would block for good.
     #[cfg(feature = "tokio")]
     pub fn load_many(
         &self,
         loads: Vec<Box<dyn FnOnce() -> crate::Result<()> + Send>>,
     ) -> crate::Result<()> {
-        let runtime = tokio::runtime::Handle::current();
-        let outcomes = tokio::task::block_in_place(|| {
-            runtime.block_on(crate::prepare::prepare_all(loads, |load| load()))
-        })
-        .map_err(anyhow::Error::new)?;
+        let outcomes: Vec<crate::Result<()>> = if WaitedFor::is_held() {
+            loads.into_iter().map(|load| load()).collect()
+        } else {
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::block_in_place(|| {
+                runtime.block_on(crate::prepare::prepare_all(loads, |load| load()))
+            })
+            .map_err(anyhow::Error::new)?
+        };
         outcomes
             .into_iter()
             .find_map(Result::err)
@@ -152,9 +165,10 @@ impl PagableStorageHandle {
         storage.arc_cache().get_or_page_in(type_id, key, || {
             let _held = HeldCell::enter();
             let data = storage.fetch_data_blocking(&key)?;
+            row_was_read();
             let mut deserializer = PagableDeserializerImpl::new(&data, self);
             let recipe: Arc<dyn PagableDeserializerRecipe> =
-                Arc::new(PagableDeserializerRecipeImpl::new(data.dupe()));
+                Arc::new(PagableDeserializerRecipeImpl::stored(data.dupe(), key));
             let arc = deserialize_fn(&mut deserializer, recipe)?;
             storage.associate_arc_with_data_key(&*arc, key);
             Ok(arc)
@@ -198,7 +212,17 @@ impl PagableStorageHandle {
         key: DataKey,
     ) -> crate::Result<Arc<dyn PagableDeserializerRecipe>> {
         let data = self.backing_storage().fetch_data_blocking(&key)?;
-        Ok(Arc::new(PagableDeserializerRecipeImpl::new(data)))
+        row_was_read();
+        Ok(Arc::new(PagableDeserializerRecipeImpl::stored(data, key)))
+    }
+
+    /// Detaches all cached decoded rows; a later read fetches its row again. Active reads retain
+    /// their own leases. Restored Arc identities, heap metadata and initialized values are
+    /// unaffected.
+    pub fn purge_decoded_rows(&self) -> DetachedRows {
+        self.storage_context()
+            .get::<DecodedRowCache>()
+            .map_or_else(DetachedRows::default, |cache| cache.purge())
     }
 
     /// Entries in the arc cache, live or not yet swept.
@@ -214,5 +238,64 @@ impl PagableStorageHandle {
 
     pub(crate) fn backing_storage(&self) -> &dyn PagableStorage {
         &*self.backing_storage
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use std::sync::Mutex;
+    use std::thread;
+    use std::thread::ThreadId;
+
+    use super::*;
+    use crate::storage::in_memory::InMemoryPagableStorage;
+
+    /// Three loads that note the thread they run on; the second fails.
+    fn loads(
+        threads: &Arc<Mutex<Vec<ThreadId>>>,
+    ) -> Vec<Box<dyn FnOnce() -> crate::Result<()> + Send>> {
+        (0..3)
+            .map(|index| {
+                let threads = threads.clone();
+                Box::new(move || {
+                    threads.lock().unwrap().push(thread::current().id());
+                    if index == 1 {
+                        return Err(anyhow::anyhow!("load {index} failed"));
+                    }
+                    Ok(())
+                }) as Box<dyn FnOnce() -> crate::Result<()> + Send>
+            })
+            .collect()
+    }
+
+    #[test]
+    fn load_many_runs_its_loads_on_a_thread_that_is_waited_for() {
+        let storage = PagableStorageHandle::new(InMemoryPagableStorage::new().handle());
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        // Without a runtime, so no pool could have run them.
+        let _waited_for = WaitedFor::enter();
+        let error = storage.load_many(loads(&threads)).unwrap_err();
+        assert_eq!(error.to_string(), "load 1 failed");
+        assert_eq!(*threads.lock().unwrap(), [thread::current().id(); 3]);
+    }
+
+    #[test]
+    fn load_many_runs_its_loads_on_the_pool_otherwise() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let storage = PagableStorageHandle::new(InMemoryPagableStorage::new().handle());
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let (outcome, caller) = runtime
+            .block_on(runtime.spawn({
+                let threads = threads.clone();
+                async move { (storage.load_many(loads(&threads)), thread::current().id()) }
+            }))
+            .unwrap();
+        assert_eq!(outcome.unwrap_err().to_string(), "load 1 failed");
+        let threads = threads.lock().unwrap();
+        assert_eq!(threads.len(), 3);
+        assert!(!threads.contains(&caller));
     }
 }

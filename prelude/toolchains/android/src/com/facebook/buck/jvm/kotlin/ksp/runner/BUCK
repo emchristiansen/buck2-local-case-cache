@@ -1,0 +1,45 @@
+load("@prelude//toolchains/android/tools:build_rules.bzl", "buck_java_binary", "buck_kotlin_library")
+load("@prelude//utils:source_listing.bzl", "source_listing")
+
+oncall("android_devxx")
+
+source_listing()
+
+buck_kotlin_library(
+    name = "runner",
+    srcs = ["Ksp2Runner.kt"],
+    visibility = [
+        "prelude//toolchains/android/test/com/facebook/buck/jvm/kotlin/ksp/runner/...",
+    ],
+    deps = [
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/ksp:ksp",
+        "prelude//toolchains/android/third-party:kotlinx-coroutines-core-jvm",
+        "prelude//toolchains/android/third-party:symbol-processing-aa-embeddable",
+        "prelude//toolchains/android/third-party:symbol-processing-api",
+        "prelude//toolchains/android/third-party:symbol-processing-common-deps",
+    ],
+)
+
+# Standalone KSP2 runner: executes KSP2 processors without loading kotlinc's compiler classes.
+buck_java_binary(
+    name = "ksp2_runner",
+    main_class = "com.facebook.buck.jvm.kotlin.ksp.runner.Ksp2Runner",
+    visibility = ["PUBLIC"],
+    deps = [":runner"],
+)
+
+buck_kotlin_library(
+    name = "split_ksp2_abi",
+    srcs = ["SplitKsp2AbiRunner.kt"],
+    visibility = [
+        "prelude//toolchains/android/test/com/facebook/buck/jvm/kotlin/ksp/runner/...",
+    ],
+    deps = [":runner"],
+)
+
+buck_java_binary(
+    name = "split_ksp2_abi_runner",
+    main_class = "com.facebook.buck.jvm.kotlin.ksp.runner.SplitKsp2AbiRunner",
+    visibility = ["PUBLIC"],
+    deps = [":split_ksp2_abi"],
+)

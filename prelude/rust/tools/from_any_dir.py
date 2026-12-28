@@ -13,6 +13,7 @@ See explanation in buck2/prelude/rust/cargo_buildscript.bzl:_make_cc_shim
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 from pprint import pformat
@@ -31,13 +32,18 @@ def arg_parse() -> Args:
     return Args(**vars(parser.parse_args()))
 
 
+def relative_interim_cwd(original_cwd: Path, interim_cwd: Path) -> Path:
+    if original_cwd.is_relative_to(interim_cwd):
+        return Path(os.path.relpath(interim_cwd, original_cwd))
+    return interim_cwd
+
+
 def main():
     args = arg_parse()
 
     original_cwd = args.cwd.resolve()
     interim_cwd = Path.cwd().resolve()
-    if original_cwd.is_relative_to(interim_cwd):
-        interim_cwd = interim_cwd.relative_to(original_cwd, walk_up=True)
+    interim_cwd = relative_interim_cwd(original_cwd, interim_cwd)
 
     placeholder = "\\${..}\\" if os.name == "nt" else "${..}/"
     cc = [arg.replace(placeholder, f"{interim_cwd}{os.sep}") for arg in args.cc]
@@ -65,6 +71,10 @@ def main():
 
     os.chdir(args.cwd)
     try:
+        if os.name == "nt":
+            # On Windows, os.exec* does not quote arguments containing spaces,
+            # and exits with status 0 without waiting for the child process.
+            sys.exit(subprocess.call(cc))
         os.execl(cc[0], cc[0], *cc[1:])
     except Exception:
         print(f"exec failed: {pformat(cc)}", file=sys.stderr)

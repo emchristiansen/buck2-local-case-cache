@@ -33,7 +33,6 @@ use crate::any::ProvidesStaticType;
 use crate::collections::StarlarkHasher;
 use crate::private::Private;
 use crate::static_starlark_value;
-use crate::typing::Ty;
 use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkType;
@@ -42,7 +41,6 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::comparison::compare_slice;
 use crate::values::comparison::equals_slice;
-use crate::values::function::SpecialBuiltinFunction;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
 use crate::values::layout::avalue::TrailingValues;
@@ -130,14 +128,6 @@ impl<'v> Tuple<'v> {
     pub(crate) fn content(&self) -> &[Value<'v>] {
         TrailingValues::content(self)
     }
-
-    /// Iterate over the elements of the tuple.
-    pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = Value<'v>> + 'a
-    where
-        'v: 'a,
-    {
-        self.content().iter().map(|e| e.to_value())
-    }
 }
 
 /// A tuple of the items of `tuple` `times` times over: `tuple * times` and `times * tuple`.
@@ -169,11 +159,7 @@ impl<'v> StarlarkType<'v> for StarlarkTuple<'v> {
     /// tuple([1,2,3]) == (1, 2, 3)
     /// # "#);
     /// ```
-    #[starlark(
-        constructor,
-        speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::Tuple,
-    )]
+    #[starlark(constructor, speculative_exec_safe)]
     fn tuple(
         #[starlark(require = pos, default = EmptyList)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
@@ -182,7 +168,7 @@ impl<'v> StarlarkType<'v> for StarlarkTuple<'v> {
             return Ok(tuple);
         }
 
-        let it = a.to_value().iterate(heap)?;
+        let it = a.iterate(heap)?;
         Ok(heap.alloc_tuple_iter(it.map(ValueOf::from)))
     }
 
@@ -280,10 +266,6 @@ impl<'v> StarlarkType<'v> for StarlarkTuple<'v> {
 
     fn collect_repr_cycle(_this: Self, collector: &mut String) {
         collector.push_str("(...)");
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_tuple()
     }
 }
 

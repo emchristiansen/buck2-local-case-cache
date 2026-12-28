@@ -69,7 +69,7 @@ enum InnerStarlarkPluginKind {
 #[display("{}", RefCell::borrow(_0))]
 pub struct StarlarkPluginKind(RefCell<InnerStarlarkPluginKind>);
 
-#[starlark_value(skip_vtable)]
+#[starlark_value(alloc = complex)]
 impl<'v> StarlarkValue<'v> for StarlarkPluginKind {
     type Type = StarlarkPluginKindView<'v>;
 }
@@ -278,7 +278,7 @@ fn register_plugins_methods(r: &mut GlobalsBuilder) {
     /// `pulls_plugins` either.
     const All: AllPlugins = AllPlugins;
 
-    r.type_symbol_as::<StarlarkPluginKind>("PluginKind");
+    r.type_symbol_as::<StarlarkPluginKindView>("PluginKind");
 }
 
 pub(crate) fn register_plugins(globals: &mut GlobalsBuilder) {

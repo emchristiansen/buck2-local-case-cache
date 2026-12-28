@@ -33,6 +33,7 @@ use crate::eval::compiler::stmt::StmtCompileContext;
 use crate::eval::compiler::stmt::StmtCompiled;
 use crate::eval::compiler::stmt::StmtsCompiled;
 use crate::eval::runtime::frame_span::FrameSpan;
+use crate::eval::runtime::slots::LocalSlotId;
 use crate::values::FrozenHeap;
 use crate::values::StringValue;
 use crate::values::Value;
@@ -45,15 +46,62 @@ pub(crate) fn write_for<'f>(
     bc: &mut BcWriter<'f>,
     body: impl FnOnce(&mut BcWriter<'f>),
 ) {
+    write_for_with_over(over, var, span, bc, |_, _| {}, body)
+}
+
+/// A `for` loop. `before_loop` writes what runs once `over` is evaluated, in the slot it is
+/// given, and before the iteration starts.
+pub(crate) fn write_for_with_over<'f>(
+    over: &IrSpanned<'f, ExprCompiled<'f>>,
+    var: &IrSpanned<'f, AssignCompiledValue<'f>>,
+    span: FrameSpan<'f>,
+    bc: &mut BcWriter<'f>,
+    before_loop: impl FnOnce(BcSlotIn, &mut BcWriter<'f>),
+    body: impl FnOnce(&mut BcWriter<'f>),
+) {
     let definitely_assigned = bc.save_definitely_assigned();
 
     over.write_bc_cb(bc, |over, bc| {
+        before_loop(over, bc);
         if let Some(var) = var.as_local_non_captured() {
             // Typical case: `for x in ...: ...`,
             // compile loop assignment directly to a local variable.
             bc.write_for(over, var.to_bc_slot().to_out(), span, |bc| {
                 bc.mark_definitely_assigned(var);
                 body(bc);
+            })
+        } else if let AssignCompiledValue::Tuple(targets) = &var.node
+            && let [first, second] = targets.as_slice()
+        {
+            let first_local = first.as_local_non_captured();
+            let second_local = second
+                .as_local_non_captured()
+                .filter(|local| first_local.is_some() || !first.may_touch_local(*local));
+            let temps = first_local.is_none() as u32 + second_local.is_none() as u32;
+            bc.alloc_slots(temps, |slots, bc| {
+                let mut temp = slots.iter();
+                let mut slot = |local: Option<LocalSlotId>| match local {
+                    Some(local) => local.to_bc_slot(),
+                    None => temp.next().unwrap(),
+                };
+                let first_slot = slot(first_local);
+                let second_slot = slot(second_local);
+                bc.write_for_pair(
+                    over,
+                    [first_slot.to_out(), second_slot.to_out()],
+                    var.span,
+                    span,
+                    |bc| {
+                        if first_local.is_none() {
+                            first.write_bc(first_slot.to_in(), bc);
+                        }
+                        if second_local.is_none() {
+                            second.write_bc(second_slot.to_in(), bc);
+                        }
+                        var.mark_definitely_assigned_after(bc);
+                        body(bc);
+                    },
+                )
             })
         } else {
             // General case, e. g. `for (x, y[0]) in ...: ...`,
@@ -73,7 +121,7 @@ pub(crate) fn write_for<'f>(
 }
 
 impl<'f> StmtsCompiled<'f> {
-    pub(crate) fn write_bc(&self, compiler: &StmtCompileContext, bc: &mut BcWriter<'f>) {
+    pub(crate) fn write_bc(&self, compiler: &StmtCompileContext<'f>, bc: &mut BcWriter<'f>) {
         for stmt in self.stmts() {
             stmt.write_bc(compiler, bc);
         }
@@ -133,18 +181,18 @@ impl<'f> StmtCompiled<'f> {
 }
 
 impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
-    fn write_bc(&self, compiler: &StmtCompileContext, bc: &mut BcWriter<'f>) {
+    fn write_bc(&self, compiler: &StmtCompileContext<'f>, bc: &mut BcWriter<'f>) {
         bc.mark_before_stmt(self.span);
         self.write_bc_inner(compiler, bc);
         self.mark_definitely_assigned_after(bc);
     }
 
     fn write_if_then(
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         bc: &mut BcWriter<'f>,
         c: &IrSpanned<'f, ExprCompiled<'f>>,
         maybe_not: MaybeNot,
-        t: &dyn Fn(&StmtCompileContext, &mut BcWriter<'f>),
+        t: &dyn Fn(&StmtCompileContext<'f>, &mut BcWriter<'f>),
     ) {
         write_if_then(
             c,
@@ -160,7 +208,7 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
         c: &IrSpanned<'f, ExprCompiled<'f>>,
         t: &StmtsCompiled<'f>,
         f: &StmtsCompiled<'f>,
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         bc: &mut BcWriter<'f>,
     ) {
         assert!(!t.is_empty() || !f.is_empty());
@@ -185,13 +233,13 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
     fn write_return(
         span: FrameSpan<'f>,
         expr: &IrSpanned<'f, ExprCompiled<'f>>,
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         bc: &mut BcWriter<'f>,
     ) {
         bc.write_iter_stop(span);
-        if compiler.has_return_type {
+        if let Some(return_type) = compiler.return_type {
             expr.write_bc_cb(bc, |slot, bc| {
-                bc.write_instr::<InstrReturnCheckType>(span, slot);
+                bc.write_instr::<InstrReturnCheckType>(span, (slot, return_type));
             });
         } else if let Some(value) = expr.as_value() {
             bc.write_instr::<InstrReturnConst>(span, value);
@@ -202,7 +250,7 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
         }
     }
 
-    fn write_bc_inner(&self, compiler: &StmtCompileContext, bc: &mut BcWriter<'f>) {
+    fn write_bc_inner(&self, compiler: &StmtCompileContext<'f>, bc: &mut BcWriter<'f>) {
         let span = self.span;
         match &self.node {
             StmtCompiled::PossibleGc => bc.write_instr::<InstrPossibleGc>(span, ()),
@@ -225,6 +273,34 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
                     // Write expression directly to local slot.
                     rhs.write_bc(local.to_bc_slot().to_out(), bc);
                     check_type(ty, local.to_bc_slot().to_in(), bc);
+                } else if let (
+                    None,
+                    AssignCompiledValue::Tuple(targets),
+                    ExprCompiled::Tuple(values),
+                ) = (ty, &lhs.node, &rhs.node)
+                    && targets.len() == values.len()
+                    && let Some((last_target, earlier_targets)) = targets.split_last()
+                    && let Some((last_value, earlier_values)) = values.split_last()
+                {
+                    let last_local = last_target
+                        .as_local_non_captured()
+                        .filter(|local| !earlier_targets.iter().any(|t| t.may_touch_local(*local)));
+                    let through_slots = match last_local {
+                        Some(_) => earlier_values,
+                        None => values.as_slice(),
+                    };
+                    bc.alloc_slots_for_exprs(
+                        through_slots,
+                        |slot, value, bc| value.write_bc(slot.to_out(), bc),
+                        |slots, bc| {
+                            if let Some(local) = last_local {
+                                last_value.write_bc(local.to_bc_slot().to_out(), bc);
+                            }
+                            for (target, slot) in targets.iter().zip(slots.iter()) {
+                                target.write_bc(slot, bc);
+                            }
+                        },
+                    );
                 } else {
                     rhs.write_bc_cb(bc, |slot, bc| {
                         check_type(ty, slot, bc);
@@ -256,7 +332,7 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
 impl<'f> StmtsCompiled<'f> {
     pub(crate) fn as_bc(
         &self,
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         local_names: &[StringValue<'f>],
         param_count: u32,
         heap: FrozenHeap<'f>,
@@ -268,10 +344,10 @@ impl<'f> StmtsCompiled<'f> {
         // we do not need to write another return.
         if !matches!(self.last().map(|s| &s.node), Some(StmtCompiled::Return(..))) {
             let span = self.last().map(|s| s.span.end_span()).unwrap_or_default();
-            if compiler.has_return_type {
+            if let Some(return_type) = compiler.return_type {
                 bc.alloc_slot(|slot, bc| {
                     bc.write_const(span, Value::new_none(), slot.to_out());
-                    bc.write_instr::<InstrReturnCheckType>(span, slot.to_in());
+                    bc.write_instr::<InstrReturnCheckType>(span, (slot.to_in(), return_type));
                 });
             } else {
                 bc.write_instr::<InstrReturnConst>(span, Value::new_none());

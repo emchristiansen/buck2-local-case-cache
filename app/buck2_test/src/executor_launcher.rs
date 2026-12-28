@@ -28,6 +28,7 @@ use buck2_hash::BuckMutMap;
 use buck2_test_api::grpc::TestExecutorClient;
 use buck2_test_api::grpc::spawn_orchestrator_server;
 use buck2_test_api::protocol::TestExecutor;
+use buck2_util::process::async_background_command;
 use dupe::Dupe;
 use futures::future::BoxFuture;
 use futures::future::Future;
@@ -36,6 +37,7 @@ use futures::future::try_join3;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::process::Child;
+use tokio::process::Command;
 
 use crate::downward_api::BuckTestDownwardApi;
 use crate::orchestrator::BuckTestOrchestrator;
@@ -162,8 +164,33 @@ pub trait ExecutorLauncher: Send + Sync {
     async fn launch(&self, tpx_args: Vec<String>) -> buck2_error::Result<ExecutorLaunch>;
 }
 
+/// A test executor to run out of process.
+pub(crate) struct ExecutorProgram {
+    /// Where the executor is, or was when it was resolved. Names it to itself and in messages.
+    pub(crate) path: PathBuf,
+    /// The program to exec to run it.
+    pub(crate) program: PathBuf,
+}
+
+impl ExecutorProgram {
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self {
+            program: path.clone(),
+            path,
+        }
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets `argv[0]`"))]
+        let mut command = async_background_command(&self.program);
+        #[cfg(unix)]
+        command.arg0(&self.path);
+        command
+    }
+}
+
 pub struct OutOfProcessTestExecutor {
-    pub executable: PathBuf,
+    pub(crate) executable: ExecutorProgram,
     pub args: Vec<String>,
     pub dispatcher: EventDispatcher,
 }
@@ -171,20 +198,15 @@ pub struct OutOfProcessTestExecutor {
 #[async_trait]
 impl ExecutorLauncher for OutOfProcessTestExecutor {
     async fn launch(&self, tpx_args: Vec<String>) -> buck2_error::Result<ExecutorLaunch> {
-        // Declare outside of `cfg(unix)` so `buck2 help-env` would include it on Windows
-        // even if it is no-op on Windows.
-        let use_tcp = buck2_env!("BUCK2_TEST_TPX_USE_TCP", bool)?;
+        // Register it for `buck2 help-env --self-testing` even on Windows, which always uses TCP.
+        let use_tcp = buck2_env!("BUCK2_TEST_TPX_USE_TCP", bool, applicability = testing)?;
 
         if !use_tcp {
             #[cfg(unix)]
             {
                 return spawn_orchestrator(
-                    crate::unix::executor::spawn(
-                        self.executable.as_ref(),
-                        self.args.clone(),
-                        tpx_args,
-                    )
-                    .await?,
+                    crate::unix::executor::spawn(&self.executable, self.args.clone(), tpx_args)
+                        .await?,
                     self.dispatcher.dupe(),
                 )
                 .await;
@@ -192,8 +214,7 @@ impl ExecutorLauncher for OutOfProcessTestExecutor {
         }
 
         spawn_orchestrator(
-            crate::tcp::executor::spawn(self.executable.as_ref(), self.args.clone(), tpx_args)
-                .await?,
+            crate::tcp::executor::spawn(&self.executable, self.args.clone(), tpx_args).await?,
             self.dispatcher.dupe(),
         )
         .await

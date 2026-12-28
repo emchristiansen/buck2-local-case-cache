@@ -23,8 +23,11 @@
 mod imp {
     use std::env;
     use std::ffi::CString;
+    use std::io;
     use std::io::BufWriter;
     use std::io::IntoInnerError;
+    use std::io::Write;
+    use std::marker::PhantomData;
     use std::path::Path;
 
     use allocator_stats::MALLOC_CONF_ENV;
@@ -63,7 +66,7 @@ mod imp {
 
         let path = CString::new(filename)
             .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Input))?;
-        eprintln!("dumping heap to: {filename:?}");
+        let _ignored = writeln!(io::stderr().lock(), "dumping heap to: {filename:?}");
         allocator_stats::mallctl_write(c"prof.dump", path.as_c_str())
             .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Mallctl))?;
         Ok(())
@@ -107,7 +110,10 @@ mod imp {
             ));
         }
 
-        eprintln!("dumping recent allocations to: {filename:?}");
+        let _ignored = writeln!(
+            io::stderr().lock(),
+            "dumping recent allocations to: {filename:?}"
+        );
         // Dump into a temporary file next to the destination and only move it into place once it
         // is complete, so that a failed dump never leaves a truncated file at `filename`.
         // A bare filename's parent is `Some("")`, which `NamedTempFile::new_in` rejects.
@@ -159,6 +165,37 @@ mod imp {
         memory::is_using_jemalloc()
     }
 
+    /// While this lives, jemalloc serves the calling thread from its arena rather than through
+    /// the thread's cache, which it flushes first. For a thread that moves allocations by
+    /// copying each and freeing the original: a freed region that stays in the thread's cache
+    /// is still allocated as far as its arena knows, and keeps the arena from returning the
+    /// memory around it, which is what the move was for.
+    pub struct ThreadCacheDisabled {
+        restore: bool,
+        /// The thread that made it is the one it restores.
+        _thread: PhantomData<*const ()>,
+    }
+
+    impl ThreadCacheDisabled {
+        pub fn enter() -> Self {
+            let restore = memory::is_using_jemalloc()
+                && allocator_stats::mallctl_read::<bool>(c"thread.tcache.enabled").unwrap_or(false)
+                && memory::mallctl_write("thread.tcache.enabled", false).is_ok();
+            Self {
+                restore,
+                _thread: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for ThreadCacheDisabled {
+        fn drop(&mut self) {
+            if self.restore {
+                drop(memory::mallctl_write("thread.tcache.enabled", true));
+            }
+        }
+    }
+
     /// Force jemalloc to return dirty and muzzy pages to the OS immediately.
     pub fn purge_jemalloc() -> buck2_error::Result<()> {
         if !memory::is_using_jemalloc() {
@@ -174,7 +211,8 @@ mod imp {
 /// Cargo builds on Linux (glibc) and macOS use jemalloc through `tikv-jemallocator` as the global
 /// allocator (see `app/buck2/bin/buck2.rs`), so the stats and tuning that need only `mallctl` work
 /// there too. Heap and recent-allocation dumps need jemalloc's profiler, which these builds do not
-/// enable. Musl builds use the system allocator instead (see below).
+/// enable. Musl builds use jemalloc too, but must not use `tikv-jemalloc-ctl` here: see
+/// `app/buck2/bin/buck2.rs`.
 #[cfg(all(
     not(fbcode_build),
     not(buck_build),
@@ -245,6 +283,15 @@ mod imp {
     pub fn purge_jemalloc() -> buck2_error::Result<()> {
         Ok(())
     }
+
+    /// Does nothing here.
+    pub struct ThreadCacheDisabled;
+
+    impl ThreadCacheDisabled {
+        pub fn enter() -> Self {
+            Self
+        }
+    }
 }
 
 #[cfg(all(
@@ -294,8 +341,18 @@ mod imp {
     pub fn purge_jemalloc() -> buck2_error::Result<()> {
         Ok(())
     }
+
+    /// Does nothing here.
+    pub struct ThreadCacheDisabled;
+
+    impl ThreadCacheDisabled {
+        pub fn enter() -> Self {
+            Self
+        }
+    }
 }
 
+pub use imp::ThreadCacheDisabled;
 pub use imp::allocator_stats;
 pub use imp::enable_background_threads;
 pub use imp::has_jemalloc_stats;
@@ -303,3 +360,30 @@ pub use imp::is_using_jemalloc;
 pub use imp::purge_jemalloc;
 pub use imp::write_heap_to_file;
 pub use imp::write_recent_alloc_to_file;
+
+#[cfg(all(test, fbcode_build))]
+mod tests {
+    use crate::memory::ThreadCacheDisabled;
+    use crate::memory::is_using_jemalloc;
+
+    fn thread_cache_enabled() -> bool {
+        allocator_stats::mallctl_read::<bool>(c"thread.tcache.enabled").unwrap()
+    }
+
+    #[test]
+    fn test_the_thread_cache_is_off_until_the_outermost_guard_drops() {
+        if !is_using_jemalloc() {
+            return;
+        }
+        assert!(thread_cache_enabled());
+        let outer = ThreadCacheDisabled::enter();
+        assert!(!thread_cache_enabled());
+        drop(ThreadCacheDisabled::enter());
+        assert!(
+            !thread_cache_enabled(),
+            "a guard entered with the cache already off leaves it off"
+        );
+        drop(outer);
+        assert!(thread_cache_enabled());
+    }
+}

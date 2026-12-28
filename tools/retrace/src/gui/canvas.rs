@@ -20,9 +20,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::Ready;
+use super::colors;
+use super::keys::ViewAct;
 use super::load_full;
+use super::looks;
 use super::widgets;
 use super::widgets::fail_color;
+use crate::activity::Stretch;
 use crate::config;
 use crate::detail;
 use crate::humanize;
@@ -30,10 +34,13 @@ use crate::parse::cull;
 use crate::types::F_CACHE_HIT;
 use crate::types::F_FAILED;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_OWN_WORK;
+use crate::types::F_STEP;
 use crate::types::Trace;
 use crate::types::fmt_us;
 
-fn flash_color() -> egui::Color32 {
+/// Marks what is selected: an action's bar, and a step of the critical path.
+pub fn flash_color() -> egui::Color32 {
     config::ui_color(config::UI_FLASH)
 }
 
@@ -55,6 +62,19 @@ pub fn stage_tail() -> egui::Color32 {
     config::ui_color(config::UI_STAGE_TAIL)
 }
 
+/// The fill of a stretch of a bar for which buck2 held the command back: the colour of the
+/// memory hold among the stages, so that a bar and its stage bar agree.
+fn held_fill() -> egui::Color32 {
+    config::stage_color(detail::STAGE_MEMORY_HOLD_IDX)
+}
+
+/// What the stretches of a bar mean, for the pointer over a bar.
+const BAR_STRETCHES: &str = "Solid: the log says what the command was doing. Hatched, in a \
+     colour of its own: buck2 held the command back because memory was short. Hatched, in a \
+     paler tint of the bar's colour: a run that buck2 stopped and discarded. Hatched, in the \
+     bar's colour: work that was cancelled. Blank: the log does not say what the command was \
+     doing. The detail has how long each took.";
+
 /// Wall belonging to actions that carry no stage counters. Darker than
 /// [`stage_tail`] and always hatched, because it is the one span on a
 /// bar that reports an absence rather than a measurement.
@@ -65,11 +85,80 @@ pub fn unmeasured_color() -> egui::Color32 {
 /// Minimum bar width that gets activity coverage.
 const SEG_MIN_PX: f32 = 8.0;
 
+/// An action's name, to be drawn on its bar once the bars are painted.
+struct BarLabel {
+    pos: egui::Pos2,
+    text: String,
+    /// The row of the timeline that the bar is on.
+    row: usize,
+    /// Where the name is cut: at the start of the next bar of the row that has a name of
+    /// its own, and nowhere where the row has none. A name runs on past the end of its own
+    /// bar, and would otherwise lie over the next name.
+    until: f32,
+}
+
+/// Where the usual ink of a bar's name is hard to read: the stretches of each row of the
+/// timeline that are painted in a colour on which the light ink is read more easily. A name
+/// starts on its own bar and runs on past the bar's end, over whatever comes after it on the
+/// row, so the stretches are kept by row and not by bar.
+#[derive(Default)]
+struct WantLight(HashMap<usize, Vec<egui::Rangef>>);
+
+impl WantLight {
+    /// Notes that `stretch` of row `row` is painted in a colour that wants the light ink.
+    fn painted(&mut self, row: usize, stretch: egui::Rangef) {
+        self.0.entry(row).or_default().push(stretch);
+    }
+
+    /// The runs of a name that lies across `words` of row `row`, each with whether it is to
+    /// be in the light ink. Stretches that meet end to end are one run.
+    fn runs(&self, row: usize, words: egui::Rangef) -> Vec<(egui::Rangef, bool)> {
+        let mut runs: Vec<(egui::Rangef, bool)> = Vec::new();
+        for (run, light) in label_runs(words, self.0.get(&row).map_or(&[], Vec::as_slice)) {
+            match runs.last_mut() {
+                Some((last, as_last)) if *as_last == light && last.max >= run.min => {
+                    last.max = run.max;
+                }
+                _ => runs.push((run, light)),
+            }
+        }
+        runs
+    }
+}
+
+/// Splits `extent`, the words of a bar's label from left to right, into runs by whether a
+/// stretch of the bar's `own` colour lies under them. Each run comes with whether one does.
+fn label_runs(extent: egui::Rangef, own: &[egui::Rangef]) -> Vec<(egui::Rangef, bool)> {
+    let mut own: Vec<egui::Rangef> = own
+        .iter()
+        .map(|range| egui::Rangef::new(range.min.max(extent.min), range.max.min(extent.max)))
+        .filter(|range| range.min < range.max)
+        .collect();
+    own.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let mut runs = Vec::new();
+    let mut at = extent.min;
+    for range in own {
+        if range.max <= at {
+            continue;
+        }
+        let from = range.min.max(at);
+        if from > at {
+            runs.push((egui::Rangef::new(at, from), false));
+        }
+        runs.push((egui::Rangef::new(from, range.max), true));
+        at = range.max;
+    }
+    if at < extent.max {
+        runs.push((egui::Rangef::new(at, extent.max), false));
+    }
+    runs
+}
+
 /// Make room without evicting this frame's visible working set. The interval
 /// budget is a soft cap: visible bars may exceed it, but must not reread each
 /// other's records on every frame. Off-screen entries are evicted first.
 fn make_activity_room(
-    cache: &mut HashMap<usize, Vec<(i64, i64, bool)>>,
+    cache: &mut HashMap<usize, Vec<(i64, i64, Stretch)>>,
     total: &mut usize,
     state: &mut [u8],
     incoming: usize,
@@ -104,6 +193,29 @@ pub fn gutter_fill() -> egui::Color32 {
     config::ui_color(config::UI_GUTTER)
 }
 
+/// The inks of what is written on the gutter. A settings file can make the gutter any color,
+/// so each is the ink the window has for it where that can be read on the gutter, and
+/// otherwise the nearest to it that can.
+struct GutterInks {
+    /// What the gutter numbers, and what the strip beside the overview is.
+    caption: egui::Color32,
+    /// The name of a group of lanes.
+    group: egui::Color32,
+    /// The number of a lane.
+    number: egui::Color32,
+}
+
+impl GutterInks {
+    fn on(gutter: egui::Color32) -> Self {
+        let ink = |color| looks::ink_for(gutter, color);
+        Self {
+            caption: ink(colors::CAPTION),
+            group: ink(colors::GROUP_NAME),
+            number: ink(colors::LANE_NUMBER),
+        }
+    }
+}
+
 /// Width of a scrollbar; the plot stops one of these short of the right
 /// edge, and the horizontal bar is one of these tall.
 pub const SB_W: f32 = 12.0;
@@ -120,12 +232,6 @@ pub const DEFAULT_CANVAS_H: f32 = 800.0;
 pub const ROW_H_MIN: f32 = config::ROW_HEIGHT_MIN;
 pub const ROW_H_MAX: f32 = config::ROW_HEIGHT_MAX;
 
-/// Configured color for a valid `detail::STAGES` index. Execution returns
-/// `None` because it uses the action's own class color.
-pub fn stage_color(i: usize) -> Option<egui::Color32> {
-    config::stage_color(i)
-}
-
 /// Counter allocation in `detail::STAGE_ORDER`, not chronological intervals.
 /// `None` means no usable stage counters; explicitly recorded zero is retained.
 pub fn stages_from_record(v: &serde_json::Value) -> Option<[i64; detail::STAGE_N]> {
@@ -133,20 +239,67 @@ pub fn stages_from_record(v: &serde_json::Value) -> Option<[i64; detail::STAGE_N
     Some(st)
 }
 
+/// What the strip of the actions in flight says of them: `in_flight` is how many were in
+/// each of its buckets, `peak` the most at one time in view, and `overall` the fullest
+/// bucket of the whole command as the strip is scaled to it. A command that ran no action
+/// has neither figure.
+fn in_flight_said(in_flight: &[u32], peak: u32, overall: u32) -> String {
+    if in_flight.iter().all(|&n| n == 0) {
+        return "no action ran".to_owned();
+    }
+    format!(
+        "exact peak {} here, {} max bucket occupancy overall",
+        humanize::count(peak as u64),
+        humanize::count(overall as u64)
+    )
+}
+
+/// What the bar of the row called `name` is labelled. An action's name ends with a path,
+/// and the bar has the last part of it. A test's name ends with its test case, which can
+/// have a `/` of its own, and a step of the command can name a file: the bar has the whole
+/// name.
+fn bar_label(name: &str, flags: u8) -> &str {
+    if flags & F_OWN_WORK != 0 {
+        name
+    } else {
+        name.rsplit('/').next().unwrap_or("")
+    }
+}
+
+/// The stretch of the timeline that the actions take: from the start of the first to the
+/// end of the last. The tests of a command are on the timeline before and after its
+/// actions, and are no part of how many actions were in flight.
+pub fn actions_window(tr: &Trace) -> (i64, i64) {
+    let actions = tr.acts.iter().filter(|a| a.flags & F_NOT_RECIPE == 0);
+    let from = actions.clone().map(|a| a.ts).min();
+    let to = actions.map(|a| a.ts.saturating_add(a.dur)).max();
+    from.zip(to).unwrap_or((0, tr.span))
+}
+
+/// Which of the `n` buckets of [`build_concurrency`] the time `t` is in, where the buckets
+/// are spread over `window`.
+fn concurrency_bucket(t: f64, window: (i64, i64), n: usize) -> Option<usize> {
+    let span = (window.1 - window.0).max(1) as f64;
+    let b = (((t - window.0 as f64) / span) * n as f64) as isize;
+    (0..n as isize).contains(&b).then_some(b as usize)
+}
+
 /// Concurrency profile: how many actions are in flight over time, at a
-/// fixed bucket resolution across the whole trace (viewport-sampled when
+/// fixed bucket resolution across [`actions_window`] (viewport-sampled when
 /// drawn). Difference-array build: O(acts), not O(acts x buckets).
 const CONC_BUCKETS: usize = 8192;
 
 pub fn build_concurrency(tr: &Trace) -> (Vec<u32>, u32) {
-    let span = tr.span.max(1) as f64;
+    let (from, to) = actions_window(tr);
+    let span = (to - from).max(1) as f64;
     let mut diff = vec![0i32; CONC_BUCKETS + 1];
     for a in &tr.acts {
         if a.flags & F_NOT_RECIPE != 0 {
             continue; // bookkeeping rows are not real work
         }
-        let b0 = ((a.ts as f64 / span) * CONC_BUCKETS as f64) as usize;
-        let b1 = ((a.ts.saturating_add(a.dur) as f64 / span) * CONC_BUCKETS as f64).ceil() as usize;
+        let (start, end) = (a.ts - from, a.ts.saturating_add(a.dur) - from);
+        let b0 = ((start as f64 / span) * CONC_BUCKETS as f64) as usize;
+        let b1 = ((end as f64 / span) * CONC_BUCKETS as f64).ceil() as usize;
         // clamp b0 into the last bucket BEFORE deriving b1: a bar
         // sitting exactly at the span end must not push b1 to
         // CONC_BUCKETS + 1, one past the difference array
@@ -206,8 +359,9 @@ pub fn lane_time_map(tr: &Trace, w: usize, h: usize) -> Vec<u8> {
     let mut diff = vec![0i32; (w + 1) * h * nc];
     for a in &tr.acts {
         // bookkeeping rows are excluded from the span, so a trailing one
-        // can sit at or past it — and the overview shows real work
-        if a.flags & F_NOT_RECIPE != 0 {
+        // can sit at or past it — and the overview shows real work, which
+        // the tests of a command and its own steps are
+        if a.is_bookkeeping() {
             continue;
         }
         let c0 = (((a.ts as f64 / span) * w as f64) as usize).min(w - 1);
@@ -251,7 +405,7 @@ pub fn build_minimap(app: &mut Ready, ctx: &egui::Context) {
     const W: usize = 1024;
     const H: usize = 128;
     let map = lane_time_map(&app.tr, W, H);
-    let bg = egui::Color32::from_rgb(0xea, 0xe8, 0xe5);
+    let bg = colors::INSET;
     let mut px = vec![bg; W * H];
     for c in 0..W {
         for row in 0..H {
@@ -355,7 +509,7 @@ fn reset_view(app: &mut Ready) {
     app.row_h = config::get()
         .appearance
         .row_height
-        .unwrap_or(11.0)
+        .unwrap_or(config::BUILTIN_ROW_HEIGHT)
         .clamp(ROW_H_MIN, ROW_H_MAX);
     app.scroll = 0.0;
     app.clamp_view(size.x, size.y);
@@ -514,15 +668,36 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
                 egui::Align2::LEFT_CENTER,
                 "overview\nright-click",
                 egui::FontId::proportional(9.0),
-                egui::Color32::from_gray(0x60),
+                GutterInks::on(gutter_fill()).caption,
             );
             painter.image(
                 tex,
                 rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                colors::NO_TINT,
             );
             let span = app.tr.span.max(1) as f64;
+            // The two numbers the strip cannot show by shape are written in its corner, over
+            // the picture of the build, which can be any color there. They get the ground
+            // that their ink is for, under the veil as the picture is.
+            let lanes_say = painter.layout_no_wrap(
+                format!(
+                    "{} \u{d7} {} lanes",
+                    fmt_us(span),
+                    humanize::count(app.tr.lanes.len() as u64)
+                ),
+                egui::FontId::proportional(9.0),
+                colors::RULER_INK,
+            );
+            let lanes_at = egui::Align2::RIGHT_BOTTOM.anchor_size(
+                egui::pos2(rect.right() - 3.0, panel.bottom() - 1.0),
+                lanes_say.size(),
+            );
+            painter.rect_filled(
+                lanes_at.expand2(egui::vec2(2.0, 0.0)),
+                0.0,
+                colors::INSET,
+            );
             let (t0, t1) = view_window(app);
             let x0 = rect.left() + (t0 / span).clamp(0.0, 1.0) as f32 * rect.width();
             let x1 =
@@ -537,7 +712,7 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
             // rather than the thing that is outlined. The veil is on time
             // only — the lanes off screen are still worth reading, and
             // that is the whole point of showing them.
-            let veil = egui::Color32::from_rgba_unmultiplied(0xf6, 0xf5, 0xf3, 0x90);
+            let veil = colors::veil();
             for side in [
                 egui::Rect::from_min_max(rect.left_top(), egui::pos2(x0, rect.bottom())),
                 egui::Rect::from_min_max(egui::pos2(x1, rect.top()), rect.right_bottom()),
@@ -549,23 +724,12 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
             painter.rect_stroke(
                 egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
                 0.0,
-                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0xe8, 0x3e, 0x8e)),
+                egui::Stroke::new(1.5_f32, colors::IN_VIEW),
                 egui::StrokeKind::Outside,
             );
-            // The two numbers the strip cannot show by shape: how much
-            // wall the whole width stands for, and how many lanes the
-            // whole height does.
-            painter.text(
-                egui::pos2(rect.right() - 3.0, panel.bottom() - 1.0),
-                egui::Align2::RIGHT_BOTTOM,
-                format!(
-                    "{} \u{d7} {} lanes",
-                    fmt_us(span),
-                    humanize::count(app.tr.lanes.len() as u64)
-                ),
-                egui::FontId::proportional(9.0),
-                egui::Color32::from_gray(0x50),
-            );
+            // how much wall the whole width stands for, and how many lanes the whole height
+            // does
+            painter.galley(lanes_at.min, lanes_say, colors::RULER_INK);
             // Clicking anywhere on the strip centres the view on that
             // point of the build — in both axes, since the strip has both.
             let resp = ui.allocate_rect(panel, egui::Sense::click_and_drag());
@@ -600,7 +764,7 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
 pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
     let ctx = &root.ctx().clone();
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(0xf2, 0xf1, 0xef)))
+        .frame(egui::Frame::NONE.fill(colors::PLOT))
         .show(root, |ui| {
             let full = ui.available_rect_before_wrap();
             let sb = SB_W;
@@ -613,6 +777,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let plot_left = full.left() + gutter;
             app.canvas_x0 = plot_left;
             app.canvas_w = width;
+            app.canvas_y0 = full.top() + head_h;
             app.canvas_h = view_h;
             if width == 0.0 || view_h == 0.0 {
                 return;
@@ -674,6 +839,8 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             );
             let mut jump = 0isize;
             let mut back = false;
+            // what the View menu asked for since the last frame, and then what the keys ask
+            let mut acts = std::mem::take(&mut app.view_acts);
             let typing = ctx.egui_wants_keyboard_input() && ctx.memory(|m| m.focused().is_some());
             ui.input(|i| {
                 // Every timeline binding is a bare character, and the Find
@@ -683,37 +850,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 if typing {
                     return;
                 }
-                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                    app.zoom_at(1.6, width / 2.0);
-                }
-                if i.key_pressed(egui::Key::Minus) {
-                    app.zoom_at(1.0 / 1.6, width / 2.0);
-                }
-                // the vertical pair: `+`/`-` stretch time, `]`/`[`
-                // stretch the lanes. Anchored at the middle of the lane
-                // area so the rows under the eye stay put.
-                if i.key_pressed(egui::Key::CloseBracket) {
-                    app.zoom_rows_at(1.3, view_h / 2.0);
-                }
-                if i.key_pressed(egui::Key::OpenBracket) {
-                    app.zoom_rows_at(1.0 / 1.3, view_h / 2.0);
-                }
-                if i.key_pressed(egui::Key::F) {
-                    app.t_left = 0.0;
-                    app.upp = app.tr.span as f64 / f64::from(width.max(100.0));
-                }
-                // ⇧F fits vertically too: the row height that puts every
-                // lane on screen at once, floored so the bars stay
-                // visible on a 57k-lane trace rather than collapsing to
-                // nothing.
-                if i.key_pressed(egui::Key::F) && i.modifiers.shift {
-                    app.scroll = 0.0;
-                    app.row_h =
-                        (view_h / app.tr.lanes.len().max(1) as f32).clamp(ROW_H_MIN, ROW_H_MAX);
-                }
-                if i.key_pressed(egui::Key::C) && app.cp_set.is_some() {
-                    app.cp_on = !app.cp_on;
-                }
+                acts.extend(ViewAct::pressed(i));
                 // `key_pressed` ignores modifiers, so without the carve-out
                 // the ⇧Esc that closes every popup would also drop the
                 // selection the popups were opened from.
@@ -724,12 +861,6 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 }
                 if i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::Slash) {
                     app.panels.help = true;
-                }
-                if i.key_pressed(egui::Key::N) {
-                    jump = if i.modifiers.shift { -1 } else { 1 };
-                }
-                if i.key_pressed(egui::Key::Backspace) {
-                    back = true;
                 }
                 if i.key_pressed(egui::Key::ArrowLeft) {
                     app.t_left -= app.upp * width as f64 / 3.0;
@@ -744,6 +875,39 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     app.scroll += app.row_h * 6.0;
                 }
             });
+            for act in acts {
+                match act {
+                    ViewAct::ZoomIn => app.zoom_at(1.6, width / 2.0),
+                    ViewAct::ZoomOut => app.zoom_at(1.0 / 1.6, width / 2.0),
+                    // the vertical pair: `+`/`-` stretch time, `]`/`[` stretch the lanes.
+                    // Anchored at the middle of the lane area so the rows under the eye stay
+                    // put.
+                    ViewAct::TallerRows => app.zoom_rows_at(1.3, view_h / 2.0),
+                    ViewAct::ShorterRows => app.zoom_rows_at(1.0 / 1.3, view_h / 2.0),
+                    ViewAct::FitTime | ViewAct::FitAll => {
+                        app.t_left = 0.0;
+                        app.upp = app.tr.span as f64 / f64::from(width.max(100.0));
+                        // fits vertically too: the row height that puts every lane on screen
+                        // at once, floored so the bars stay visible on a 57k-lane trace rather
+                        // than collapsing to nothing
+                        if act == ViewAct::FitAll {
+                            app.scroll = 0.0;
+                            app.row_h = (view_h / app.tr.lanes.len().max(1) as f32)
+                                .clamp(ROW_H_MIN, ROW_H_MAX);
+                        }
+                    }
+                    ViewAct::OutlineCriticalPath => {
+                        if app.cp_set.is_some() {
+                            app.cp_on = !app.cp_on;
+                        }
+                    }
+                    ViewAct::NextMatch => jump = 1,
+                    ViewAct::PreviousMatch => jump = -1,
+                    ViewAct::Back => back = true,
+                    // the window closes its popups itself
+                    ViewAct::CloseEveryPopup => {}
+                }
+            }
             if jump != 0 {
                 app.jump_match(jump, width, view_h);
             }
@@ -759,7 +923,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::vec2(width, ruler_h),
                 ),
                 0.0,
-                egui::Color32::from_rgb(0xe4, 0xe2, 0xdf),
+                colors::RULER,
             );
             let raw = app.upp * 120.0;
             let mag = 10f64.powf(raw.log10().floor());
@@ -769,7 +933,9 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 .find(|s| *s >= raw)
                 .unwrap_or(mag * 10.0);
             let first_tick = (app.t_left / step).floor() * step;
-            let n_ticks = ((app.upp * f64::from(width) / step).ceil() as usize).saturating_add(2).min(4096);
+            let n_ticks = ((app.upp * f64::from(width) / step).ceil() as usize)
+                .saturating_add(2)
+                .min(4096);
             for tick in 0..n_ticks {
                 let t = first_tick + tick as f64 * step;
                 let x = plot_left + ((t - app.t_left) / app.upp) as f32;
@@ -777,14 +943,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     painter.vline(
                         x,
                         egui::Rangef::new(rect.top(), rect.bottom()),
-                        egui::Stroke::new(0.5_f32, egui::Color32::from_gray(0xd8)),
+                        egui::Stroke::new(0.5_f32, colors::RULER_LINE),
                     );
                     painter.text(
                         egui::pos2(x + 3.0, rect.top() + 3.0),
                         egui::Align2::LEFT_TOP,
                         fmt_us(t),
                         egui::FontId::proportional(10.0),
-                        egui::Color32::from_gray(0x50),
+                        colors::RULER_INK,
                     );
                 }
             }
@@ -796,19 +962,19 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(plot_left, top),
                     egui::pos2(rect.right(), top + conc_h),
                 );
-                painter.rect_filled(strip, 0.0, egui::Color32::from_rgb(0xea, 0xe8, 0xe5));
-                let span = app.tr.span.max(1) as f64;
+                painter.rect_filled(strip, 0.0, colors::INSET);
                 let n = app.conc.len();
                 let step_px = 2.0f32;
                 let cols = (width / step_px).ceil() as usize;
                 let mut peak = 0u32;
                 for c in 0..cols {
                     let t = app.t_left + app.upp * (c as f32 * step_px) as f64;
-                    let b = ((t / span) * n as f64) as isize;
-                    if b < 0 || b >= n as isize {
-                        continue;
-                    }
-                    let v = app.conc[b as usize];
+                    let v = match concurrency_bucket(t, app.conc_window, n) {
+                        Some(b) => app.conc[b],
+                        // none is in flight before the first action or after the last
+                        None if (0.0..app.tr.span as f64).contains(&t) => 0,
+                        None => continue,
+                    };
                     peak = peak.max(v);
                     let h = (v as f32 / app.conc_max as f32) * (conc_h - 4.0);
                     let x = plot_left + c as f32 * step_px;
@@ -818,7 +984,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             egui::pos2(x + step_px - 0.4, strip.bottom() - 1.0),
                         ),
                         0.0,
-                        egui::Color32::from_rgb(0x7a, 0x9c, 0xc4),
+                        colors::IN_FLIGHT,
                     );
                 }
                 // The lane range belongs on this line because it is the
@@ -832,15 +998,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(plot_left + 4.0, strip.top() + 1.0),
                     egui::Align2::LEFT_TOP,
                     format!(
-                        "in flight — exact peak {} here, {} max bucket occupancy overall   ·   lanes {}–{} of {}",
-                        humanize::count(peak as u64),
-                        humanize::count(app.conc_max as u64),
+                        "in flight — {}   ·   lanes {}–{} of {}",
+                        in_flight_said(&app.conc, peak, app.conc_max),
                         l0,
                         l1.saturating_sub(1),
                         humanize::count(n_lanes as u64),
                     ),
                     egui::FontId::proportional(9.0),
-                    egui::Color32::from_gray(0x60),
+                    colors::CAPTION,
                 );
             }
 
@@ -865,9 +1030,17 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let anc_set = app.anc_set.as_ref();
             let row_h = app.row_h;
             let label_font_size = action_label_font_size(row_h);
-            let mut labels: Vec<(egui::Pos2, String)> = Vec::new();
-            // idx, x0, x1, y, base color (the exec segment's own color)
-            let mut wide: Vec<(usize, f32, f32, f32, egui::Color32)> = Vec::new();
+            let mut labels: Vec<BarLabel> = Vec::new();
+            let mut want_light = WantLight::default();
+            // which colour of a bar wants the light ink: worked out once, not for every bar
+            let light_class: [bool; config::CLASS_N] =
+                std::array::from_fn(|class| !config::is_light(config::class_color(class)));
+            let light_failed = !config::is_light(fail_color());
+            let held = held_fill();
+            let held_wants_light = !config::is_light(held);
+            // idx, x0, x1, y, base color (the exec segment's own color), row, and whether
+            // that colour wants the light ink
+            let mut wide: Vec<(usize, f32, f32, f32, egui::Color32, usize, bool)> = Vec::new();
             let acts = &app.tr.acts;
             let names = &app.tr.names;
             let (painted, _merged) = cull(
@@ -886,13 +1059,17 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     }
                     let dimmed = matches.map(|m| !m[idx]).unwrap_or(false);
                     if dimmed {
-                        c = c.gamma_multiply(0.22);
+                        c = colors::left_out(c);
                     }
                     let r = egui::Rect::from_min_max(
                         egui::pos2(plot_left + x0, y),
                         egui::pos2(plot_left + x1.max(x0 + 0.8), y + row_h - 1.5),
                     );
-                    let seg_ok = !dimmed && a.dur as f64 / app.upp >= f64::from(SEG_MIN_PX);
+                    // a step of the command itself has no stages to draw in it: all of its
+                    // bar is what the log recorded, in its own colour from end to end
+                    let seg_ok = !dimmed
+                        && a.flags & F_STEP == 0
+                        && a.dur as f64 / app.upp >= f64::from(SEG_MIN_PX);
                     plot_painter.rect_filled(r, 1.0, if seg_ok { stage_tail() } else { c });
                     if a.flags & F_CACHE_HIT != 0 && !dimmed && !seg_ok && x1 - x0 > 3.0 {
                         plot_painter.rect_filled(
@@ -901,7 +1078,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                 egui::pos2(r.right(), r.top() + 2.0),
                             ),
                             0.0,
-                            egui::Color32::from_white_alpha(160),
+                            colors::cache_hit_sheen(),
                         );
                     }
                     if a.flags & F_CACHE_HIT != 0 && x1 - x0 > 2.0 {
@@ -935,7 +1112,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     if selected == Some(idx) {
                         // tint the WHOLE extent: pale leading stage
                         // segments otherwise read as background
-                        plot_painter.rect_filled(r, 1.0, flash_color().gamma_multiply(0.15));
+                        plot_painter.rect_filled(r, 1.0, colors::selected_tint(flash_color()));
                         plot_painter.rect_stroke(
                             r.expand(1.5),
                             1.0,
@@ -954,18 +1131,31 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             egui::StrokeKind::Inside,
                         );
                     }
+                    // A dimmed bar is all but see-through: what is under a name there is the
+                    // plot's own background.
+                    let light = !dimmed
+                        && if a.flags & F_FAILED != 0 {
+                            light_failed
+                        } else {
+                            light_class[(a.color as usize).min(config::CLASS_N - 1)]
+                        };
                     if seg_ok {
-                        wide.push((idx, plot_left + x0, plot_left + x1, y, c));
+                        wide.push((idx, plot_left + x0, plot_left + x1, y, c, row, light));
+                    } else if light {
+                        // a bar with no stages drawn in it is its own colour from end to end
+                        want_light.painted(row, r.x_range());
                     }
                     if x1 - x0 > 48.0 && label_font_size.is_some() {
-                        labels.push((
-                            egui::pos2(r.left() + 3.0, r.center().y),
-                            names[a.name as usize]
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or("")
-                                .to_owned(),
-                        ));
+                        // the bars of a row are painted from left to right
+                        if let Some(before) = labels.last_mut().filter(|before| before.row == row) {
+                            before.until = r.left();
+                        }
+                        labels.push(BarLabel {
+                            pos: egui::pos2(r.left() + 3.0, r.center().y),
+                            text: bar_label(&names[a.name as usize], a.flags).to_owned(),
+                            row,
+                            until: f32::INFINITY,
+                        });
                     }
                 },
             );
@@ -976,16 +1166,18 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 let since = std::time::Instant::now();
                 let mut need_repaint = false;
                 let on_screen: HashSet<_> = wide.iter().map(|&(idx, ..)| idx).collect();
-                for &(idx, _x0, _x1, y, base) in &wide {
-                    if app.activity_state[idx] == 0 && budget > 0 && since.elapsed() < std::time::Duration::from_millis(2) {
+                for &(idx, _x0, _x1, y, base, row, light) in &wide {
+                    if app.activity_state[idx] == 0
+                        && budget > 0
+                        && since.elapsed() < std::time::Duration::from_millis(2)
+                    {
                         budget -= 1;
                         let a = app.tr.acts[idx];
-                        let spans = load_full(&app.tr, a.off, a.len).map(|record| {
-                            let activity = crate::activity::Activity::from_record(&record);
-                            activity.covered.iter().map(|i| (i.start_us, i.end_us, false))
-                                .chain(activity.spans.iter().filter(|s| s.cancelled).map(|s| (s.start_us, s.end_us, true)))
-                                .collect::<Vec<_>>()
-                        }).unwrap_or_default();
+                        let spans = load_full(&app.tr, a.off, a.len)
+                            .map(|record| {
+                                crate::activity::Activity::from_record(&record).stretches()
+                            })
+                            .unwrap_or_default();
                         app.activity_state[idx] = if spans.is_empty() { 1 } else { 2 };
                         if !spans.is_empty() {
                             const MAX_CACHED_INTERVALS: usize = 65_536;
@@ -1004,27 +1196,83 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         need_repaint = true;
                         continue;
                     }
-                    let Some(spans) = app.activity_cache.get(&idx) else { continue };
+                    let Some(spans) = app.activity_cache.get(&idx) else {
+                        continue;
+                    };
                     let action_start = app.tr.acts[idx].ts as f64;
-                    for &(start, end, canceled) in spans {
-                        let Some((x0, x1)) = interval_pixels(action_start + start as f64, action_start + end as f64, app.t_left, app.upp, width) else { continue };
-                        let rect = egui::Rect::from_min_max(egui::pos2(plot_left + x0, y + 1.0), egui::pos2(plot_left + x1, y + row_h - 2.5));
-                        if canceled { widgets::hatch(&plot_painter, rect); }
-                        else { plot_painter.rect_filled(rect, 0.0, base); }
+                    for &(start, end, stretch) in spans {
+                        let Some((x0, x1)) = interval_pixels(
+                            action_start + start as f64,
+                            action_start + end as f64,
+                            app.t_left,
+                            app.upp,
+                            width,
+                        ) else {
+                            continue;
+                        };
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(plot_left + x0, y + 1.0),
+                            egui::pos2(plot_left + x1, y + row_h - 2.5),
+                        );
+                        match stretch {
+                            Stretch::Worked => {
+                                plot_painter.rect_filled(rect, 0.0, base);
+                                if light {
+                                    want_light.painted(row, rect.x_range());
+                                }
+                            }
+                            // A state that was cancelled is among what was going on, so the
+                            // bar's own colour is under its hatching. Where a discarded run or
+                            // a hold has the stretch, that is painted over it.
+                            Stretch::Lost => widgets::hatch(&plot_painter, rect, base),
+                            Stretch::Discarded => {
+                                let tint = colors::discarded_run(base, stage_tail());
+                                plot_painter.rect_filled(rect, 0.0, tint);
+                                widgets::hatch(&plot_painter, rect, tint);
+                            }
+                            Stretch::Held => {
+                                plot_painter.rect_filled(rect, 0.0, held);
+                                widgets::hatch(&plot_painter, rect, held);
+                                if held_wants_light {
+                                    want_light.painted(row, rect.x_range());
+                                }
+                            }
+                        }
                     }
                 }
                 if need_repaint {
                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 }
             }
-            for (pos, text) in labels {
-                plot_painter.text(
-                    pos,
-                    egui::Align2::LEFT_CENTER,
-                    text,
-                    egui::FontId::proportional(label_font_size.expect("labels require readable row height")),
-                    egui::Color32::from_gray(0x28),
+            for label in labels {
+                let font = egui::FontId::proportional(
+                    label_font_size.expect("labels require readable row height"),
                 );
+                // The words lie over stretches of a bar's colour on which the usual ink is hard
+                // to read, and over the paler stretches between them. Each run of the words is
+                // drawn in the ink that suits what is under it.
+                let galley =
+                    plot_painter.layout_no_wrap(label.text, font, egui::Color32::PLACEHOLDER);
+                let at = egui::Align2::LEFT_CENTER.anchor_size(label.pos, galley.size());
+                let words = egui::Rangef::new(at.left(), at.right().min(label.until));
+                let runs = want_light.runs(label.row, words);
+                if words.max == at.right() && runs.iter().all(|(_, light)| !light) {
+                    plot_painter.galley(at.min, galley, colors::BAR_NAME);
+                    continue;
+                }
+                for (run, light) in runs {
+                    plot_painter
+                        .with_clip_rect(egui::Rect::from_x_y_ranges(run, at.y_range()))
+                        .galley(
+                            at.min,
+                            galley.clone(),
+                            if light {
+                                colors::BAR_NAME_LIGHT
+                            } else {
+                                colors::BAR_NAME
+                            },
+                        );
+                }
             }
             app.painted = painted;
 
@@ -1035,10 +1283,11 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(plot_left, rect.bottom()),
                 );
                 plot_painter.rect_filled(g, 0.0, gutter_fill());
+                let inks = GutterInks::on(gutter_fill());
                 painter.vline(
                     plot_left,
                     egui::Rangef::new(rect.top(), rect.bottom()),
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xc8)),
+                    egui::Stroke::new(1.0_f32, colors::GUTTER_EDGE),
                 );
                 let label_every = if app.row_h >= 11.0 { 1 } else { 4 };
                 for row in 0..rows {
@@ -1062,14 +1311,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             plot_painter.hline(
                                 egui::Rangef::new(rect.left(), rect.right()),
                                 y,
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xcc)),
+                                egui::Stroke::new(1.0_f32, colors::GROUP_LINE),
                             );
                             plot_painter.text(
                                 num_pos,
                                 egui::Align2::RIGHT_CENTER,
                                 &b.gutter,
                                 num_font,
-                                egui::Color32::from_gray(0x38),
+                                inks.group,
                             );
                         }
                         None => {
@@ -1081,17 +1330,19 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                 egui::Align2::RIGHT_CENTER,
                                 format!("{li}"),
                                 num_font,
-                                egui::Color32::from_gray(0x78),
+                                inks.number,
                             );
                         }
                     }
                 }
+                // The corner above the gutter is not the gutter: it is the timeline's own
+                // ground, which no settings file changes, so this caption has the usual ink.
                 painter.text(
                     egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
                     egui::Align2::LEFT_TOP,
                     "lane (packed)",
                     egui::FontId::proportional(9.0),
-                    egui::Color32::from_gray(0x60),
+                    colors::CAPTION,
                 );
             }
 
@@ -1101,7 +1352,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             painter.hline(
                 egui::Rangef::new(rect.left(), rect.right()),
                 plot_top,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xc4)),
+                egui::Stroke::new(1.0_f32, colors::HEAD_LINE),
             );
 
             // scroll bars
@@ -1110,7 +1361,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 egui::pos2(full.right() - sb, full.top() + head_h),
                 egui::pos2(full.right(), full.bottom() - sb),
             );
-            painter.rect_filled(vtrack, 0.0, egui::Color32::from_gray(0xe0));
+            painter.rect_filled(vtrack, 0.0, colors::SCROLL_TRACK);
             let (vpos, vfrac) = thumb(
                 f64::from(app.scroll),
                 f64::from(view_h),
@@ -1133,7 +1384,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     app.scroll = f * total_h;
                 }
             }
-            painter.rect_filled(vthumb, 3.0, egui::Color32::from_gray(0xa8));
+            painter.rect_filled(vthumb, 3.0, colors::SCROLL_THUMB);
 
             let total_w_us = app.tr.span as f64;
             // Same rule as the minimap: `hpos`/`hfrac` are fractions of
@@ -1144,7 +1395,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 egui::pos2(plot_left, full.bottom() - sb),
                 egui::pos2(rect.right(), full.bottom()),
             );
-            painter.rect_filled(htrack, 0.0, egui::Color32::from_gray(0xe0));
+            painter.rect_filled(htrack, 0.0, colors::SCROLL_TRACK);
             let view_us = app.upp * width as f64;
             let (hpos, hfrac) = thumb(app.t_left, view_us, total_w_us, 0.005, -0.5);
             let hthumb = egui::Rect::from_min_max(
@@ -1167,7 +1418,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     app.t_left = f as f64 * total_w_us;
                 }
             }
-            painter.rect_filled(hthumb, 3.0, egui::Color32::from_gray(0xa8));
+            painter.rect_filled(hthumb, 3.0, colors::SCROLL_THUMB);
 
             // hover / click
             if let Some(p) = pointer {
@@ -1178,7 +1429,10 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         let l = &app.tr.lanes[li];
                         let slice = &app.tr.acts[l.start as usize..l.end as usize];
                         let hi = slice.partition_point(|a| a.ts as f64 <= t_at);
-                        let hit = slice[..hi].last().filter(|a| a.ts.saturating_add(a.dur) as f64 >= t_at).map(|a| (hi - 1, a));
+                        let hit = slice[..hi]
+                            .last()
+                            .filter(|a| a.ts.saturating_add(a.dur) as f64 >= t_at)
+                            .map(|a| (hi - 1, a));
                         if let Some((k, a)) = hit {
                             egui::Tooltip::always_open(
                                 ctx.clone(),
@@ -1201,7 +1455,10 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                     ))
                                     .size(11.0),
                                 );
-                                ui.weak("Fill shows positioned activity coverage; blank portions have no positioned observation. Stage totals are available in details, not placed on this clock.");
+                                // a step of the command itself has neither activity nor stages
+                                if a.flags & F_STEP == 0 {
+                                    ui.weak(BAR_STRETCHES);
+                                }
                             });
                             let hit_idx = l.start as usize + k;
                             if resp.clicked() {
@@ -1297,11 +1554,133 @@ mod tests {
     }
 
     use super::*;
+    use crate::gui::tests::one_bar_app;
     use crate::parse;
+
+    /// A name runs on past the end of its bar. What it is to be read on is kept by row, so
+    /// that the part of it over a later bar of the row is in the ink for that bar.
+    #[test]
+    fn a_name_is_light_over_any_bar_of_its_row_that_wants_the_light_ink() {
+        let r = egui::Rangef::new;
+        let blue = egui::Color32::from_rgb(0x00, 0x72, 0xb2);
+        let pale = egui::Color32::from_rgb(0xcc, 0x79, 0xa7);
+        assert!(!config::is_light(blue));
+        assert!(config::is_light(pale));
+        assert!(config::is_light(colors::PLOT));
+        let mut want_light = WantLight::default();
+        // row 3: a pale bar from 100 to 160, which is not noted, and then two blue bars end
+        // to end
+        want_light.painted(3, r(160.0, 200.0));
+        want_light.painted(3, r(200.0, 240.0));
+        assert_eq!(
+            want_light.runs(3, r(103.0, 300.0)),
+            [
+                (r(103.0, 160.0), false),
+                (r(160.0, 240.0), true),
+                (r(240.0, 300.0), false),
+            ],
+            "the name of the pale bar is light over the blue bars after it, in one run"
+        );
+        assert_eq!(
+            want_light.runs(4, r(103.0, 300.0)),
+            [(r(103.0, 300.0), false)],
+            "another row has nothing that wants the light ink"
+        );
+    }
+
+    /// A settings file can make the gutter any colour. What is written on it is read there.
+    #[test]
+    fn what_is_written_on_the_gutter_is_read_on_a_gutter_of_any_colour() {
+        let [red, green, blue] = config::UI_COLORS[config::UI_GUTTER].1;
+        let built_in = GutterInks::on(egui::Color32::from_rgb(red, green, blue));
+        assert_eq!(
+            [built_in.caption, built_in.group, built_in.number],
+            [colors::CAPTION, colors::GROUP_NAME, colors::LANE_NUMBER],
+            "on the built-in gutter each ink is the one the window has for it"
+        );
+        for gutter in [
+            egui::Color32::from_gray(0x30),
+            egui::Color32::from_gray(0x80),
+            egui::Color32::BLACK,
+            egui::Color32::WHITE,
+            egui::Color32::from_rgb(0xcc, 0x33, 0x33),
+        ] {
+            let inks = GutterInks::on(gutter);
+            for (ink, what) in [
+                (inks.caption, "a caption"),
+                (inks.group, "the name of a group"),
+                (inks.number, "the number of a lane"),
+            ] {
+                let contrast = config::contrast(ink, gutter);
+                assert!(
+                    contrast >= looks::READABLE,
+                    "{what} on a gutter of {gutter:?} is {ink:?}, at {contrast:.2}"
+                );
+            }
+        }
+        // the window's own ink for a caption is the very colour of a gutter that dark
+        assert_eq!(colors::CAPTION, egui::Color32::from_gray(0x30));
+    }
+
+    #[test]
+    fn a_label_is_split_where_the_bars_own_colour_starts_and_ends() {
+        let r = egui::Rangef::new;
+        assert_eq!(label_runs(r(10.0, 100.0), &[]), [(r(10.0, 100.0), false)]);
+        assert_eq!(
+            label_runs(
+                r(10.0, 100.0),
+                &[r(50.0, 70.0), r(0.0, 30.0), r(200.0, 300.0)]
+            ),
+            [
+                (r(10.0, 30.0), true),
+                (r(30.0, 50.0), false),
+                (r(50.0, 70.0), true),
+                (r(70.0, 100.0), false),
+            ],
+            "stretches are taken from left to right, and only where the words are"
+        );
+        assert_eq!(
+            label_runs(r(10.0, 100.0), &[r(20.0, 60.0), r(40.0, 80.0)]),
+            [
+                (r(10.0, 20.0), false),
+                (r(20.0, 60.0), true),
+                (r(60.0, 80.0), true),
+                (r(80.0, 100.0), false),
+            ],
+            "stretches that overlap leave no run counted twice"
+        );
+        assert_eq!(
+            label_runs(r(10.0, 100.0), &[r(0.0, 500.0)]),
+            [(r(10.0, 100.0), true)]
+        );
+    }
+
+    #[test]
+    fn a_bars_label_is_readable_on_every_class_colour() {
+        for (scheme, palette) in [
+            ("default", config::Palette::builtin()),
+            (
+                "color-vision-deficiency",
+                config::Palette::color_vision_deficiency(),
+            ),
+        ] {
+            for (class, [r, g, b]) in palette.class.into_iter().enumerate() {
+                let colour = egui::Color32::from_rgb(r, g, b);
+                let ink = config::readable_on(colour, colors::BAR_NAME, colors::BAR_NAME_LIGHT);
+                assert!(
+                    config::contrast(ink, colour) >= 4.0,
+                    "{scheme}: a label on class {class} is {:.1} to 1",
+                    config::contrast(ink, colour)
+                );
+            }
+        }
+    }
 
     #[test]
     fn activity_cache_evicts_only_off_screen_entries() {
-        let mut cache: HashMap<_, _> = (0..10).map(|i| (i, vec![(0, 1, false); 10])).collect();
+        let mut cache: HashMap<_, _> = (0..10)
+            .map(|i| (i, vec![(0, 1, Stretch::Worked); 10]))
+            .collect();
         let mut total = 100;
         let mut state = vec![2; 10];
         let on_screen = (0..5).collect();
@@ -1317,7 +1696,9 @@ mod tests {
 
     #[test]
     fn visible_activity_working_set_can_exceed_the_soft_cap() {
-        let mut cache: HashMap<_, _> = (0..10).map(|i| (i, vec![(0, 1, false); 10])).collect();
+        let mut cache: HashMap<_, _> = (0..10)
+            .map(|i| (i, vec![(0, 1, Stretch::Worked); 10]))
+            .collect();
         let mut total = 100;
         let mut state = vec![2; 10];
         let on_screen = (0..10).collect();
@@ -1354,21 +1735,6 @@ mod tests {
             1
         );
         assert_eq!(app.hist, vec![0]);
-    }
-
-    fn one_bar_app(dur: i64) -> Ready {
-        let p = crate::temp_path(&format!("axis-{dur}.json"));
-        std::fs::write(
-            &p,
-            format!(
-                "[\n{{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\
-                 \"ts\":0,\"dur\":{dur}}},\n"
-            ),
-        )
-        .unwrap();
-        let tr = parse::parse(p.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&p).ok();
-        Ready::new(tr, None)
     }
 
     fn wheel_event(
@@ -1684,7 +2050,10 @@ mod tests {
         assert_eq!(app.scroll, 0.0);
         assert_eq!(
             app.row_h,
-            config::get().appearance.row_height.unwrap_or(11.0)
+            config::get()
+                .appearance
+                .row_height
+                .unwrap_or(config::BUILTIN_ROW_HEIGHT)
         );
         assert_eq!(app.selected, Some(0));
         assert_eq!(app.hist, [0]);
@@ -1840,11 +2209,9 @@ mod tests {
     }
 
     fn app_from(events: &str, tag: &str) -> Trace {
-        let p = crate::temp_path(&format!("mini-{tag}.json"));
+        let (p, _scratch) = crate::scratch_path(&format!("mini-{tag}.json"));
         std::fs::write(&p, format!("[\n{events}")).unwrap();
-        let tr = parse::parse(p.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&p).ok();
-        tr
+        parse::parse(p.to_str().unwrap()).unwrap()
     }
 
     /// Aaron's complaint, as a test: the timeline showed thirty lanes of
@@ -1893,6 +2260,75 @@ mod tests {
         assert_eq!(cell(5_000_000.0, high.lane), high.color);
         // ...and the high band is empty before its class started.
         assert_eq!(cell(500_000.0, high.lane), 0xff);
+    }
+
+    #[test]
+    fn the_strip_shows_the_tests_of_a_command_and_no_bookkeeping_row() {
+        // an action, a cache row that lasts ten times as long, and a test that starts while
+        // the action runs, so that it is in a lane of its own
+        let ev = "{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a.cpp\",\"ts\":0,\"dur\":1000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"cache\",\"name\":\"a\",\"ts\":0,\"dur\":10000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"test\",\"name\":\"t (test: x)\",\"ts\":500000,\
+                  \"dur\":8000000},\n";
+        let tr = app_from(ev, "tests");
+        let n = tr.lanes.len();
+        assert_eq!(n, 3);
+        let named = |name: &str| {
+            let at = tr.names.iter().position(|n| n == name).unwrap();
+            tr.acts.iter().find(|a| a.name as usize == at).unwrap()
+        };
+        let (action, cached, test) = (named("a.cpp"), named("a"), named("t (test: x)"));
+
+        let (w, h) = (64usize, 128usize);
+        let map = super::lane_time_map(&tr, w, h);
+        let cell = |t_us: f64, lane: u32| {
+            let c = (((t_us / tr.span as f64) * w as f64) as usize).min(w - 1);
+            let row = ((super::lane_frac(lane as usize, n) * h as f64) as usize).min(h - 1);
+            map[c * h + row]
+        };
+        assert_eq!(test.color, crate::types::CLASS_TEST);
+        assert_eq!(cell(5_000_000.0, test.lane), test.color);
+        assert_eq!(cell(250_000.0, action.lane), action.color);
+        // the test had not started, and the cache row is never drawn
+        assert_eq!(cell(250_000.0, test.lane), 0xff);
+        assert_eq!(cell(5_000_000.0, cached.lane), 0xff);
+    }
+
+    #[test]
+    fn the_strip_shows_the_steps_of_a_command() {
+        // A wait of eight seconds, an action that starts before it is over, so that the
+        // two are in lanes of their own, and a cache row that outlasts both.
+        let ev = "{\"ph\":\"X\",\"cat\":\"command\",\"name\":\"waited for another command\",\
+                  \"ts\":0,\"dur\":8000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a.cpp\",\"ts\":6000000,\
+                  \"dur\":4000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"cache\",\"name\":\"a\",\"ts\":0,\"dur\":20000000},\n";
+        let tr = app_from(ev, "steps");
+        let n = tr.lanes.len();
+        assert_eq!((n, tr.span), (3, 10_000_000));
+        let named = |name: &str| {
+            let at = tr.names.iter().position(|n| n == name).unwrap();
+            tr.acts.iter().find(|a| a.name as usize == at).unwrap()
+        };
+        let (wait, action, cached) = (
+            named("waited for another command"),
+            named("a.cpp"),
+            named("a"),
+        );
+
+        let (w, h) = (64usize, 128usize);
+        let map = super::lane_time_map(&tr, w, h);
+        let cell = |t_us: f64, lane: u32| {
+            let c = (((t_us / tr.span as f64) * w as f64) as usize).min(w - 1);
+            let row = ((super::lane_frac(lane as usize, n) * h as f64) as usize).min(h - 1);
+            map[c * h + row]
+        };
+        assert_eq!(wait.color, crate::types::CLASS_OTHER);
+        assert_eq!(cell(4_000_000.0, wait.lane), wait.color);
+        assert_eq!(cell(9_000_000.0, action.lane), action.color);
+        // the wait was over, and the cache row is never drawn
+        assert_eq!(cell(9_000_000.0, wait.lane), 0xff);
+        assert_eq!(cell(4_000_000.0, cached.lane), 0xff);
     }
 
     /// Lanes are packed, so a column is filled from the top down to
@@ -1979,7 +2415,7 @@ mod tests {
         // ts/span rounds to exactly 1.0 in f64 once the span outgrows
         // 2^53 us, putting the raw start bucket one past the difference
         // array; the clamp must keep it in range instead of panicking
-        let p = crate::temp_path("conc.json");
+        let (p, _scratch) = crate::scratch_path("conc.json");
         std::fs::write(
             &p,
             concat!(
@@ -1992,10 +2428,89 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&p).ok();
         let (out, max) = build_concurrency(&tr);
         assert_eq!(out.len(), 8192);
         assert!(max >= 1, "both bars counted somewhere in range");
+    }
+
+    #[test]
+    fn the_strip_of_the_actions_in_flight_says_so_where_no_action_ran() {
+        assert_eq!(
+            in_flight_said(&[0, 7_264, 12], 5_471, 7_264),
+            "exact peak 5,471 here, 7,264 max bucket occupancy overall"
+        );
+        // the strip of no action is scaled to one, and is not said to have held one
+        assert_eq!(in_flight_said(&[0, 0, 0], 0, 1), "no action ran");
+        assert_eq!(in_flight_said(&[], 0, 1), "no action ran");
+    }
+
+    #[test]
+    fn a_bar_has_the_end_of_an_actions_name_and_the_whole_of_a_tests() {
+        assert_eq!(bar_label("lib/a/b.cpp", 0), "b.cpp");
+        assert_eq!(bar_label("t1 (cxx_compile x/y.cpp)", F_CACHE_HIT), "y.cpp)");
+        assert_eq!(bar_label("no-path", 0), "no-path");
+        // a test case that is one of many of a kind is named with a `/` of its own
+        let test = "view_test (test: Sweep/Rates.holds/15)";
+        assert_eq!(bar_label(test, F_NOT_RECIPE | crate::types::F_TEST), test);
+        // and so is a file that a step of the command sent
+        let step = "install: send apps/demo/app.apk";
+        assert_eq!(bar_label(step, F_NOT_RECIPE | crate::types::F_STEP), step);
+    }
+
+    /// The tests of a command lengthen its timeline, and are no part of how many actions
+    /// were in flight: the strip's buckets are as fine, and hold as many actions, as with
+    /// no test.
+    #[test]
+    fn the_in_flight_strip_of_the_actions_is_the_same_with_tests_around_them() {
+        // 2,000 actions of 1 ms each, one starting every half millisecond: two at any time
+        let actions = |from: i64| -> String {
+            (0..2000)
+                .map(|i| {
+                    let ts = from + i * 500;
+                    format!(
+                        r#"{{"ph":"X","cat":"recipe","name":"a{i}.cpp","ts":{ts},"dur":1000}},"#
+                    ) + "\n"
+                })
+                .collect()
+        };
+        let alone = app_from(&actions(0), "in-flight-alone");
+        assert_eq!(alone.span, 1_000_500);
+        assert_eq!(actions_window(&alone), (0, alone.span));
+        // the same actions 10 s into a command whose one test lasts from its start to 300 s
+        let test = r#"{"ph":"X","cat":"test","name":"t (test: x)","ts":0,"dur":300000000},"#;
+        let among = app_from(
+            &format!("{}{test}\n", actions(10_000_000)),
+            "in-flight-among",
+        );
+        assert_eq!(among.span, 300_000_000);
+        assert_eq!(actions_window(&among), (10_000_000, 11_000_500));
+        let (buckets, most) = build_concurrency(&alone);
+        assert_eq!(
+            most, 3,
+            "two actions, and a third where one ends as another starts"
+        );
+        assert_eq!(build_concurrency(&among), (buckets, most));
+
+        // the strip is read through the same window: the bucket of a time on the timeline
+        let n = CONC_BUCKETS;
+        assert_eq!(concurrency_bucket(0.0, (0, 1_000_500), n), Some(0));
+        assert_eq!(
+            concurrency_bucket(500_250.0, (0, 1_000_500), n),
+            Some(n / 2)
+        );
+        let window = actions_window(&among);
+        assert_eq!(concurrency_bucket(10_000_000.0, window, n), Some(0));
+        assert_eq!(concurrency_bucket(10_500_250.0, window, n), Some(n / 2));
+        assert_eq!(concurrency_bucket(11_000_499.0, window, n), Some(n - 1));
+        // before the first action and after the last, no action is in flight
+        assert_eq!(concurrency_bucket(5_000_000.0, window, n), None);
+        assert_eq!(concurrency_bucket(11_000_500.0, window, n), None);
+        assert_eq!(concurrency_bucket(200_000_000.0, window, n), None);
+
+        // a command with no action has its whole timeline for a window, and nothing in it
+        let tests_only = app_from(&format!("{test}\n"), "in-flight-tests-only");
+        assert_eq!(actions_window(&tests_only), (0, 300_000_000));
+        assert_eq!(build_concurrency(&tests_only), (vec![0; n], 1));
     }
 
     /// A trace whose every action is instantaneous has a span of zero, and

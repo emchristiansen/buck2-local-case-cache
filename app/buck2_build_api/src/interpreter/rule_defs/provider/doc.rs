@@ -27,12 +27,12 @@ use starlark::typing::Ty;
     reason = "made once for a provider's documentation and consumed at once"
 )]
 pub enum ProviderMembersSource<'a> {
-    /// The members that the provider's type documents: those of its methods module.
-    /// Used when `#[internal_provider(..., methods = custom_methods)]` is specified.
+    /// The members that the provider's type documents: those of its table of members.
+    /// Used when `#[internal_provider(..., methods = CUSTOM_METHODS)]` is specified.
     FromType(DocType),
 
     /// Use documentation derived from struct fields.
-    /// Used when no custom methods builder is provided.
+    /// Used when no table of members is provided.
     FromFields {
         fields: &'a [&'a str],
         field_docs: &'a [Option<DocString>],
@@ -94,15 +94,6 @@ fn creator_documentation(creator: for<'a> fn(&'a mut GlobalsBuilder)) -> DocFunc
     let docs = GlobalsBuilder::new().with(creator).build().documentation();
     match docs.members.into_iter().exactly_one() {
         Ok((_, DocItem::Member(DocMember::Function(function)))) => function,
-        // A function that says `as_type` documents itself as a type that it is the constructor
-        // of.
-        Ok((
-            _,
-            DocItem::Type(DocType {
-                constructor: Some(function),
-                ..
-            }),
-        )) => function,
         _ => panic!("a provider's creator sets one function"),
     }
 }

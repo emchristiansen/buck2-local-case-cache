@@ -79,7 +79,7 @@ async fn test_materializer_managed_unhashed_output(buck: &Buck) -> anyhow::Resul
     );
     assert!(p.is_symlink());
 
-    let materializer_state = buck.audit(&["deferred-materializer", "list"]).await?;
+    let materializer_state = buck.audit(&["materializer", "list"]).await?;
     assert!(
         materializer_state
             .stdout
@@ -93,29 +93,7 @@ async fn test_materializer_managed_unhashed_output(buck: &Buck) -> anyhow::Resul
         .await?;
     assert!(p.is_symlink());
     assert!(p.is_file());
-    let materializer_state = buck.audit(&["deferred-materializer", "list"]).await?;
-    assert!(
-        materializer_state
-            .stdout
-            .contains("buck-out/v2/gen/root/pack/foo.txt")
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_materializer = ["v2"])]
-async fn test_materializer_managed_unhashed_output_without_materialization(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    buck.build(&["//pack:trivial_build", "--materializations=none"])
-        .await?;
-    let unhashed = join(
-        buck.cwd(),
-        &["buck-out", "v2", "gen", "root", "pack", "foo.txt"],
-    );
-
-    assert!(!unhashed.is_symlink());
-
-    let materializer_state = buck.audit(&["deferred-materializer", "list"]).await?;
+    let materializer_state = buck.audit(&["materializer", "list"]).await?;
     assert!(
         materializer_state
             .stdout

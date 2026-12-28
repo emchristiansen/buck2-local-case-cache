@@ -423,10 +423,17 @@ async fn test_dead_daemon_port_reused(buck: &Buck) -> anyhow::Result<()> {
     info["endpoint"] = json!(format!("tcp:{port}"));
     std::fs::write(daemon_dir.join("buckd.info"), serde_json::to_string(&info)?)?;
 
-    buck.targets(&["//:rule"])
-        .await
-        .expect_failure()
-        .assert_stderr_matches("Error obtaining daemon status");
+    let result = buck.targets(&["//:rule"]).await?;
+    assert!(
+        result.stderr.contains("buck2 daemon is not running"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("killing daemon"),
+        "{}",
+        result.stderr
+    );
     Ok(())
 }
 
@@ -510,6 +517,28 @@ async fn test_status_fields(buck: &Buck) -> anyhow::Result<()> {
             .get("valid_buck_out_mount")
             .context("No `valid_buck_out_mount`")?
     ));
+    let daemon_id = status["daemon_constraints"]["daemon_id"]
+        .as_str()
+        .context("No `daemon_constraints.daemon_id`")?;
+    assert_eq!(
+        status["process_info"]["daemon_id"].as_str(),
+        Some(daemon_id),
+        "the daemon's record names the daemon"
+    );
+    Ok(())
+}
+
+#[buck_test(write_invocation_record = true, skip_for_os = ["windows"])]
+async fn test_isolation_dir_deleted_under_daemon(buck: &Buck) -> anyhow::Result<()> {
+    buck.targets(&[":"]).await?; // Start the daemon
+    std::fs::remove_dir_all(buck.cwd().join("buck-out").join("v2"))?;
+
+    let res = buck.targets(&[":"]).await.expect_failure();
+    res.assert_stderr_matches("was deleted while the daemon was running");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+    assert_eq!(error["category_key"], "ISOLATION_DIR_DELETED");
+    assert_eq!(error["category"], "INFRA");
     Ok(())
 }
 
@@ -1418,34 +1447,6 @@ async fn test_isolated_tenants_report_tenant_telemetry(buck: &Buck) -> anyhow::R
     let pid = result?;
     killed?;
     assert_daemon_exits(pid).await;
-    Ok(())
-}
-
-/// A shared daemon runs the disk-state materializer whatever the materializer rollout says; an
-/// unshared daemon of the same checkout follows the rollout.
-#[buck_test(write_invocation_record = true, skip_for_os = ["windows", "darwin"], share_daemon = true)]
-async fn test_shared_daemon_runs_disk_state_materializer(buck: &Buck) -> anyhow::Result<()> {
-    // A version above every binary's `ROLLOUT_VERSION` rolls the disk-state materializer back.
-    std::fs::write(
-        buck.cwd().join(".buckconfig.local"),
-        format!("[buck2]\nmaterializer_v2_version = {}\n", u32::MAX),
-    )?;
-    let shared = isolated_buck(buck, "tenant-one");
-    let result = tenant_telemetry(&shared).await;
-    let killed = shared.kill().await;
-    let telemetry = result?;
-    killed?;
-    assert_eq!(telemetry["daemon_routing"], "shared");
-    assert_eq!(telemetry["materializer"], "v2");
-
-    let mut unshared = isolated_buck(buck, "tenant-two");
-    unshared.set_daemon_routing(false)?;
-    let result = tenant_telemetry(&unshared).await;
-    let killed = unshared.kill().await;
-    let telemetry = result?;
-    killed?;
-    assert_eq!(telemetry["daemon_routing"], "unshared");
-    assert_eq!(telemetry["materializer"], "deferred");
     Ok(())
 }
 

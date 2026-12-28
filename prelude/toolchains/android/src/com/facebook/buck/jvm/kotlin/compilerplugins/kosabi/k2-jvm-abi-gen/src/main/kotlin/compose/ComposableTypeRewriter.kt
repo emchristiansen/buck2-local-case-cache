@@ -8,8 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
-@file:Suppress("OPT_IN_USAGE_ERROR")
+@file:Suppress("PackageLocationMismatch", "OPT_IN_USAGE_ERROR")
 
 package com.facebook
 
@@ -367,7 +366,8 @@ internal class ComposableTypeRewriter(private val pluginContext: IrPluginContext
           }
 
       if (anyArgChanged) {
-        return type.classOrNull?.typeWith(rewrittenArgTypes) ?: type
+        val rewritten = type.classOrNull?.typeWith(rewrittenArgTypes) ?: return type
+        return if (type.isMarkedNullable()) rewritten.makeNullable() else rewritten
       }
 
       return type

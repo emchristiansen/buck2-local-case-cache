@@ -31,12 +31,13 @@ use buck2_build_api::interpreter::rule_defs::command_executor_config::parse_meta
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::run_info::RunInfo;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_run_info::WorkerRunInfo;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::execution_types::executor_config::ReGangWorker;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
@@ -47,9 +48,9 @@ use either::Either;
 use host_sharing::WeightClass;
 use host_sharing::WeightPercentage;
 use mini_vec::MiniBoxSlice;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::EmptyDict;
 use starlark::values::EmptyList;
 use starlark::values::StringValue;
@@ -126,8 +127,8 @@ pub(crate) enum RunActionError {
     ExpectEligibleForDedupeWithIneligibleInput { input: ArtifactGroup },
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
     /// Run a command to produce one or more artifacts.
     ///
     /// * `arguments`: must be of type `cmd_args`, or a type convertible to such (such as a list of
@@ -260,6 +261,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
     ///
     /// Output artifacts must be declared locally (within the same analysis),
     /// and must not be already bound. Output artifacts become "bound" after this call.
+    #[starlark(method)]
     fn run<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] arguments: StarlarkCommandLineValueUnpack<'v>,
@@ -302,7 +304,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         >,
         #[starlark(require = named, default = false)] unique_input_inodes: bool,
         #[starlark(require = named, default = NoneType)] error_handler: NoneOr<
-            StarlarkCallable<'v>,
+            ValueOf<'v, StarlarkCallable>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = named, default = EmptyList)] remote_execution_dependencies: ValueOf<
@@ -453,20 +455,19 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         }
 
         // TODO(nga): we should not accept output artifacts in worker.
-        let (starlark_exe, starlark_worker, starlark_remote_worker) = match exe.into_option() {
+        let (starlark_exe, starlark_worker) = match exe.into_option() {
             Some(Either::Left(worker_run)) => {
                 let worker = worker_run.worker();
-                let remote_worker = worker_run.remote_worker();
                 let starlark_exe = StarlarkCmdArgs::try_from_value(worker_run.exe().to_value())?;
                 starlark_exe.visit_artifacts(&mut artifact_visitor)?;
-                (starlark_exe, worker, remote_worker)
+                (starlark_exe, worker)
             }
             Some(Either::Right(exe)) => {
                 let starlark_exe = StarlarkCmdArgs::try_from_value(exe.to_value())?;
                 starlark_exe.visit_artifacts(&mut artifact_visitor)?;
-                (starlark_exe, None, None)
+                (starlark_exe, None)
             }
-            None => (StarlarkCmdArgs::default(), None, None),
+            None => (StarlarkCmdArgs::default(), None),
         };
 
         let weight = match (weight.into_option(), weight_percentage.into_option()) {
@@ -555,7 +556,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
 
         let metadata_param = match (metadata_env_var.into_option(), metadata_path.into_option()) {
             (Some(env_var), Some(path)) => {
-                let path: ForwardRelativePathBuf = path.to_owned().try_into()?;
+                let path: ForwardRelativePathBuf = path.to_owned().try_into().categorize_input()?;
                 this.state()?.claim_output_path(eval, &path)?;
                 buck2_error::Ok(Some(Box::new(MetadataParameter {
                     env_var: env_var.to_owned(),
@@ -597,17 +598,14 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
             })
             .collect::<buck2_error::Result<Vec<_>>>()?;
 
+        let action_category = Category::new(category.as_str())?;
+
         let starlark_values = heap.alloc(StarlarkRunActionValues {
             exe: heap.alloc_representation(starlark_exe),
             args: heap.alloc_representation(starlark_args),
             dep_file_fingerprints: MiniBoxSlice::from(dep_file_fingerprints),
             env,
             worker: starlark_worker,
-            remote_worker: starlark_remote_worker,
-            category: {
-                CategoryRef::new(category.as_str())?;
-                category
-            },
             identifier: identifier.into_option(),
             outputs_for_error_handler: MiniBoxSlice::from(outputs_for_error_handler),
         });
@@ -661,6 +659,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         }
 
         let action = UnregisteredRunAction {
+            category: action_category,
             executor_preference,
             always_print_stderr,
             weight,
@@ -734,4 +733,4 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         )?;
         Ok(NoneType)
     }
-}
+};

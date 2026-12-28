@@ -9,8 +9,8 @@
  */
 
 use std::time::Duration;
+use std::time::Instant;
 
-use anyhow::Context;
 use buck2_e2e::prelude::*;
 
 // Length-prefixed protobuf frame for:
@@ -22,14 +22,10 @@ use buck2_e2e::prelude::*;
 // `subscribe_to_active_commands` must remain backward-compatible.
 const SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST: &[u8] = b"\x02\x22\x00";
 
-async fn daemon_pid(buck: &Buck) -> anyhow::Result<serde_json::Value> {
-    let status: serde_json::Value = serde_json::from_str(&buck.status(&[]).await?.stdout)?;
-    status
-        .pointer("/process_info/pid")
-        .filter(|pid| pid.is_u64())
-        .cloned()
-        .context("No `process_info.pid` in `buck2 status`")
-}
+/// The daemon's inactivity timeout in `test_requests_keep_daemon_alive`.
+const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounds the wait for both the first snapshot and a later one.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[buck_test]
 async fn test_active_commands(buck: &Buck) -> anyhow::Result<()> {
@@ -66,27 +62,56 @@ async fn test_disconnect_eof(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
+#[buck_test(extra_buck_config = [("buck2", "daemon_idle_timeout_s", "3")])]
 async fn test_requests_keep_daemon_alive(buck: &Buck) -> anyhow::Result<()> {
+    // Resolved up front: a buck2 command started between two requests would add the time that it
+    // takes to start to the gap that the daemon sees between them.
+    let daemon_stderr = buck.daemon_dir().await?.join("buckd.stderr");
+
     let mut subscribe = buck.subscribe(&[]);
-    subscribe
-        .process()
-        .write_stdin(SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST)
-        .await?;
-    subscribe.read_message().await?;
 
-    let pid = daemon_pid(buck).await?;
+    // Nothing but these requests is activity to the daemon once the subscription has started, so
+    // a daemon that has not timed out one and a half timeouts after its first snapshot was kept
+    // alive by them. The requests go out on their own clock, starting before the daemon is up,
+    // instead of one for each snapshot read: a snapshot comes back through `buck2 subscribe`,
+    // and the time that takes on a busy machine would be the gap between two requests.
+    let requests: anyhow::Result<()> = tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
+        let mut next_request = tokio::time::interval(INACTIVITY_TIMEOUT / 10);
+        let mut first_snapshot = None;
+        loop {
+            tokio::select! {
+                _ = next_request.tick() => {
+                    subscribe
+                        .process()
+                        .write_stdin(SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST)
+                        .await?;
+                }
+                message = subscribe.read_message() => {
+                    let message = message?;
+                    anyhow::ensure!(
+                        message["response"]["ActiveCommandsSnapshot"]["active_commands"].is_array(),
+                        "Expected an active commands snapshot: {message}"
+                    );
+                    let now = Instant::now();
+                    if now - *first_snapshot.get_or_insert(now) >= INACTIVITY_TIMEOUT * 3 / 2 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out waiting for active commands snapshots"))?;
 
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        subscribe
-            .process()
-            .write_stdin(SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST)
-            .await?;
-        subscribe.read_message().await?;
-    }
-
-    assert_eq!(daemon_pid(buck).await?, pid);
+    // Before `requests?`: a daemon that timed out also ends the subscription, and that error
+    // does not say why.
+    assert!(
+        !tokio::fs::read_to_string(&daemon_stderr)
+            .await?
+            .contains("inactivity timeout elapsed"),
+        "The daemon's inactivity timeout elapsed while it was receiving requests"
+    );
+    requests?;
     assert!(subscribe.process().try_wait().is_none());
     subscribe.close().await?;
     Ok(())

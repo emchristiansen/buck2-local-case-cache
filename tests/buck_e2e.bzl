@@ -18,6 +18,7 @@ load("@fbsource//tools/build_defs/xplat:shims.bzl", "xplat_shims")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load("@fbsource//tools/target_determinator/macros:ci_hint.bzl", "ci_hint")
 load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
+load(":e2e_common.bzl", "BUCK2_NON_ISOLATED_CI_SRCS", _e2e_flavor = "e2e_flavor", _remove_ci_labels = "remove_ci_labels")
 
 def buck_e2e_test(
     name,
@@ -38,12 +39,14 @@ def buck_e2e_test(
     cfg_modifiers = None,
     ci_srcs = [],
     ci_deps = [],
+    ci_hint_reason = None,
     compatible_with = None,
-    heavyweight_threads = "4",
+    heavyweight_threads = "",
     remote_execution = None,
     network_access = None,
     visibility = None,
     meta_only = False,
+    typing_validation = None,
 ):
     """
     Custom macro for buck2/buckaemon end-to-end tests.
@@ -55,6 +58,8 @@ def buck_e2e_test(
     meta_only:
         Whether all of the target's tests need Meta's infrastructure or repository. Open source
         does not get the target. For some of a target's tests, see `BuckTest::meta_only`.
+    ci_hint_reason:
+        The `reason` of the `ci_hint` created when `ci_srcs` or `ci_deps` is set.
     """
     srcs = srcs or []
     is_rust = _is_rust_test(name, srcs)
@@ -87,6 +92,7 @@ def buck_e2e_test(
         env["BUCK2_E2E_TEST_FLAVOR"] = "any"
         serialize_test_cases = serialize_test_cases if serialize_test_cases != None else True
     heavyweight_label = {
+        "": "",
         "4": "heavyweight",
         "8": "heavyweight8_experimental",
     }.get(heavyweight_threads)
@@ -206,57 +212,24 @@ def buck_e2e_test(
             # Static listing reads the test names off the source: it would miss the test cases
             # `parametrize()` generates and list the method they come from.
             supports_static_listing = False,
+            typing_validation = typing_validation,
             **kwargs,
         )
 
     if e2e_flavor == "buck2_non_isolated":
-        # These are buck2's own non-isolated e2e tests. Add a ci hint indicating
-        # that they depend on many of the macros in the repo. Intentionally
-        # don't do this for other users of `buck2_e2e_test` in the repo
-        BUCK2_E2E_TEST_CI_SRCS = [
-            "fbandroid/buck2/**",
-            "fbcode/buck2/cfg/**",
-            "fbcode/buck2/prelude/**",
-            "fbcode/buck2/platform/**",
-            "fbcode/buck2/toolchains/**",
-            "fbcode/buck2/tests/targets/**",
-            "fbobjc/buck2/**",
-            "xplat/buck2/**",
-            "xplat/toolchains/**",
-            "!xplat/toolchains/gator/**",
-            "!xplat/toolchains/android/ndk/**",
-            "fbcode/hermetic_infra/fdb/**",
-            "tools/build_defs/**",
-            "!tools/build_defs/llvm/**",
-            "arvr/tools/build_defs/config/**",
-            ".buckconfig",
-            "tools/buckconfigs/**",
-        ]
-        ci_srcs = ci_srcs + BUCK2_E2E_TEST_CI_SRCS
+        # Intentionally don't do this for other users of `buck2_e2e_test`.
+        ci_srcs = ci_srcs + BUCK2_NON_ISOLATED_CI_SRCS
     if ci_srcs or ci_deps:
         ci_hint(
             ci_srcs = ci_srcs,
             ci_deps = ci_deps,
-            reason = "Non isolated buck2 e2e tests depend heavily on macros",
+            reason = ci_hint_reason or "Non isolated buck2 e2e tests depend heavily on macros",
             target = name,
             compatible_with = compatible_with,
             # This matches the actual test binary (via _convert_binary in
             # tools/build_defs/fbcode_macros/build_defs/lib/python_common.bzl).
             default_target_platform = platform_utils.get_cxx_platform_for_current_buildfile().target_platform,
         )
-
-def _e2e_flavor():
-    # For autodeps
-    read_package_value = getattr(native, "read_package_value", None)
-    flavor = read_package_value and read_package_value("buck2_e2e_test.flavor")
-    if flavor == None and not is_full_meta_repo():
-        # Open source does not get the `PACKAGE` files that set the flavor.
-        package = native.package_name()
-        if package.startswith("tests/core/"):
-            return "isolated"
-        if package.startswith("tests/e2e/") or package == "tests/e2e":
-            return "buck2_non_isolated"
-    return flavor
 
 def _is_rust_test(name, srcs):
     rust = [src for src in srcs if src.endswith(".rs")]
@@ -266,20 +239,6 @@ def _is_rust_test(name, srcs):
 
 def _crate_name(name):
     return "".join([c if c.isalnum() or c == "_" else "_" for c in name.elems()])
-
-def _remove_ci_labels(labels, removals):
-    """Apply CI removals without discarding CI labels the caller set.
-
-    Only the last `ci:overwrite` group on a target counts, so the caller's CI
-    labels must live in the same group as the removals.
-    """
-    ci_labels = [label for label in labels if label.startswith("ci:")]
-    other_labels = [label for label in labels if not label.startswith("ci:")]
-    if "ci:overwrite" in ci_labels:
-        for remove in removals:
-            ci_labels = remove(ci_labels)
-        return other_labels + ci_labels
-    return other_labels + ci.labels(*(ci_labels + removals))
 
 def buck2_e2e_test(
     name,
@@ -303,12 +262,14 @@ def buck2_e2e_test(
     require_nano_prelude = None,
     ci_srcs = [],
     ci_deps = [],
+    ci_hint_reason = None,
     compatible_with = None,
     heavyweight_threads = "4",
     remote_execution = None,
     network_access = None,
     visibility = None,
     meta_only = False,
+    typing_validation = None,
 ):
     """
     Custom macro for buck2 end-to-end tests. All tests are run against buck2 compiled in-repo (compiled buck2).
@@ -336,10 +297,15 @@ def buck2_e2e_test(
         Default is False.
     meta_only:
         Whether the test needs Meta's infrastructure or repository; see `buck_e2e_test`.
+    typing_validation:
+        Passed to `python_unittest`; ignored for Rust tests.
+    ci_hint_reason:
+        See `buck_e2e_test`.
     """
     kwargs = {
         "base_module": base_module,
         "ci_deps": ci_deps,
+        "ci_hint_reason": ci_hint_reason,
         "ci_srcs": ci_srcs,
         "compatible_with": compatible_with,
         "contacts": contacts,
@@ -354,6 +320,7 @@ def buck2_e2e_test(
         "resources": resources,
         "serialize_test_cases": serialize_test_cases,
         "srcs": srcs,
+        "typing_validation": typing_validation,
         "use_buck_api": use_buck_api,
         "visibility": visibility,
     }
@@ -372,6 +339,7 @@ def buck2_e2e_test(
 
     if test_with_compiled_buck2:
         compiled_env = dict(env)
+        compiled_kwargs = dict(kwargs)
 
         # TODO(ctolliday) use BUCK2_HARD_ERROR=panic
         compiled_env["BUCK2_HARD_ERROR"] = "true"
@@ -382,6 +350,9 @@ def buck2_e2e_test(
         # without them, their coverage is dropped and coverage-based test selection does not
         # link these tests to buck2 or tpx sources.
         if use_compiled_buck2_client_and_tpx:
+            # Coverage runs of these tests instrument only `fbcode/buck2`, so coverage-based
+            # test selection cannot link them to the tpx they run.
+            # @oss-disable[end= ]: compiled_kwargs["ci_srcs"] = list(kwargs["ci_srcs"]) + ["fbcode/testinfra/tpx/**"]
             compiled_env["LLVM_COVERAGE_ADDITIONAL_OBJECT_PATHS"] = ";".join(
                 ["$(location fbcode//buck2:symlinked_buck2_and_tpx)/" + binary for binary in ["buck2", "buck2-daemon", "buck2-tpx"]]
             )
@@ -408,7 +379,7 @@ def buck2_e2e_test(
                 # Always run these tests under rust opt build
                 # @oss-disable[end= ]: "ovr_config//build_mode:opt",
             ],
-            **kwargs,
+            **compiled_kwargs,
         )
 
     if with_deployed_buck2:
@@ -425,11 +396,7 @@ def buck2_e2e_test(
         previous_env["BUCK2_CHANNEL"] = "previous"
         buck_e2e_test(name = name + "_with_reverted_buck2", env = previous_env, executable = "buck2", skip_for_os = skip_for_os, deps = deps, **kwargs)
 
-# Materializer implementations other than the default, by the names `buck_workspace.py` maps to
-# their configs.
-OTHER_MATERIALIZERS = ["v2"]
-
-def buck2_core_tests(extra_attrs = {}, target_extra_attrs = {}, allow_bundled_cells = False, materializer_variants = []):
+def buck2_core_tests(extra_attrs = {}, target_extra_attrs = {}, allow_bundled_cells = False):
     """
     A little wrapper that generates `buck2_e2e_test`s for core tests.
 
@@ -440,9 +407,6 @@ def buck2_core_tests(extra_attrs = {}, target_extra_attrs = {}, allow_bundled_ce
     allow_bundled_cells:
         Lets fixtures use bundled external cells other than the nano prelude, which the test
         harness otherwise rejects. Only for tests of the external cells machinery itself.
-    materializer_variants:
-        Test targets to also generate as `<target>_<materializer>` for every other
-        materializer implementation, so that a suite runs against each core.
     """
 
     # @lint-ignore BUCKRESTRICTEDSYNTAX
@@ -494,24 +458,10 @@ def buck2_core_tests(extra_attrs = {}, target_extra_attrs = {}, allow_bundled_ce
                 ])
 
             buck2_e2e_test(name = target, **attrs)
-            if target in materializer_variants:
-                for materializer in OTHER_MATERIALIZERS:
-                    variant_attrs = dict(attrs)
-                    variant_attrs["env"] = dict(attrs.get("env") or {})
-                    variant_attrs["env"]["BUCK2_TEST_MATERIALIZER"] = materializer
-                    if data_dir:
-                        # The data filegroup already exists for the main target.
-                        variant_attrs["data_dir"] = None
-                        variant_attrs["env"]["TEST_REPO_DATA"] = "$(location :{d})/{d}".format(d = data_dir)
-                        variant_attrs.setdefault("require_nano_prelude", True)
-                    buck2_e2e_test(name = target + "_" + materializer, **variant_attrs)
             continue
         fail("Expected all directory entries to look like `test_*_data`, `test_*.py` or `test_*.rs`, not {}".format(item))
 
     # Check that all target attrs actually correspond to a target
     for t in target_extra_attrs.keys():
-        if t not in generated_targets:
-            fail("No such target {}".format(t))
-    for t in materializer_variants:
         if t not in generated_targets:
             fail("No such target {}".format(t))

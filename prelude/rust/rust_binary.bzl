@@ -29,6 +29,7 @@ load(
 load("@prelude//cxx:cxx_link_utility.bzl", "executable_shared_lib_arguments")
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
+    "PicBehavior",
     "RuntimeDependencyHandling",
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
@@ -39,7 +40,7 @@ load(
     "LINK_GROUP_MAP_DATABASE_SUB_TARGET",
     "LinkGroupContext",
     "build_shared_libs_for_symlink_tree",
-    "get_link_group_map_json",
+    "get_link_group_map_providers",
 )
 load("@prelude//cxx:linker.bzl", "DUMPBIN_SUB_TARGET", "PDB_SUB_TARGET", "get_dumpbin_providers", "get_pdb_providers")
 load("@prelude//cxx:transformation_spec.bzl", "build_transformation_spec_context")
@@ -61,14 +62,15 @@ load(
 )
 load(
     "@prelude//linking:link_info.bzl",
+    "LibOutputStyle",
     "LinkStrategy",
+    "get_lib_output_style",
     "process_link_strategy_for_pic_behavior",
     "unpack_link_args",
 )
 load(
     "@prelude//linking:linkable_graph.bzl",
     "create_linkable_graph",
-    "get_runtime_shared_libraries",
 )
 load(
     "@prelude//linking:shared_libraries.bzl",
@@ -133,7 +135,7 @@ load(
 load(":named_deps.bzl", "write_named_deps_names")
 load(":outputs.bzl", "RustcExtraOutputsInfo", "output_as_diag_subtargets")
 load(":profile.bzl", "make_profile_providers")
-load(":cargo_test_runtime.bzl", "cargo_test_runtime", "cargo_test_runtime_attrs")
+load(":cargo_test_runtime.bzl", "USE_TEST_PROCESS_RUNNER", "cargo_test_runtime", "cargo_test_runtime_attrs", "test_process_runner_applies")
 load(":resources.bzl", "rust_attr_resources")
 load(":rust_toolchain.bzl", "PanicRuntime", "RustToolchainInfo", "toolchain_supports_miri")
 
@@ -424,14 +426,14 @@ def _rust_binary_common(
         link_group_preferred_linkage = rust_cxx_link_group_info.link_group_preferred_linkage
         labels_to_links_map = rust_cxx_link_group_info.labels_to_links_map
         targets_consumed_by_link_groups = rust_cxx_link_group_info.targets_consumed_by_link_groups
-        filtered_targets = rust_cxx_link_group_info.filtered_targets
+        linked_labels = rust_cxx_link_group_info.linked_labels
     else:
         link_group_mappings = {}
         link_group_libs = {}
         link_group_preferred_linkage = {}
         labels_to_links_map = {}
         targets_consumed_by_link_groups = {}
-        filtered_targets = set()
+        linked_labels = set()
 
     link_groups_enabled = (
         rust_cxx_link_group_info != None and rust_cxx_link_group_info.link_group_info != None and bool(rust_cxx_link_group_info.link_group_info.groups)
@@ -460,7 +462,13 @@ def _rust_binary_common(
         # Only collect libs that would actually be built as shared libraries
         # given the current link strategy, matching cxx_binary behavior.
         linkable_graph = create_linkable_graph(ctx, deps = compile_ctx.crate_deps.linkable_graphs)
-        shlib_deps = get_runtime_shared_libraries(ctx.actions, linkable_graph, link_strategy)
+        for linkable_node in linkable_graph.nodes.traverse():
+            if linkable_node.linkable == None:
+                continue
+            preferred_linkage = linkable_node.linkable.preferred_linkage
+            output_style = get_lib_output_style(link_strategy, preferred_linkage, PicBehavior("supported"))
+            if output_style == LibOutputStyle("shared_lib") and not linkable_node.linkable.stub:
+                shlib_deps.append(merge_shared_libraries(ctx.actions, node = linkable_node.linkable.shared_libs))
 
     shlib_info = merge_shared_libraries(ctx.actions, deps = shlib_deps)
 
@@ -795,7 +803,7 @@ def _rust_binary_common(
         ]
 
     if rust_cxx_link_group_info:
-        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [get_link_group_map_json(ctx, filtered_targets)]
+        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = get_link_group_map_providers(ctx, linked_labels)
         readable_mappings = {}
         for node, group in link_group_mappings.items():
             readable_mappings[group] = readable_mappings.get(group, []) + ["{}//{}:{}".format(node.cell, node.package, node.name)]
@@ -1087,7 +1095,7 @@ def _rust_test_runs_remotely(ctx: AnalysisContext, re_executors) -> bool:
     return "listing" in re_executors.executor_overrides
 
 def _rust_test_remote_boundary(ctx: AnalysisContext, toolchain_info: RustToolchainInfo):
-    """Refuse a remote test that lacks its worker runtime.
+    """Enforce the per-test runtime contract for repositories that opt in.
 
     The boundary is the test's, not the executor's: any profile that sends the
     test to a worker, including the toolchain's default, meets it. A test it
@@ -1128,6 +1136,8 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
     # Checked first, so a Miri-interpreted test meets it too: an opt-out needs its reason.
     supports_test_execution_caching = checked_test_execution_caching(ctx)
     _refuse_cached_host_bound_test(ctx, supports_test_execution_caching)
+    if ctx.attrs.env and ctx.attrs.compile_env:
+        fail("Cannot combine `env` with `compile_env`: set variables that rustc needs in `compile_env` and variables that the test needs in `run_env`")
     compile_ctx = compile_context(ctx, binary = True)
     toolchain_info = compile_ctx.toolchain_info
 
@@ -1140,8 +1150,8 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
     default_roots = ctx.attrs.default_roots or ["main.rs", "lib.rs"]
 
     re_executors = get_re_executors_from_props(ctx)
-    remote = _rust_test_runs_remotely(ctx, re_executors)
-    if remote:
+    remote_runner = USE_TEST_PROCESS_RUNNER and _rust_test_runs_remotely(ctx, re_executors)
+    if remote_runner:
         _rust_test_remote_boundary(ctx, toolchain_info)
     strategy_params = _strategy_params(ctx, compile_ctx)
     # Every test provides `[miri]`, unless `miri_interpreted` makes the target
@@ -1181,13 +1191,13 @@ def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
 
     # Run each libtest test in its own process. A custom harness
     # (`framework = False`) need not speak libtest's listing protocol.
-    runner_applies = toolchain_info.test_process_runner != None and ctx.attrs.framework
+    runner_applies = test_process_runner_applies(ctx)
     if runner_applies:
         test_command = cmd_args(toolchain_info.test_process_runner, test_command)
 
     # The prelude alone writes the Cargo-style runtime path entries; the runner
     # makes each absolute before any test or listing sees it.
-    runtime_env, runtime_runner_args = cargo_test_runtime(ctx, runner_applies, remote, toolchain_info.trial_nix_manifest, compile_ctx.symlinked_srcs)
+    runtime_env, runtime_runner_args = cargo_test_runtime(ctx, runner_applies, remote_runner, toolchain_info.trial_nix_manifest, compile_ctx.symlinked_srcs)
     test_command = cmd_args(test_command, runtime_runner_args)
 
     # Set the host's secret read route for the test, outside the per-test runner so
@@ -1275,6 +1285,7 @@ rust_binary = prelude_rule(
         )
         | rust_common.crate_root()
         | rust_common.env_arg()
+        | rust_common.compile_env_arg(is_test = False)
         | miri_interpreted_attr()
         | rust_binary_attrs_group(prefix = "")
         | rust_common_attributes(is_binary = True)
@@ -1366,6 +1377,7 @@ rust_test = prelude_rule(
         | rust_common.default_roots_arg()
         | rust_common.run_env_arg()
         | rust_common.build_and_run_env_arg()
+        | rust_common.compile_env_arg(is_test = True)
         | rust_binary_attrs_group(prefix = "")
         | rust_common_attributes(is_binary = True)
         | rust_analyzer_target_kind("test")

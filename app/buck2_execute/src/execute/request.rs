@@ -322,14 +322,6 @@ impl WorkerSpec {
     }
 }
 
-pub struct RemoteWorkerSpec {
-    pub id: WorkerId,
-    pub init: Vec<String>,
-    pub env: BuckFixedSortedMap<String, String>,
-    pub input_paths: CommandExecutionPaths,
-    pub concurrency: Option<usize>,
-}
-
 /// Bytes folded into an action's digest without being part of its command or inputs,
 /// so that the action key covers dependencies the command observes only by content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,6 +361,10 @@ pub struct CommandExecutionRequest {
     timeout: Option<Duration>,
     pub executor_preference: ExecutorPreference,
     host_sharing_requirements: Arc<HostSharingRequirements>,
+    /// When this command waits for local permits, it goes behind commands with a smaller value;
+    /// see `HostSharingBroker::acquire_with_priority`. `None` bypasses the priority gate and is
+    /// prioritized ahead of waiting prioritized commands.
+    local_priority: Option<u64>,
     // Used to disable the low pass filter for concurrent local actions. Enabled by default
     low_pass_filter: bool,
     /// Working directory, relative to the project root.
@@ -377,6 +373,8 @@ pub struct CommandExecutionRequest {
     /// overlap stderr download with output downloads, which might be marginally useful to improve
     /// latency.
     prefetch_lossy_stderr: bool,
+    /// Whether stderr is printed when the command succeeds, to every user.
+    always_print_stderr: bool,
     /// Whether to cleanup outputs
     pub outputs_cleanup: bool,
     /// What environment variables to inherit from the Buck2 daemon.
@@ -392,8 +390,6 @@ pub struct CommandExecutionRequest {
     required_local_resources: BuckFixedSortedSet<LocalResourceState>,
     /// Persistent worker to use for execution
     worker: Option<WorkerSpec>,
-    /// Persistent remote worker to use for execution
-    remote_worker: Option<RemoteWorkerSpec>,
     /// Whether the executor should guarantee that the inodes for all inputs are unique (i.e. avoid
     /// hardlinking identical input files, for example)
     unique_input_inodes: bool,
@@ -444,9 +440,11 @@ impl CommandExecutionRequest {
             timeout: None,
             executor_preference: ExecutorPreference::Default,
             host_sharing_requirements: Arc::new(HostSharingRequirements::default()),
+            local_priority: None,
             low_pass_filter: true,
             working_directory: ProjectRelativePathBuf::default(),
             prefetch_lossy_stderr: false,
+            always_print_stderr: false,
             outputs_cleanup: true,
             local_environment_inheritance: None,
             force_full_hybrid_if_capable: false,
@@ -454,7 +452,6 @@ impl CommandExecutionRequest {
             induced_cache_miss: false,
             required_local_resources: BuckFixedSortedSet::new(),
             worker: None,
-            remote_worker: None,
             unique_input_inodes: false,
             salt: None,
             remote_dep_file_key: None,
@@ -509,6 +506,11 @@ impl CommandExecutionRequest {
         self
     }
 
+    pub fn with_local_priority(mut self, local_priority: Option<u64>) -> Self {
+        self.local_priority = local_priority;
+        self
+    }
+
     pub fn with_low_pass_filter(mut self, low_pass_filter: bool) -> Self {
         self.low_pass_filter = low_pass_filter;
         self
@@ -521,6 +523,11 @@ impl CommandExecutionRequest {
 
     pub fn with_prefetch_lossy_stderr(mut self, prefetch_lossy_stderr: bool) -> Self {
         self.prefetch_lossy_stderr = prefetch_lossy_stderr;
+        self
+    }
+
+    pub fn with_always_print_stderr(mut self, always_print_stderr: bool) -> Self {
+        self.always_print_stderr = always_print_stderr;
         self
     }
 
@@ -540,6 +547,10 @@ impl CommandExecutionRequest {
 
     pub fn prefetch_lossy_stderr(&self) -> bool {
         self.prefetch_lossy_stderr
+    }
+
+    pub fn always_print_stderr(&self) -> bool {
+        self.always_print_stderr
     }
 
     pub fn all_args(&self) -> impl Iterator<Item = &String> {
@@ -566,17 +577,8 @@ impl CommandExecutionRequest {
         &self.worker
     }
 
-    pub fn remote_worker(&self) -> &Option<RemoteWorkerSpec> {
-        &self.remote_worker
-    }
-
     pub fn with_worker(mut self, worker: Option<WorkerSpec>) -> Self {
         self.worker = worker;
-        self
-    }
-
-    pub fn with_remote_worker(mut self, remote_worker: Option<RemoteWorkerSpec>) -> Self {
-        self.remote_worker = remote_worker;
         self
     }
 
@@ -602,6 +604,10 @@ impl CommandExecutionRequest {
 
     pub fn host_sharing_requirements(&self) -> &HostSharingRequirements {
         &self.host_sharing_requirements
+    }
+
+    pub fn local_priority(&self) -> Option<u64> {
+        self.local_priority
     }
 
     pub fn low_pass_filter(&self) -> bool {

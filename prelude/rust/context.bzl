@@ -7,7 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo", "LinkerType")
 load(
     "@prelude//cxx:linker.bzl",
     "get_default_shared_library_name",
@@ -127,6 +127,8 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
     # sysroot to avoid accidentally linking against the prebuilt sysroot libs
     # provided by the toolchain.
     if toolchain_info.explicit_sysroot_deps:
+        if not toolchain_info.nightly_features:
+            fail("Explicit sysroot deps are passed with unstable `--extern` modifiers and require a toolchain with `nightly_features = True`")
         # Construct an empty sysroot dir with the similar structure as the real one
         # in order to appease rustc. For instance, even with -Zexternal-clangrt, rustc will emit a
         # -L{sysroot}/lib/rustlib/{target}/lib on the link line, which will fail if the sysroot dir is empty.
@@ -137,7 +139,7 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
             },
             has_content_based_path = True,
         )
-        sysroot_args = cmd_args("--sysroot=", empty_sysroot, delimiter = "")
+        sysroot_args = cmd_args(cmd_args("--sysroot=", empty_sysroot, delimiter = ""), "-Zunstable-options")
     elif toolchain_info.sysroot_path:
         sysroot_args = cmd_args("--sysroot=", toolchain_info.sysroot_path, delimiter = "")
     else:
@@ -212,6 +214,11 @@ def _linker(ctx: AnalysisContext, linker_info: LinkerInfo, binary: bool = False)
             # the Rust toolchain have it's own `binary_linker_flags` instead of
             # implicitly using the one from the C++ toolchain.
             linker_info.binary_linker_flags if binary else [],
+        )
+    if linker_info.type == LinkerType("windows"):
+        linker = cmd_args(
+            ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo].link_stable_symbols,
+            linker,
         )
     return cmd_script(
         actions = ctx.actions,

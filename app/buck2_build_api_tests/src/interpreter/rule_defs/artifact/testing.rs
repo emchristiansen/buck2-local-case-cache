@@ -23,7 +23,7 @@ use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact::Starla
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_declared_artifact::StarlarkDeclaredArtifact;
 use buck2_build_api::interpreter::rule_defs::cmd_args::CommandLineBuilder;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::cells::paths::CellRelativePath;
 use buck2_core::configuration::data::ConfigurationData;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
@@ -64,7 +64,7 @@ fn get_label(eval: &Evaluator, target: &str) -> buck2_error::Result<ConfiguredTa
     let ctx = BuildContext::from_context(eval)?;
     match ParsedPattern::<TargetPatternExtra>::parse_precise(
         target,
-        ctx.build_file_cell().name(),
+        ctx.cell_name(),
         ctx.cell_resolver(),
         ctx.cell_info.cell_alias_resolver(),
     ) {
@@ -85,10 +85,10 @@ pub(crate) fn artifactory(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
         let ctx = BuildContext::from_context(eval)?;
         let package = PackageLabel::new(
-            ctx.build_file_cell().name(),
+            ctx.cell_name(),
             CellRelativePath::from_path(package).unwrap(),
         )?;
-        let path = PackageRelativePath::new(path)?;
+        let path = PackageRelativePath::new(path).unwrap();
         let path = SourcePath::new(package, PackedStr::new(path));
         Ok(ValueOf::alloc(
             eval.heap(),
@@ -156,7 +156,7 @@ pub(crate) fn artifactory(builder: &mut GlobalsBuilder) {
             SimpleUnregisteredAction::new(
                 buck_mut_insertion_set![],
                 vec![],
-                CategoryRef::new("fake_action").unwrap().to_owned(),
+                Category::new("fake_action").unwrap(),
                 None,
             ),
         )?;
@@ -224,7 +224,7 @@ pub(crate) fn artifactory(builder: &mut GlobalsBuilder) {
             SimpleUnregisteredAction::new(
                 buck_mut_insertion_set![],
                 vec![],
-                CategoryRef::new("fake_action").unwrap().to_owned(),
+                Category::new("fake_action").unwrap(),
                 None,
             ),
         )?;

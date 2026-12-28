@@ -1,8 +1,13 @@
 load("@fbcode_macros//build_defs:native_rules.bzl", "alias", "buck_filegroup")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("@fbsource//tools/target_determinator/macros:fbcode_ci_helpers.bzl", "fbcode_ci")
 
 oncall("build_infra")
+
+# @oss-disable[end= ]: _is_oss = False
+_is_oss = True # @oss-enable
 
 # Constraint controlling the "pagable" Cargo feature of the starlark crate.
 # When enabled, pagable serialization/deserialization support for starlark values is enabled.
@@ -64,6 +69,7 @@ rust_library(
                 },
             },
             "extra_check_cfgs": [
+                "cfg(lsan)",
                 "cfg(rust_nightly)",
                 "cfg(starlark_require_heap_names)",
             ],
@@ -100,10 +106,18 @@ rust_library(
     }),
     rustc_flags = [
         "--cfg=rust_nightly",
+        # Lets the bytecode interpreter's dispatch jump be duplicated into every
+        # instruction handler; `tests/dispatch_form.rs` checks the result.
+        "-Cllvm-args=-tail-dup-pred-size=256",
     ] + select({
         ":pagable[enabled]": ["--cfg=starlark_require_heap_names"],
         "DEFAULT": [],
     }),
+    test_compile_env = {
+        # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
+        # This is a hack that allows both `cargo test` and `buck test` to work.
+        "CARGO_MANIFEST_DIR": "$(location :testcases)",
+    },
     test_deps = [
         "fbsource//third-party/rust:tokio",
         # This is a hack to build `:testcases` when invoking a test.
@@ -111,9 +125,8 @@ rust_library(
         # This is likely a bug in `rust_test` rule.
         ":testcases",
     ],
-    test_env = {
-        # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
-        # This is a hack that allows both `cargo test` and `buck test` to work.
+    test_run_env = {
+        # The golden test template finds golden files relative to CARGO_MANIFEST_DIR at run time.
         "CARGO_MANIFEST_DIR": "$(location :testcases)",
     },
     deps = [
@@ -146,7 +159,6 @@ rust_library(
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:triomphe",
         "//buck2/allocative/allocative:allocative",
-        "//buck2/gazebo/cmp_any:cmp_any",
         "//buck2/gazebo/display_container:display_container",
         "//buck2/gazebo/dupe:dupe",
         "//buck2/gazebo/strong_hash:strong_hash",
@@ -158,6 +170,26 @@ rust_library(
         "//buck2/starlark-rust/starlark_syntax:starlark_syntax",
     ],
 )
+
+# The dispatch check needs the internal toolchain and build modes.
+# buildifier: disable=no-effect
+rust_unittest(
+    name = "dispatch_form",
+    srcs = ["tests/dispatch_form.rs"],
+    autocargo = {"ignore_rule": True},
+    compile_env = select({
+        "DEFAULT": {},
+        "ovr_config//build_mode/constraints:lto[fat]": {"STARLARK_LTO_BUILD": "1"},
+        "ovr_config//build_mode/constraints:lto[monolithic]": {"STARLARK_LTO_BUILD": "1"},
+        "ovr_config//build_mode/constraints:lto[thin]": {"STARLARK_LTO_BUILD": "1"},
+    }),
+    crate_root = "tests/dispatch_form.rs",
+    labels = ci.labels(fbcode_ci.use_opt_instead_of_dev()),
+    deps = [
+        "fbsource//third-party/rust:object",
+        ":starlark",
+    ],
+) if not _is_oss else None
 
 # Cargo discovers `tests/miri.rs` on its own; starlark-rust's GitHub CI runs it with
 # `cargo miri test --test miri`.

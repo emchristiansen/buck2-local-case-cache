@@ -9,12 +9,27 @@ source_listing()
 buck_kotlin_library(
     name = "stub",
     srcs = glob(
-        ["**/*.kt"],
+        ["**/*.kt", "**/*.java"],
     ),
     extra_kotlinc_arguments = kotlin_implementation_detail_opt_in_args(),
     labels = ["codegen_rule"],
     provided_deps = [
         "prelude//toolchains/android/third-party:kotlin-compiler-embeddable",
+    ],
+    tests = [
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_5_0_0",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_5_0_1",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_5_0_2",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_5_0_3",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_0",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_1",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_2",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_3",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_language_version_2_5_0",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_language_version_2_5_1",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_language_version_2_5_2",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_kotlin_2_5_0_language_version_2_5_3",
+        "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:plugin_oracle_typealias_grid_kotlin_2_5_0",
     ],
     visibility = [
         "PUBLIC",

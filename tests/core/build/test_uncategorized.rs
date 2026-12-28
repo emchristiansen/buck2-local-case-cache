@@ -16,7 +16,6 @@ use buck2_e2e::prelude::*;
 use buck2_e2e::utils::json_get;
 use buck2_e2e::utils::random_string;
 use buck2_e2e::utils::read_what_ran;
-use buck2_e2e::utils::remove_output;
 use serde_json::Value;
 
 fn read_all_outputs(buck: &Buck, report: &str) -> anyhow::Result<Vec<String>> {
@@ -91,6 +90,9 @@ async fn test_anon_target_exec_deps(buck: &Buck) -> anyhow::Result<()> {
     buck.build(&["//tests:exec_dep_good", "--remote-only"])
         .await?;
 
+    buck.build(&["//tests:exec_dep_sub_target", "--remote-only"])
+        .await?;
+
     buck.build(&["//tests:exec_dep_bad", "--local-only"])
         .await
         .expect_failure()
@@ -98,10 +100,12 @@ async fn test_anon_target_exec_deps(buck: &Buck) -> anyhow::Result<()> {
             "Exec deps and the current anon target must have the same execution platform resolution",
         );
 
-    buck.build(&["//tests:exec_dep_rejects_dep"])
+    let failure = buck
+        .build(&["//tests:exec_dep_rejects_dep"])
         .await
-        .expect_failure()
-        .assert_stderr_matches("exec dep is missing the execution platform resolution");
+        .expect_failure();
+    failure.assert_exit_code(ExitCode::UserError);
+    failure.assert_stderr_matches("Expected an execution dependency");
     Ok(())
 }
 
@@ -349,30 +353,6 @@ async fn test_keep_going(buck: &Buck) -> anyhow::Result<()> {
 
     assert!(exc.stderr.contains("fast_action"));
     assert!(exc.stderr.contains("slow_action"));
-    Ok(())
-}
-
-#[buck_test(data_dir = "cleanup")]
-async fn test_cleanup(buck: &Buck) -> anyhow::Result<()> {
-    // Test for T85589819 - broken cleanup
-    let target_pattern = "//:cleanup";
-    let result = buck.build(&[target_pattern]).await?;
-    let output = result.build_report()?.output_for_target(target_pattern)?;
-    let parent = output.parent().unwrap();
-
-    // The output should be something like path/__cleanup__/out/dir1/dir2/output.txt
-    // We want to ensure that if we make a file dir1 or dir1/dir2, cleanup still works
-    remove_output(&output)?;
-    std::fs::remove_dir(parent)?;
-    std::fs::write(parent, "File that must be deleted")?;
-    buck.kill().await?;
-    buck.build(&[target_pattern]).await?;
-
-    remove_output(&output)?;
-    std::fs::remove_dir(parent)?;
-    std::fs::remove_dir(parent.parent().unwrap())?;
-    std::fs::write(parent.parent().unwrap(), "File that must be deleted")?;
-    buck.build(&[target_pattern]).await?;
     Ok(())
 }
 

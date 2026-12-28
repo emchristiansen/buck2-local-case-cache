@@ -210,12 +210,12 @@ fn revalidate(
     out
 }
 
+/// The candidate offered first for `k` at `v`, which does not resolve there.
 fn candidate_at(graph: &VersionedGraph, k: DiceKey, v: VersionNumber) -> Candidate {
     match graph.get(VersionedGraphKey::new(v, k)) {
-        VersionedGraphResult::Unknown {
-            candidate: Some(candidate),
-            ..
-        } => candidate,
+        VersionedGraphResult::Unknown { mut candidates, .. } if !candidates.is_empty() => {
+            candidates.swap_remove(0)
+        }
         other => panic!("expected an Unknown with a candidate, got {other:?}"),
     }
 }
@@ -231,7 +231,18 @@ fn page_out(graph: &mut VersionedGraph, k: DiceKey, data_key: u128) {
 
 /// [`page_out`] committing under `policy`.
 fn page_out_under(graph: &mut VersionedGraph, k: DiceKey, data_key: u128, policy: EvictionPolicy) {
-    let to_evict: Vec<_> = graph
+    let to_evict = serialized(graph, k, data_key);
+    graph.commit_page_out(to_evict, policy);
+    graph.assert_consistent();
+}
+
+/// What a page-out that serialized `k`'s value to the row `data_key` has to commit.
+fn serialized(
+    graph: &VersionedGraph,
+    k: DiceKey,
+    data_key: u128,
+) -> Vec<(DiceKey, crate::value::PageOutResult)> {
+    let serialized: Vec<_> = graph
         .keys_to_page_out()
         .into_iter()
         .filter(|(candidate, _)| *candidate == k)
@@ -246,9 +257,8 @@ fn page_out_under(graph: &mut VersionedGraph, k: DiceKey, data_key: u128, policy
             )
         })
         .collect();
-    assert!(!to_evict.is_empty(), "{k:?} has no page-out candidate");
-    graph.commit_page_out(to_evict, policy);
-    graph.assert_consistent();
+    assert!(!serialized.is_empty(), "{k:?} has no page-out candidate");
+    serialized
 }
 
 /// A write that is a trace of the same circumstances as the stored certificate reuses the stored
@@ -400,8 +410,12 @@ fn a_dep_less_recompute_under_the_same_epsilon_adopts_the_stored_revision() {
     assert!(same_allocation);
     let v2 = dirty(&mut graph, root, key(1));
     match graph.get(VersionedGraphKey::new(v2, key(1))) {
-        VersionedGraphResult::Unknown { candidate, .. } => {
-            assert!(candidate.is_none_or(|c| !c.revalidatable));
+        VersionedGraphResult::Unknown {
+            candidates,
+            epsilon,
+            ..
+        } => {
+            assert!(candidates.iter().all(|c| c.cert.epsilon != epsilon));
         }
         other => panic!("a dirty ends the trace, got {other:?}"),
     }
@@ -474,10 +488,10 @@ fn a_dirtied_key_offers_a_stale_candidate() {
     let v3 = dirty(&mut graph, root, key(1));
     match graph.get(VersionedGraphKey::new(v3, key(1))) {
         VersionedGraphResult::Unknown {
-            candidate: Some(candidate),
+            candidates,
             epsilon,
             ..
-        } => assert_ne!(candidate.cert.epsilon, epsilon),
+        } if candidates.len() == 1 => assert_ne!(candidates[0].cert.epsilon, epsilon),
         other => panic!("expected a stale candidate, got {other:?}"),
     }
     // Recomputing to the same value under the new ε re-finds the revision and re-attaches.
@@ -582,6 +596,37 @@ fn on_memory_pressure_page_out_keeps_the_values_it_writes_resident() {
         stored_data_key(&graph, key(1), v2),
         Some(DataKey::testing_new(0x1))
     );
+}
+
+/// A commit hands back only the handles that may be the last to their values. Page-out's
+/// handle to a value the graph keeps is not one: held past the commit, it would keep the
+/// value alive through a later eviction.
+#[test]
+fn a_commit_hands_back_the_handles_that_may_be_the_last() {
+    let (mut graph, root) = with_leaf();
+    let v2 = graph.head(root);
+    let evict_on_idle = EvictionPolicy::OnIdle(EvictionStrategy::Default);
+
+    compute(&mut graph, key(1), v2, value(7));
+    let kept = serialized(&graph, key(1), 0x1);
+    let handles = graph.commit_page_out(
+        kept,
+        EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+    );
+    assert_eq!((handles.evicted.len(), handles.stale.len()), (0, 0));
+
+    compute(&mut graph, key(2), v2, value(8));
+    let evicted = serialized(&graph, key(2), 0x2);
+    let handles = graph.commit_page_out(evicted, evict_on_idle);
+    assert_eq!((handles.evicted.len(), handles.stale.len()), (1, 0));
+
+    compute(&mut graph, key(3), v2, value(9));
+    let replaced = serialized(&graph, key(3), 0x3);
+    let v3 = inject(&mut graph, root, key(0), 200);
+    compute(&mut graph, key(3), v3, value(10));
+    let handles = graph.commit_page_out(replaced, evict_on_idle);
+    assert_eq!((handles.evicted.len(), handles.stale.len()), (0, 1));
+    graph.assert_consistent();
 }
 
 /// A recomputed value is written by the next page-out but stays resident, backed by its row,
@@ -818,9 +863,7 @@ fn deleting_a_branch_releases_its_values_and_retains_nothing_written_from_it() {
     );
 
     match graph.get(VersionedGraphKey::new(child_v2, key(1))) {
-        VersionedGraphResult::Unknown {
-            candidate: None, ..
-        } => {}
+        VersionedGraphResult::Unknown { candidates, .. } if candidates.is_empty() => {}
         other => panic!("a deleted branch resolves nothing, got {other:?}"),
     }
     let late = value(3);

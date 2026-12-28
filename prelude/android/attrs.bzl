@@ -228,7 +228,7 @@ Note: If you set this parameter, you must setup your NDK, otherwise Buck build w
             default = False,
             doc = """With the relinker, packages the native libraries before relinking them and relinks them in parallel, so steps that read the APK (such as Redex) need not wait for the relinks. \
 The relinked libraries are the `[relinked_libs]` sub-target, listed in `[relinked_libs_manifest]`; an apk_genrule running `combine_apk_with_relinked_libs` swaps them in, and only its output carries the shipped libraries. \
-This target's own APK and its `[native_libs]` directory (forwarded unchanged by every apk_genrule) hold the libraries before the relinker (with `gator.monogatorade`, stand-ins that hold no code: each library's link stub with the class names Redex would find in it), while its `[unstripped_native_libraries*]`, `linker_*` sub-targets and `unstripped_shared_libraries` describe the libraries that ship, as do its per-library `[native_libs][<soname>]` sub-targets except under late Gatorade, where they are the relinks before it: symbolicate and debug a combined target, not this one, and read `[relinked_libs]` for the shipped libraries. \
+This target's own APK and its `[native_libs]` directory (forwarded unchanged by every apk_genrule) hold the libraries before the relinker (with `gator.gto`, stand-ins that hold no code: each library's link stub with the class names Redex would find in it), while its `[unstripped_native_libraries*]`, `linker_*` sub-targets and `unstripped_shared_libraries` describe the libraries that ship, as do its per-library `[native_libs][<soname>]` sub-targets except under late Gatorade, where they are the relinks before it: symbolicate and debug a combined target, not this one, and read `[relinked_libs]` for the shipped libraries. \
 Ignored without the relinker, with any exopackage mode, or with `native_library_pick_first`. \
 Under BOLT, BTI link reports (`fbandroid.enable_bti_link_reports`) describe the relink before BOLT.""",
         ),
@@ -241,7 +241,7 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
         ),
         "dex_compression": attrs.option(attrs.enum(DexStore), default = None, doc = ""),
         "disable_pre_dex": attrs.bool(default = False, doc = ""),
-        "duplicate_class_checker_enabled": attrs.bool(default = False, doc = ""),
+        "duplicate_class_checker_enabled": attrs.bool(default = True, doc = ""),
         "duplicate_resource_behavior": attrs.enum(
             DuplicateResourceBehaviour,
             default = "allow_by_default",
@@ -268,6 +268,10 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
             default = False, # @oss-enable
             doc = "Bake `assets/BuildInfo.json` with the buck2 `BUCK_BUILD_ID` into the APK so an installed build can be resolved back to its buck2 build and source commit. On by default for non-release builds in fbsource; set this attribute to `False` to disable. The `apk_build` action invokes a toolchain-provided generator to write the file, so the baked id refreshes when the APK content changes and a no-op rebuild reuses a prior (equally valid) id.",
         ),
+        "include_build_info_file_in_release": attrs.bool(
+            default = False,
+            doc = "Also bake `assets/BuildInfo.json` when `package_type` is `release`, for a debuggable build that only uses release packaging (for example to shrink it). Has no effect when `include_build_info_file` is `False`. Leave it `False` for a build that ships to users.",
+        ),
         "includes_vector_drawables": attrs.bool(
             default = False,
             doc = "When calling AAPT during the packaging process, pass the --no-version-vectors flag which ensures that any vector drawables which make use of the Android support library are backwards compatible with Android 4.4 and earlier.",
@@ -285,7 +289,7 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
             key = attrs.string(),
             value = attrs.any(),
             default = {},
-            doc = "Insert values into the packaged AndroidManifest.xml file. Valid values are min_sdk_version, target_sdk_version, version_code, version_name, and debug_mode.",
+            doc = "Insert values into the packaged AndroidManifest.xml file. Valid values are min_sdk_version, target_sdk_version, version_code, version_name, debug_mode, namespace, and application_id. When the `manifest_skeleton` declares no `<uses-sdk>` versions, the manifest merger checks the libraries' manifests against min_sdk_version and target_sdk_version, as Gradle does with minSdk and targetSdk. namespace is the package of the merged manifest, and so of the app's R class, as Gradle's namespace is; the `manifest_skeleton` then needs no `package` attribute. application_id replaces that package as Gradle's applicationId does: the app is installed as it and `${applicationId}` in manifests becomes it, while class names in the manifest and the R class stay in the namespace.",
         ),
         "manifest_skeleton": attrs.option(
             attrs.one_of(attrs.transition_dep(cfg = cpu_transition), attrs.source()),

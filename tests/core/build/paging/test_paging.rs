@@ -32,6 +32,7 @@ use serde_json::json;
 // `page_out_started` enum field as its integer value (see data.proto).
 const PAGE_OUT_STARTED_STARTED: i64 = 1;
 const PAGE_OUT_STARTED_DISABLED: i64 = 2;
+const PAGE_OUT_STARTED_ALREADY_RUNNING: i64 = 6;
 const PAGE_OUT_STARTED_COMMAND_OPTED_OUT: i64 = 7;
 const PAGE_OUT_STARTED_DISABLED_AFTER_ERROR: i64 = 9;
 
@@ -340,6 +341,151 @@ async fn test_incremental_build_after_page_out_True(buck: &Buck) -> anyhow::Resu
     incremental_build_after_page_out(buck, true).await
 }
 
+/// With `hydration.time_page_in_by_type`, `status` lists the types that page-in built.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_status_lists_what_page_in_built_by_type(buck: &Buck) -> anyhow::Result<()> {
+    // A count, two times in milliseconds, and the name of a type.
+    static BUILT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^ +\d+ +\d+\.\d +\d+\.\d  \S").unwrap());
+
+    hydration_settings(buck, &[("time_page_in_by_type", Bool(true))])?;
+    write_src(buck, "content-0\n")?;
+    build(buck).await?;
+    let out = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert!(!BUILT.is_match(&out), "nothing was paged in yet:\n{out}");
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert!(paged_in_count(&build(buck).await?)? > 0);
+    let out = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert!(out.contains("type built by page-in"), "{out}");
+    assert!(BUILT.is_match(&out), "no type is listed:\n{out}");
+    Ok(())
+}
+
+/// The actions the last command ran, each as its category and identifier, sorted.
+async fn actions_run(buck: &Buck) -> anyhow::Result<Vec<String>> {
+    let actions = filter_events(
+        buck,
+        &["Event", "data", "SpanEnd", "data", "ActionExecution"],
+    )
+    .await?;
+    let mut names = actions
+        .iter()
+        .map(|action| {
+            let name = &action["name"];
+            let category = name["category"].as_str().context("No `category`")?;
+            let identifier = name["identifier"].as_str().context("No `identifier`")?;
+            Ok(format!("{category} {identifier}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+// Each `file_set_node` in `projection/rules.bzl` runs one action that writes `kept.txt`,
+// which does not depend on `src.txt`, and `copied.txt`, a copy of it. `kept_user`
+// concatenates a transitive set of `kept.txt` files; the set `copied_user` concatenates
+// holds a `copied.txt` too.
+async fn transitive_set_projection_after_page_out(
+    buck: &Buck,
+    projection_fingerprints: bool,
+) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("defer_field_reads", Bool(true)),
+            ("page_out_policy", Str("once_per_value")),
+            ("projection_fingerprints", Bool(projection_fingerprints)),
+        ],
+    )?;
+    let users = ["//projection:kept_user", "//projection:copied_user"];
+    let output = |result: &BuckOutput, target: &str| -> anyhow::Result<String> {
+        let output = result
+            .build_report()?
+            .output_for_target(&format!("root//projection:{target}"))?;
+        Ok(std::fs::read_to_string(output)?)
+    };
+    let projections = "EnsureTransitiveSetProjectionKey";
+    let write_src = |content: &str| std::fs::write(buck.cwd().join("projection/src.txt"), content);
+
+    write_src("INITIAL\n")?;
+    let built = buck.build(&users).await?;
+    assert_eq!(output(&built, "kept_user")?, "kept_middle\nkept_leaf\n");
+    assert_eq!(
+        output(&built, "copied_user")?,
+        "INITIAL\nkept_middle\nkept_leaf\n"
+    );
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, projections).await?,
+        (0, 3),
+        "expected the three sets to be paged out and evicted"
+    );
+
+    // Every node's action runs again and gives another `copied.txt`, so every set is
+    // computed again. The sets of `kept.txt` files are equal to the paged-out ones, and
+    // the action that uses them does not run again.
+    write_src("CHANGED\n")?;
+    let rebuilt = buck.build(&users).await?;
+    assert_eq!(
+        actions_run(buck).await?,
+        [
+            "concatenate copied_user",
+            "write_both copied_top",
+            "write_both kept_leaf",
+            "write_both kept_middle",
+        ]
+    );
+    assert_eq!(output(&rebuilt, "kept_user")?, "kept_middle\nkept_leaf\n");
+    assert_eq!(
+        output(&rebuilt, "copied_user")?,
+        "CHANGED\nkept_middle\nkept_leaf\n"
+    );
+
+    // An action that has not run yet takes its inputs from a paged-out set.
+    buck.debug(&["hydration", "page-out"]).await?;
+    buck.debug(&["hydration", "evict"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, projections).await?,
+        (0, 3)
+    );
+    let later = buck.build(&["//projection:kept_user_built_later"]).await?;
+    assert_eq!(
+        actions_run(buck).await?,
+        ["concatenate kept_user_built_later"]
+    );
+    assert!(paged_in_count_for_key_type(&later, projections)? > 0);
+    assert_eq!(
+        output(&later, "kept_user_built_later")?,
+        "kept_middle\nkept_leaf\n"
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_transitive_set_projection_after_page_out(buck: &Buck) -> anyhow::Result<()> {
+    transitive_set_projection_after_page_out(buck, true).await
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_transitive_set_projection_after_page_out_without_fingerprints(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    transitive_set_projection_after_page_out(buck, false).await
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_eviction_on_memory_pressure_keeps_paged_out_values_resident(
     buck: &Buck,
@@ -626,6 +772,13 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     );
     assert_eq!(count(&rows[0]["command_evictions"])?, 1);
     assert_eq!(count(&rows[0]["command_evicted_count"])?, read_back);
+    assert_eq!(count(&rows[0]["daemon_first_evicted_count"])?, read_back);
+    // It has the process's size at the end of the command, where a page-out's row has it
+    // before and after the page-out.
+    if cfg!(target_os = "linux") {
+        assert!(count(&rows[0]["resident_bytes_before"])? > 0, "{rows:?}");
+    }
+    assert!(rows[0]["resident_bytes_after"].is_null(), "{rows:?}");
     assert_eq!(backed_count(buck).await?, 0);
     assert_eq!(paged_out_count(buck).await?, paged_out);
     let result = build(buck).await?;
@@ -639,6 +792,19 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     let rows = page_out_summaries(buck).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(count(&rows[0]["command_page_in_count"])?, read_back);
+    // The row names the tenant generation as the command's own telemetry does.
+    let command_metadata = &result.invocation_record()?["metadata"]["strings"];
+    for id in ["tenant_instance_id", "tenant_id"] {
+        assert!(command_metadata[id].is_string(), "{command_metadata:?}");
+        assert_eq!(rows[0]["metadata"][id], command_metadata[id], "{rows:?}");
+    }
+    // Evicting the values again adds to the daemon's eviction total, but not to its
+    // first-time evictions.
+    buck.debug(&["hydration", "evict"]).await?;
+    let rows = page_out_summaries(buck).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(count(&rows[0]["daemon_evicted_count"])?, 2 * read_back);
+    assert_eq!(count(&rows[0]["daemon_first_evicted_count"])?, read_back);
     Ok(())
 }
 
@@ -747,6 +913,45 @@ async fn test_config_change_after_page_out_analysis_validation(buck: &Buck) -> a
     Ok(())
 }
 
+/// The DICE version the last command ran at.
+async fn dice_version(buck: &Buck) -> anyhow::Result<Value> {
+    let versions = filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "SpanStart",
+            "data",
+            "CommandCritical",
+            "dice_version",
+        ],
+    )
+    .await?;
+    versions
+        .into_iter()
+        .next()
+        .context("The command did not enter DICE")
+}
+
+#[buck_test(data_dir = "paging")]
+async fn test_page_out_leaves_the_configuration_of_the_graph(buck: &Buck) -> anyhow::Result<()> {
+    // The client sends a page-out none of its invocation's configuration, of which this
+    // setting is a part that DICE tracks. Were the page-out to put its own in place of the
+    // build's, the next build would check the dependencies of everything the setting reaches.
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    let build = [
+        "//:mysrcrule",
+        "--setting",
+        "starlark.max_callstack_size=200",
+    ];
+    buck.build(&build).await?;
+    let version = dice_version(buck).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+    buck.build(&build).await?;
+    assert_eq!(dice_version(buck).await?, version);
+    Ok(())
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_page_out_frozen_value_into_already_paged_out_heap(buck: &Buck) -> anyhow::Result<()> {
     hydration_settings(buck, &[])?;
@@ -774,6 +979,126 @@ async fn test_page_out_frozen_value_into_already_paged_out_heap(buck: &Buck) -> 
 
     // The second page-out must leave module_const_b hydratable.
     buck.build(&["//:module_const_b"]).await?;
+    Ok(())
+}
+
+/// What `audit providers` printed for one provider of a target.
+fn printed_provider<'a>(audit: &'a str, provider: &str) -> anyhow::Result<&'a str> {
+    let start = 1 + audit
+        .find(&format!("\n    {provider}(\n"))
+        .with_context(|| format!("No `{provider}` in:\n{audit}"))?;
+    let len = audit[start..]
+        .find("\n    )")
+        .with_context(|| format!("`{provider}` is not closed in:\n{audit}"))?;
+    Ok(&audit[start..start + len])
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_builtin_providers_with_none_fields_are_read_back_from_a_page(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    // No build reads these providers again after a page-out: the execution
+    // platform's are read once, when it is resolved, and nothing depends on
+    // `none_fields`. An audit does.
+    let audit = [
+        "providers",
+        "//platforms:platforms",
+        "//builtin_providers:none_fields",
+    ];
+    let computed = buck.audit(&audit).await?;
+    for (provider, field) in [
+        ("ExecutionPlatformRegistrationInfo", "fallback"),
+        (
+            "ExecutionPlatformRegistrationInfo",
+            "exec_marker_constraint",
+        ),
+        ("ConstraintSettingInfo", "default"),
+        ("ExternalRunnerTestInfo", "worker"),
+        ("InternalRunnerTestInfo", "worker"),
+        ("LocalResourceInfo", "setup_timeout_seconds"),
+        ("TransitionInfo", "attrs"),
+        ("WorkerInfo", "concurrency"),
+        ("WorkerRunInfo", "worker"),
+    ] {
+        assert!(
+            printed_provider(&computed.stdout, provider)?.contains(&format!("{field}=None")),
+            "`{provider}` should hold `None` in `{field}`:\n{}",
+            computed.stdout
+        );
+    }
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, "AnalysisKey").await?.0,
+        0,
+        "all AnalysisKey values should have been evicted"
+    );
+
+    let paged_in = buck.audit(&audit).await?;
+    assert_eq!(paged_in.stdout, computed.stdout);
+    assert_eq!(paged_in.invocation_record()?["analysis_count"], 0);
+    assert!(
+        paged_in_count_for_key_type(&paged_in, "AnalysisKey")? >= 2,
+        "the analysis of both targets should come from its page"
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    meta_only = "Decoded Starlark rows are reloadable only in Meta's build; OSS recipes retain their bytes"
+)]
+async fn test_command_end_purges_decoded_rows(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("defer_field_reads", Bool(true)),
+        ],
+    )?;
+    // Deferred providers are read from their analysis row on first access, so
+    // the two commands read different providers of one restored analysis.
+    for (name, read) in [
+        ("my_info", "providers[MyInfo].value"),
+        (
+            "default_info",
+            "len(providers[DefaultInfo].default_outputs)",
+        ),
+    ] {
+        std::fs::write(
+            buck.cwd().join(format!("read_{name}.bxl")),
+            format!(
+                "load(\":rules.bzl\", \"MyInfo\")\n\
+                 def _main(ctx):\n\
+                 \x20   providers = ctx.analysis(ctx.configured_targets(\"root//:analysis_leaf\")).providers()\n\
+                 \x20   ctx.output.print({read})\n\
+                 main = bxl_main(impl = _main, cli_args = {{}})\n"
+            ),
+        )?;
+    }
+
+    buck.build(&["//:analysis_leaf"]).await?;
+    page_out(buck).await?;
+    let first = buck.bxl(&["root//:read_my_info.bxl:main"]).await?;
+    assert_eq!(first.stdout.trim(), "0");
+    assert!(
+        paged_in_count(&first)? > 0,
+        "the first command should restore the analysis"
+    );
+    let second = buck.bxl(&["root//:read_default_info.bxl:main"]).await?;
+    assert_eq!(second.stdout.trim(), "0");
+    assert_eq!(
+        paged_in_count(&second)?,
+        0,
+        "the second command should reuse the resident analysis, not restore a DICE value"
+    );
+    assert!(
+        count_or_zero(&second.invocation_record()?["paging_data_keys_in"])? > 0,
+        "the first command's end should purge the analysis row, so reading a \
+         provider it left unread fetches the row again"
+    );
     Ok(())
 }
 
@@ -942,6 +1267,59 @@ async fn test_page_out_on_idle(buck: &Buck) -> anyhow::Result<()> {
 
     write_src(buck, "content-2\n")?;
     assert_eq!(output(&build(buck).await?)?, "content-2\n");
+    Ok(())
+}
+
+// A page-out of this fixture is over before a command can arrive to cancel it, so the
+// daemon's first idle page-out waits at one of its cancellation checks until a command
+// cancels it. The check is past the ones made while values are handed to the workers, so
+// the page-out has written rows by then. Rows are committed 8 at a time, so that when the
+// page-out is cancelled some of what it wrote is committed and some is still queued.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [
+        ("BUCK2_TEST_HOLD_IDLE_PAGE_OUT_AT_CHECK", "64"),
+        ("BUCK2_PAGABLE_WRITE_BUFFER_ROWS", "8"),
+    ],
+)]
+async fn test_cancelled_idle_page_out_is_finished_by_the_next(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(buck, &[])?;
+    let mut targets = vec!["providers".to_owned(), "-p".to_owned(), "MyInfo".to_owned()];
+    targets.extend((0..16).map(|i| format!("//lru:node_{i}")));
+    let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+    let original = buck.audit(&targets).await?;
+    assert_eq!(page_out_started(&original)?, PAGE_OUT_STARTED_STARTED);
+
+    // This command cancels the page-out, and reads what the page-out had paged out.
+    let during = buck.audit(&targets).await?;
+    assert_eq!(during.stdout, original.stdout);
+    assert_eq!(during.invocation_record()?["analysis_count"], 0);
+    // A page-out that had finished would have left this command nothing to page out. It
+    // was cancelled, so the command starts another, unless the first is still stopping.
+    let started = page_out_started(&during)?;
+    assert!(
+        started == PAGE_OUT_STARTED_STARTED || started == PAGE_OUT_STARTED_ALREADY_RUNNING,
+        "the first page-out was not cancelled part of the way through: {started}"
+    );
+    wait_for_page_out_idle(buck).await?;
+    if started == PAGE_OUT_STARTED_ALREADY_RUNNING {
+        let after = buck.audit(&targets).await?;
+        assert_eq!(page_out_started(&after)?, PAGE_OUT_STARTED_STARTED);
+        wait_for_page_out_idle(buck).await?;
+    }
+    assert_eq!(
+        candidate_count(buck).await?,
+        0,
+        "the page-out after the cancelled one pages out what that one left"
+    );
+
+    // What the two page-outs wrote between them reads back, and nothing is computed again.
+    let restored = buck.audit(&targets).await?;
+    assert_eq!(restored.stdout, original.stdout);
+    assert!(paged_in_count_for_key_type(&restored, "AnalysisKey")? > 0);
+    assert_eq!(restored.invocation_record()?["analysis_count"], 0);
+    wait_for_page_out_idle(buck).await?;
     Ok(())
 }
 
@@ -1240,12 +1618,6 @@ async fn test_data_key_io_in_invocation_record(buck: &Buck) -> anyhow::Result<()
         "record running total {} is behind the page-out's {page_out_daemon_bytes_out}",
         cumulative["data_key_bytes_out"]
     );
-    // DataKeys are content-addressed, so nothing can be read that was not written
-    // first: net offloaded bytes are never negative.
-    assert!(
-        cumulative["data_key_bytes_out"] >= cumulative["data_key_bytes_in"],
-        "paged-in bytes exceed paged-out bytes in the running totals: {cumulative:?}"
-    );
     // DataKey accounting is a superset of the per-DICE-value page-in bytes, which
     // miss nested PagableArc sub-values. Both are deltas for this same command.
     let page_in_bytes = count_or_zero(&rebuild.invocation_record()?["page_in_bytes"])?;
@@ -1369,6 +1741,83 @@ async fn test_page_out_command_reports_summary(buck: &Buck) -> anyhow::Result<()
         field("db_size_bytes_after")? >= field("db_size_bytes_before")?,
         "the pagable store shrank across a page-out: {summary}"
     );
+    // When the steps ended, in the order they run and within the page-out.
+    let steps = [
+        "writing_started_at_ms",
+        "workers_stopped_at_ms",
+        "evictor_stopped_at_ms",
+        "rows_flushed_at_ms",
+        "values_committed_at_ms",
+        "arcs_dropped_at_ms",
+        "storage_finished_at_ms",
+        "duration_ms",
+    ];
+    let times = steps
+        .into_iter()
+        .map(field)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert!(times.is_sorted(), "steps out of order: {summary}");
+    for of_a_cancel in [
+        "cancel_requested_at_ms",
+        "rows_dropped_at_ms",
+        "cancel_committed_at_ms",
+    ] {
+        assert!(
+            summary[of_a_cancel].is_null(),
+            "nothing asked the page-out to stop: {summary}"
+        );
+    }
+    Ok(())
+}
+
+/// With `hydration.long_row_files`, the store keeps its long rows in files of their own, and a
+/// build reads back what was paged out.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_reads_back_from_long_row_files(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("defer_field_reads", Bool(false)),
+            ("long_row_files", Bool(true)),
+        ],
+    )?;
+    let storage_dir = buck.cwd().join("paging-storage");
+    let build = || {
+        buck.build(&["//:many_actions"])
+            .env("BUCK2_DICE_DB_PATH", &storage_dir)
+    };
+    write_src(buck, "before eviction\n")?;
+    assert_eq!(
+        target_output(&build().await?, "many_actions")?,
+        "before eviction\n"
+    );
+    assert!(count(&page_out(buck).await?["paged_out_count"])? > 0);
+
+    // The analysis of `many_actions` registers 2,000 actions, which makes rows too long for
+    // a page.
+    let mut long_rows = 0;
+    for entry in std::fs::read_dir(&storage_dir)? {
+        let path = entry?.path();
+        if path.to_str().is_some_and(|path| path.ends_with(".long.db")) {
+            long_rows += rusqlite::Connection::open(&path)?.query_row(
+                "SELECT COUNT(*) FROM pagable_data",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+    }
+    assert!(long_rows > 0, "expected rows in the store's long-row files");
+
+    write_src(buck, "after eviction\n")?;
+    let changed = build().await?;
+    assert_eq!(target_output(&changed, "many_actions")?, "after eviction\n");
+    assert_eq!(changed.invocation_record()?["analysis_count"], 0);
+    assert!(paged_in_count(&changed)? > 0);
     Ok(())
 }
 

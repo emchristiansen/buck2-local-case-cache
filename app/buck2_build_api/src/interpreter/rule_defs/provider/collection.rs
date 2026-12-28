@@ -29,10 +29,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
-use starlark::pagable::SmallMapKeyDeserialize;
-use starlark::pagable::StarlarkDeserialize;
-use starlark::pagable::StarlarkDeserializeContext;
 use starlark::static_starlark_value;
 use starlark::values::AllocFrozenRepresentation;
 use starlark::values::AllocRepresentation;
@@ -60,7 +56,6 @@ use starlark::values::ValueTyped;
 use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
-use starlark_map::Hashed;
 
 use crate::actions::impls::json::SerializeOrFail;
 use crate::interpreter::rule_defs::provider::DefaultInfo;
@@ -117,8 +112,7 @@ pub struct ProviderCollection<'v> {
 /// pagable-only (`buck2_core` cannot depend on `starlark`), so the
 /// `BuckMutInsertionMap<K, V>: StarlarkSerialize/Deserialize` blanket can't apply
 /// directly to the inner type. The newtype gets `StarlarkPagable` via
-/// `StarlarkPagableViaPagable` and provides the matching
-/// [`SmallMapKeyDeserialize`] impl.
+/// `StarlarkPagableViaPagable`.
 #[derive(
     Debug,
     Allocative,
@@ -143,15 +137,6 @@ impl std::ops::Deref for CollectionKey {
 impl starlark_map::Equivalent<CollectionKey> for ProviderId {
     fn equivalent(&self, key: &CollectionKey) -> bool {
         self == key.0.as_ref()
-    }
-}
-
-impl<'fv> SmallMapKeyDeserialize<'fv> for CollectionKey {
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-    ) -> starlark::Result<Hashed<Self>> {
-        let k = Self::starlark_deserialize(ctx)?;
-        Ok(Hashed::new(k))
     }
 }
 
@@ -396,17 +381,7 @@ impl ProviderCollection<'static> {
 /// ....
 /// collection.get(FooInfo) # None if absent, a FooInfo instance if present
 /// ```
-#[starlark_module]
-fn provider_collection_methods(builder: &mut MethodsBuilder) {
-    fn get<'v>(
-        this: &ProviderCollection<'v>,
-        index: &'v dyn ProviderCallableLike,
-    ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
-        Ok(this.get(index)?)
-    }
-}
-
-#[starlark_value(type = "ProviderCollection", frozen_vtable, alloc = by_hand, methods = provider_collection_methods)]
+#[starlark_value(type = "ProviderCollection", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
     fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
         Ok(this.require(index)?)
@@ -414,6 +389,14 @@ impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
 
     fn is_in(this: &Self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
         Ok(this.has(other)?)
+    }
+
+    #[starlark(method)]
+    fn get(
+        this: &ProviderCollection<'v>,
+        index: &'v dyn ProviderCallableLike,
+    ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
+        Ok(this.get(index)?)
     }
 }
 

@@ -17,6 +17,7 @@
 
 //! Instruction implementations.
 
+use std::cmp;
 use std::cmp::Ordering;
 use std::marker;
 
@@ -65,6 +66,7 @@ use crate::eval::compiler::stmt::add_assign;
 use crate::eval::compiler::stmt::bit_or_assign;
 use crate::eval::compiler::stmt::possible_gc;
 use crate::eval::runtime::arguments::ResolvedArgName;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::eval::runtime::profile::instant::ProfilerInstant;
 use crate::eval::runtime::slots::LocalCapturedSlotId;
@@ -77,11 +79,15 @@ use crate::values::any_complex::StarlarkAnyComplex;
 use crate::values::dict::Dict;
 use crate::values::int::pointer_i32::PointerI32;
 use crate::values::layout::value_not_special::ValueNotSpecial;
+use crate::values::range::Range;
 use crate::values::string::dot_format::format_one;
 use crate::values::string::interpolation::percent_s_one;
+use crate::values::traits::IterNextPairKind;
 use crate::values::types::any_array::AnyArray;
 use crate::values::types::known_methods::KnownMethod;
 use crate::values::types::list::value::ListData;
+use crate::values::types::list::value::ListRepr;
+use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// Instructions which either fail or proceed to the following instruction,
@@ -287,33 +293,88 @@ impl<'v> InstrNoFlowImpl<'v> for InstrUnpackImpl {
         (source, target): &(BcSlotIn, ValueTyped<'v, AnyArray<BcSlotOut>>),
     ) -> crate::Result<()> {
         let v = frame.get_bc_slot(*source);
-        let nvl = v.length()?;
-        if nvl != target.len() as i32 {
-            return Err(crate::Error::new_other(
-                AssignError::IncorrectNumberOfValueToUnpack(target.len() as i32, nvl),
-            ));
+        let items = match Tuple::from_value(v) {
+            Some(tuple) => tuple.content(),
+            None => match ListRepr::of_value(v) {
+                // SAFETY: the items are copied to the frame before anything else runs.
+                Some(list) => unsafe { list.content() },
+                None => return unpack_iterable(eval, frame, v, target),
+            },
+        };
+        if items.len() != target.len() {
+            return Err(unpack_wrong_length(target.len(), items.len() as i32));
         }
-        let mut i = 0;
-        for item in v.iterate(eval.heap())? {
-            if i >= target.len() {
-                return Err(internal_error!(
-                    "iterate() produced more items than length() reported (expected {}, got at least {})",
-                    target.len(),
-                    i + 1
-                ));
-            }
-            frame.set_bc_slot(target[i], item);
-            i += 1;
-        }
-        if i != target.len() {
-            return Err(internal_error!(
-                "iterate() produced fewer items than length() reported (expected {}, got {})",
-                target.len(),
-                i
-            ));
+        for (slot, item) in target.iter().zip(items) {
+            frame.set_bc_slot(*slot, *item);
         }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_pair_item<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
+    frame: BcFramePtr<'v>,
+    item: Value<'v>,
+    targets: &[BcSlotOut; 2],
+    span: &FrameSpan<'v>,
+) -> crate::Result<()> {
+    if let Some(list) = ListRepr::of_value(item)
+        // SAFETY: the items are copied to the frame before anything else runs.
+        && let [first, second] = unsafe { list.content() }
+    {
+        frame.set_bc_slot(targets[0], *first);
+        frame.set_bc_slot(targets[1], *second);
+        return Ok(());
+    }
+    unpack_iterable(eval, frame, item, targets).map_err(|mut e| {
+        e.set_span(span.span.span(), &span.span.file().as_ref().0);
+        e
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_wrong_length(expected: usize, got: i32) -> crate::Error {
+    crate::Error::new_other(AssignError::IncorrectNumberOfValueToUnpack(
+        expected as i32,
+        got,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_iterable<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
+    frame: BcFramePtr<'v>,
+    v: Value<'v>,
+    target: &[BcSlotOut],
+) -> crate::Result<()> {
+    let nvl = v.length()?;
+    if nvl != target.len() as i32 {
+        return Err(unpack_wrong_length(target.len(), nvl));
+    }
+    let mut i = 0;
+    for item in v.iterate(eval.heap())? {
+        if i >= target.len() {
+            return Err(internal_error!(
+                "iterate() produced more items than length() reported (expected {}, got at least {})",
+                target.len(),
+                i + 1
+            ));
+        }
+        frame.set_bc_slot(target[i], item);
+        i += 1;
+    }
+    if i != target.len() {
+        return Err(internal_error!(
+            "iterate() produced fewer items than length() reported (expected {}, got {})",
+            target.len(),
+            i
+        ));
+    }
+    Ok(())
 }
 
 impl<'v> InstrNoFlowImpl<'v> for InstrArrayIndexImpl {
@@ -917,13 +978,17 @@ pub(crate) struct InstrDictOfConstsImpl;
 pub(crate) struct InstrDictConstKeysImpl;
 pub(crate) struct InstrDictNPopImpl;
 pub(crate) struct InstrListNewImpl;
+pub(crate) struct InstrListNewSizedImpl;
 pub(crate) struct InstrDictNewImpl;
+pub(crate) struct InstrDictNewSizedImpl;
 
 pub(crate) type InstrTupleNPop = InstrNoFlow<InstrTupleNPopImpl>;
 pub(crate) type InstrListNew = InstrNoFlow<InstrListNewImpl>;
+pub(crate) type InstrListNewSized = InstrNoFlow<InstrListNewSizedImpl>;
 pub(crate) type InstrListNPop = InstrNoFlow<InstrListNPopImpl>;
 pub(crate) type InstrListOfConsts = InstrNoFlow<InstrListOfConstsImpl>;
 pub(crate) type InstrDictNew = InstrNoFlow<InstrDictNewImpl>;
+pub(crate) type InstrDictNewSized = InstrNoFlow<InstrDictNewSizedImpl>;
 pub(crate) type InstrDictOfConsts = InstrNoFlow<InstrDictOfConstsImpl>;
 pub(crate) type InstrDictConstKeys = InstrNoFlow<InstrDictConstKeysImpl>;
 pub(crate) type InstrDictNPop = InstrNoFlow<InstrDictNPopImpl>;
@@ -1085,8 +1150,61 @@ impl<'v> InstrNoFlowImpl<'v> for InstrDictNewImpl {
     }
 }
 
+/// The room to give a collection that gets one entry at most per item of `over`: how many
+/// items `over` says iterating it yields, or none if it does not say.
+fn iterated_capacity<'v>(over: Value<'v>) -> usize {
+    // A range holds no items, so a long one says nothing about the memory in use: past
+    // this length the collection grows as it is filled.
+    const MAX_RANGE_PREALLOC: usize = 1024;
+    match over.get_ref().iter_size_hint(0) {
+        (_, Some(items)) if items <= MAX_RANGE_PREALLOC || !over.has_representation::<Range>() => {
+            items
+        }
+        _ => 0,
+    }
+}
+
+/// An empty dict, with the room [`iterated_capacity`] gives for the value about to be
+/// iterated over.
+impl<'v> InstrNoFlowImpl<'v> for InstrDictNewSizedImpl {
+    type Arg = (BcSlotIn, BcSlotOut);
+
+    #[inline(always)]
+    fn run_with_args(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        _: BcPtrAddr,
+        (over, target): &(BcSlotIn, BcSlotOut),
+    ) -> crate::Result<()> {
+        let room = iterated_capacity(frame.get_bc_slot(*over));
+        let dict = eval.heap().alloc(Dict::new(SmallMap::with_capacity(room)));
+        frame.set_bc_slot(*target, dict.to_value());
+        Ok(())
+    }
+}
+
+/// An empty list, with the room [`iterated_capacity`] gives for the value about to be
+/// iterated over.
+impl<'v> InstrNoFlowImpl<'v> for InstrListNewSizedImpl {
+    type Arg = (BcSlotIn, BcSlotOut);
+
+    #[inline(always)]
+    fn run_with_args(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        _: BcPtrAddr,
+        (over, target): &(BcSlotIn, BcSlotOut),
+    ) -> crate::Result<()> {
+        let room = iterated_capacity(frame.get_bc_slot(*over));
+        let list = eval.heap().alloc_list_with_capacity(room).to_value();
+        frame.set_bc_slot(*target, list);
+        Ok(())
+    }
+}
+
 pub(crate) struct InstrComprListAppend;
 pub(crate) struct InstrComprDictInsert;
+pub(crate) struct InstrComprDictInsertSized;
 
 impl<'v> BcInstr<'v> for InstrComprListAppend {
     type Arg = (BcSlotIn, BcSlotIn);
@@ -1102,7 +1220,9 @@ impl<'v> BcInstr<'v> for InstrComprListAppend {
         let item = frame.get_bc_slot(*item);
         // SAFETY: in generated bytecode this slot can be only occupied by a mutable list.
         let list = unsafe { ListData::from_value_unchecked_mut(list) };
-        list.push(item, eval.heap());
+        // SAFETY: the list is the comprehension's own, which nothing can iterate before the
+        // comprehension is done.
+        unsafe { list.push_unchecked(item, eval.heap()) };
         // TODO(nga): call continue routine here.
         InstrControl::Next(ip.add_instr::<Self>())
     }
@@ -1130,6 +1250,43 @@ impl<'v> BcInstr<'v> for InstrComprDictInsert {
         dict.insert_hashed(key, value);
         // TODO(nga): call continue routine here.
         InstrControl::Next(_ip.add_instr::<Self>())
+    }
+}
+
+/// The most room the first entry of a comprehension with an `if` makes: how many of the items
+/// pass is not known.
+const MAX_FILTERED_ROOM: usize = 16;
+
+/// [`InstrComprDictInsert`] for a comprehension that can skip items of the one value it
+/// iterates over: the first entry makes room for the items of that value,
+/// [`MAX_FILTERED_ROOM`] at most.
+impl<'v> BcInstr<'v> for InstrComprDictInsertSized {
+    type Arg = (BcSlotIn, BcSlotIn, BcSlotIn, BcSlotIn);
+
+    #[inline(always)]
+    fn run<'b>(
+        _eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        ip: BcPtrAddr<'b>,
+        (dict, over, key, value): &(BcSlotIn, BcSlotIn, BcSlotIn, BcSlotIn),
+    ) -> InstrControl<'v, 'b> {
+        let dict = frame.get_bc_slot(*dict);
+        let key = frame.get_bc_slot(*key);
+        let value = frame.get_bc_slot(*value);
+        let key = match key.get_hashed() {
+            Ok(key) => key,
+            Err(e) => return InstrControl::Err(e),
+        };
+        // SAFETY: in generated bytecode this slot can be only occupied by a mutable dict.
+        let mut dict = unsafe { Dict::from_value_unchecked_mut(dict) };
+        if dict.content.capacity() == 0 {
+            // The slot holds an item instead when the loop variable is the variable iterated
+            // over, which only changes the room.
+            let room = iterated_capacity(frame.get_bc_slot(*over));
+            dict.content = SmallMap::with_capacity(cmp::min(room, MAX_FILTERED_ROOM));
+        }
+        dict.insert_hashed(key, value);
+        InstrControl::Next(ip.add_instr::<Self>())
     }
 }
 
@@ -1220,6 +1377,8 @@ impl<'v> BcInstr<'v> for InstrIfNotBr {
 pub(crate) struct InstrIter;
 /// `continue` statement.
 pub(crate) struct InstrContinue;
+pub(crate) struct InstrIterPair;
+pub(crate) struct InstrContinuePair;
 /// `break` statement.
 pub(crate) struct InstrBreak;
 /// Stop all the iterations to release mutation locks before `return`.
@@ -1303,6 +1462,113 @@ impl<'v> BcInstr<'v> for InstrContinue {
     }
 }
 
+type PairSpan<'v> = ValueTyped<'v, StarlarkAnyComplex<FrameSpan<'v>>>;
+
+impl<'v> BcInstr<'v> for InstrIterPair {
+    type Arg = (
+        BcSlotIn,
+        LoopDepth,
+        BcSlotOut,
+        [BcSlotOut; 2],
+        PairSpan<'v>,
+        BcAddrOffset,
+    );
+
+    #[inline(always)]
+    fn run<'b>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        ip: BcPtrAddr<'b>,
+        (over, loop_depth, iter_slot, targets, span, end): &(
+            BcSlotIn,
+            LoopDepth,
+            BcSlotOut,
+            [BcSlotOut; 2],
+            PairSpan<'v>,
+            BcAddrOffset,
+        ),
+    ) -> InstrControl<'v, 'b> {
+        let over = frame.get_bc_slot(*over);
+        let iter = match over.get_ref().iterate(eval.heap()) {
+            Ok(iter) => iter,
+            Err(e) => return InstrControl::Err(e),
+        };
+        match iter.get_ref().iter_next_pair(0, eval.heap()).kind() {
+            IterNextPairKind::Pair(first, second) => {
+                frame.set_bc_slot(*iter_slot, iter);
+                frame.set_bc_slot(targets[0], first);
+                frame.set_bc_slot(targets[1], second);
+                frame.set_iter_index(*loop_depth, 1);
+                InstrControl::Next(ip.add_instr::<Self>())
+            }
+            IterNextPairKind::Item(item) => {
+                frame.set_bc_slot(*iter_slot, iter);
+                frame.set_iter_index(*loop_depth, 1);
+                match unpack_pair_item(eval, frame, item, targets, &span.as_ref().value) {
+                    Ok(()) => InstrControl::Next(ip.add_instr::<Self>()),
+                    Err(e) => InstrControl::Err(e),
+                }
+            }
+            IterNextPairKind::Stop => {
+                iter.get_ref().iter_stop();
+                InstrControl::Next(ip.add_rel(*end))
+            }
+        }
+    }
+}
+
+impl<'v> BcInstr<'v> for InstrContinuePair {
+    type Arg = (
+        BcSlotIn,
+        LoopDepth,
+        [BcSlotOut; 2],
+        PairSpan<'v>,
+        BcAddrOffsetNeg,
+        BcAddrOffset,
+    );
+
+    #[inline(always)]
+    fn run<'b>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        ip: BcPtrAddr<'b>,
+        (iter, loop_depth, targets, span, begin, end): &(
+            BcSlotIn,
+            LoopDepth,
+            [BcSlotOut; 2],
+            PairSpan<'v>,
+            BcAddrOffsetNeg,
+            BcAddrOffset,
+        ),
+    ) -> InstrControl<'v, 'b> {
+        if let Err(e) = eval.report_forward_progress() {
+            return InstrControl::Err(e);
+        }
+        let iter = frame.get_bc_slot(*iter);
+        let loop_depth = *loop_depth;
+        let i = frame.get_iter_index(loop_depth);
+        match iter.get_ref().iter_next_pair(i, eval.heap()).kind() {
+            IterNextPairKind::Pair(first, second) => {
+                frame.set_iter_index(loop_depth, i + 1);
+                frame.set_bc_slot(targets[0], first);
+                frame.set_bc_slot(targets[1], second);
+                InstrControl::Next(ip.add_rel_neg(*begin))
+            }
+            IterNextPairKind::Item(item) => {
+                frame.set_iter_index(loop_depth, i + 1);
+                match unpack_pair_item(eval, frame, item, targets, &span.as_ref().value) {
+                    Ok(()) => InstrControl::Next(ip.add_rel_neg(*begin)),
+                    Err(e) => InstrControl::Err(e),
+                }
+            }
+            IterNextPairKind::Stop => {
+                iter.get_ref().iter_stop();
+                InstrControl::Next(ip.add_rel(*end))
+            }
+        }
+    }
+}
+
 impl<'v> BcInstr<'v> for InstrBreak {
     type Arg = (BcSlotIn, BcAddrOffset);
 
@@ -1342,6 +1608,7 @@ pub(crate) struct InstrReturnCheckType;
 impl<'v> BcInstr<'v> for InstrReturnConst {
     type Arg = Value<'v>;
 
+    #[inline(always)]
     fn run<'b>(
         _eval: &mut Evaluator<'v, '_, '_>,
         _frame: BcFramePtr<'v>,
@@ -1368,20 +1635,25 @@ impl<'v> BcInstr<'v> for InstrReturn {
 }
 
 impl<'v> BcInstr<'v> for InstrReturnCheckType {
-    type Arg = BcSlotIn;
+    type Arg = (BcSlotIn, TypeCompiled<'v>);
 
     #[inline(always)]
     fn run<'b>(
         eval: &mut Evaluator<'v, '_, '_>,
         frame: BcFramePtr<'v>,
         _ip: BcPtrAddr<'b>,
-        &slot: &BcSlotIn,
+        (slot, return_type): &(BcSlotIn, TypeCompiled<'v>),
     ) -> InstrControl<'v, 'b> {
-        let v = frame.get_bc_slot(slot);
-        if let Err(e) = eval.check_return_type(v) {
-            return InstrControl::Err(e);
+        let v = frame.get_bc_slot(*slot);
+        let res = if eval.typecheck_profile.enabled {
+            eval.check_return_type(v)
+        } else {
+            return_type.check_type(v, None)
+        };
+        match res {
+            Ok(()) => InstrControl::Return(v),
+            Err(e) => InstrControl::Err(e),
         }
-        InstrControl::Return(v)
     }
 }
 
@@ -1485,9 +1757,11 @@ impl BcFrozenCallable for NativeCallable {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        eval.with_call_stack(callable.to_value(), Some(location), |eval| {
-            callable.invoke(args, eval)
-        })
+        eval.with_call_stack(
+            FrameFunction::Value(callable.to_value()),
+            Some(location),
+            |eval| callable.invoke(args, eval),
+        )
     }
 }
 
@@ -1570,10 +1844,14 @@ impl<'v, A: BcCallArgsForDef> InstrNoFlowImpl<'v> for InstrCallFrozenDefImpl<A> 
     ) -> crate::Result<()> {
         eval.report_forward_progress()?;
         let arguments = A::pop_from_stack(args, frame);
-        let r = eval.with_call_stack(fun.to_value(), Some(&span.as_ref().value), |eval| {
-            fun.as_ref()
-                .invoke_with_args(fun.to_value(), &arguments, eval)
-        })?;
+        let r = eval.with_call_stack(
+            FrameFunction::Value(fun.to_value()),
+            Some(&span.as_ref().value),
+            |eval| {
+                fun.as_ref()
+                    .invoke_with_args(fun.to_value(), &arguments, eval)
+            },
+        )?;
         frame.set_bc_slot(*target, r);
         Ok(())
     }
@@ -1611,9 +1889,11 @@ fn call_maybe_known_method_common<'v>(
     target: BcSlotOut,
 ) -> crate::Result<()> {
     if known_method.is_method_of(this.vtable()) {
-        let r = eval.with_call_stack(known_method.to_value(), Some(span), |eval| {
-            known_method.invoke_method(this, arguments, eval)
-        })?;
+        let r = eval.with_call_stack(
+            FrameFunction::Method(known_method.method()),
+            Some(span),
+            |eval| known_method.invoke_method(this, arguments, eval),
+        )?;
         frame.set_bc_slot(target, r);
         return Ok(());
     }
@@ -1719,6 +1999,7 @@ pub(crate) struct InstrEnd;
 impl<'v> BcInstr<'v> for InstrEnd {
     type Arg = BcInstrEndArg<'v>;
 
+    #[inline(always)]
     fn run<'b>(
         _eval: &mut Evaluator<'v, '_, '_>,
         _frame: BcFramePtr<'v>,

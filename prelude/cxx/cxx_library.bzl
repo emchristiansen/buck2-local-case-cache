@@ -140,6 +140,7 @@ load(
 )
 load("@prelude//xplugins:debug_artifacts.bzl", "xplugins_get_debug_artifacts_info")
 load("@prelude//xplugins:utils.bzl", "get_xplugins_usage_info")
+load("@prelude//xplugins:validation.bzl", "xplugins_func_definition_validation_spec")
 load(":archive.bzl", "make_archive")
 load(
     ":argsfiles.bzl",
@@ -232,12 +233,12 @@ load(
     "collect_linkables",
     "get_filtered_labels_to_links_map",
     "get_filtered_links",
-    "get_filtered_targets",
     "get_link_group",
     "get_link_group_info",
-    "get_link_group_map_json",
+    "get_link_group_map_providers",
     "get_link_group_preferred_linkage",
     "get_link_groups_info_json",
+    "get_linked_labels",
 )
 load(
     ":link_types.bzl",
@@ -502,7 +503,18 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         impl_params.headers_layout,
         extra_preprocessors = impl_params.extra_exported_preprocessors,
     )
-    own_preprocessors = [own_non_exported_preprocessor_info, own_exported_preprocessor_info] + test_preprocessor_infos
+    # Named tests, including their Swift bridge PCH, use the ordinary private
+    # lookup map via CPreprocessorForTestsInfo. Keep owner-only entries separate.
+    owner_preprocessor_info = own_non_exported_preprocessor_info
+    if impl_params.extra_owner_preprocessors:
+        owner_preprocessor_info, _ = cxx_private_preprocessor_info(
+            ctx = ctx,
+            raw_headers = ctx.attrs.raw_headers,
+            headers_layout = impl_params.headers_layout,
+            extra_preprocessors = impl_params.extra_preprocessors + impl_params.extra_owner_preprocessors,
+            header_map_name = "buck-owner-headers",
+        )
+    own_preprocessors = [owner_preprocessor_info, own_exported_preprocessor_info] + test_preprocessor_infos
     own_exported_preprocessors = [own_exported_preprocessor_info]
 
     # Add framework search paths to exported preprocessors if frameworks attribute is set.
@@ -556,10 +568,6 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
     ):
         for header_map in preprocessor.args.header_maps:
             sub_targets[name] = [DefaultInfo(default_output = header_map)]
-
-    attr_validation_specs = get_attrs_validation_specs(ctx)
-    if attr_validation_specs:
-        providers.append(ValidationInfo(validations = attr_validation_specs))
 
     if compile_pch:
         pch_provider = CPrecompiledHeaderInfo(
@@ -798,7 +806,7 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         link_groups_info_extras = impl_params.generate_sub_targets.xcode_data,
     )
     if impl_params.generate_sub_targets.link_group_map and shared_library_links.link_group_map_database:
-        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [shared_library_links.link_group_map_database]
+        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = shared_library_links.link_group_map_database
     if shared_library_links.link_groups_info:
         sub_targets[LINK_GROUPS_INFO_SUB_TARGET] = [shared_library_links.link_groups_info]
 
@@ -1459,9 +1467,21 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
                 )
             sub_targets["prefer-{}".format(linkage.value)] = linkage_providers
 
+    validation_specs = get_attrs_validation_specs(ctx)
     xplugins_usage_info = get_xplugins_usage_info(ctx.actions, deps_all_non_exported_first)
     if xplugins_usage_info:
         providers.append(xplugins_usage_info)
+        compiled_group = compiled_srcs.pic or compiled_srcs.non_pic
+        definitions = xplugins_func_definition_validation_spec(
+            ctx,
+            deps_all_non_exported_first,
+            compiled_group.objects if compiled_group else [],
+            get_cxx_toolchain_info(ctx),
+        )
+        if definitions:
+            validation_specs.append(definitions)
+    if validation_specs:
+        providers.append(ValidationInfo(validations = validation_specs))
 
     xplugins_debug_info = xplugins_get_debug_artifacts_info(
         ctx,
@@ -1578,9 +1598,10 @@ def _get_library_compile_output(
     extra_link_input: list[Artifact],
     supports_stripping: bool,
     has_content_based_path: bool,
+    group_toolchain_info: CxxToolchainInfo | None = None,
 ) -> _CxxLibraryCompileOutput:
     objects = [out.object for out in outs]
-    stripped_objects = _strip_objects(actions, cxx_toolchain_info, outs, supports_stripping, has_content_based_path)
+    stripped_objects = _strip_objects(actions, cxx_toolchain_info, outs, supports_stripping, has_content_based_path, group_toolchain_info)
 
     pch_object_output = [out.pch_object for out in outs if out.pch_object]
 
@@ -1649,6 +1670,10 @@ def cxx_compile_srcs(
     Compile objects we'll need for archives and shared libraries.
     """
 
+    group_toolchain_info = None
+    if impl_params._cxx_exec_group != None and impl_params._cxx_exec_group.cxx_toolchain != None:
+        group_toolchain_info = impl_params._cxx_exec_group.cxx_toolchain[CxxToolchainInfo]
+
     # Create the commands and argsfiles to use for compiling each source file
     compile_cmd_output = create_compile_cmds(
         actions = actions,
@@ -1702,6 +1727,7 @@ def cxx_compile_srcs(
         extra_link_input = impl_params.extra_link_input,
         supports_stripping = impl_params.supports_stripping,
         has_content_based_path = impl_params.use_content_based_paths,
+        group_toolchain_info = group_toolchain_info,
     )
 
     non_pic = None
@@ -2160,7 +2186,7 @@ def _form_library_outputs(
         )
 
     if get_cxx_toolchain_info(ctx).gcno_files:
-        deps_gcno_files = [x[GcnoFilesInfo].gcno_files for x in ctx.attrs.deps + ctx.attrs.exported_deps if GcnoFilesInfo in x]
+        deps_gcno_files = [x[GcnoFilesInfo].gcno_files for x in ctx.attrs.deps + getattr(ctx.attrs, "exported_deps", []) if GcnoFilesInfo in x]
         providers.append(
             GcnoFilesInfo(
                 gcno_files = dedupe(flatten(deps_gcno_files) + gcno_files),
@@ -2176,7 +2202,12 @@ def _form_library_outputs(
     )
 
 def _strip_objects(
-    actions: AnalysisActions, cxx_toolchain_info: CxxToolchainInfo, outs: list[CxxCompileOutput], supports_stripping: bool, has_content_based_path: bool
+    actions: AnalysisActions,
+    cxx_toolchain_info: CxxToolchainInfo,
+    outs: list[CxxCompileOutput],
+    supports_stripping: bool,
+    has_content_based_path: bool,
+    group_toolchain_info: CxxToolchainInfo | None = None,
 ) -> list[Artifact]:
     """
     Return new objects with debug info stripped.
@@ -2206,14 +2237,18 @@ def _strip_objects(
             continue
         base, ext = paths.split_extension(obj.short_path)
         expect(ext == ".o")
-        stripped_objects.append(strip_debug_info(actions, base + ".stripped.o", obj, cxx_toolchain_info, has_content_based_path = has_content_based_path))
+        stripped_objects.append(
+            strip_debug_info(
+                actions, base + ".stripped.o", obj, cxx_toolchain_info, has_content_based_path = has_content_based_path, group_toolchain_info = group_toolchain_info
+            )
+        )
 
     return stripped_objects
 
 _SharedLibraryLinks = record(
     link_args = field(LinkArgs),
     # The `[link-group-map-database]` output of a link group-aware link.
-    link_group_map_database = field(DefaultInfo | None),
+    link_group_map_database = field(list[Provider] | None),
     # The `[link-groups-info]` output of a link group-aware link: every
     # linkable of the shared library's link in link order.
     link_groups_info = field(DefaultInfo | None),
@@ -2323,7 +2358,7 @@ def _get_shared_library_links(
         force_static_follows_dependents = force_static_follows_dependents,
     )
     filtered_links = get_filtered_links(filtered_labels_to_links.map)
-    filtered_targets = get_filtered_targets(filtered_labels_to_links.map)
+    linked_labels = get_linked_labels(filtered_labels_to_links.map)
 
     link_execution_preference = get_link_execution_preference(ctx, filtered_labels_to_links.map.keys())
 
@@ -2335,7 +2370,7 @@ def _get_shared_library_links(
 
     return _SharedLibraryLinks(
         link_args = LinkArgs(infos = filtered_links),
-        link_group_map_database = get_link_group_map_json(ctx, filtered_targets),
+        link_group_map_database = get_link_group_map_providers(ctx, linked_labels),
         link_groups_info = get_link_groups_info_json(ctx, filtered_labels_to_links.map, link_groups_info_extras),
         link_execution_preference = link_execution_preference,
     )

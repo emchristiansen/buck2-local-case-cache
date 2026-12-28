@@ -40,8 +40,9 @@ load(
     "@prelude//ide_integrations/xcode:argsfiles.bzl",
     "XCODE_ARG_SUBSTITUTIONS",
 )
-load("@prelude//linking:lto.bzl", "LtoMode")
+load("@prelude//linking:types.bzl", "LtoMode")
 load("@prelude//utils:argfile.bzl", "argsfile_with_artifacts", _mk_argsfile = "mk_argsfile")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:expect.bzl", "expect")
 load(
     "@prelude//utils:utils.bzl",
@@ -75,6 +76,7 @@ load(
     "CHeader",
     "CPrecompiledHeaderInfo",
     "CxxPrecompiledHeader",  # @unused Used in type annotation
+    "TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES",
     "add_headers_dep_files",
 )
 load(
@@ -89,6 +91,8 @@ load(
 # Output folder shared by every per-source object declaration; the shared CUDA
 # plan must declare its outputs under the same folder as the objects it feeds.
 _OBJECTS_FOLDER = "__objects__"
+
+_BATCH_COMPILATION_DATABASE = read_string("cxx", "batch_compilation_database", "false", root_cell = True) == "true"
 
 _CUDA_DRYRUN_SOURCE_PLACEHOLDER = "__buck2_cuda_dryrun_placeholder__.cu"
 
@@ -2618,6 +2622,10 @@ def _mk_argsfiles(
 
     args = create_cmd_args(is_nasm, is_xcode_argsfile, args_list)
     input_args = [inputs_list, file_args]
+    if TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES and not is_precompile:
+        # A header map can make a previously missing include resolve. A dep file
+        # only lists the headers that the compiler found, so keep the map layout untagged.
+        input_args.append(preprocessor.set.project_as_args("header_map_dep_file_keys"))
     if argsfile_for_buck_action_rerun != None:
         input_args.append(argsfile_for_buck_action_rerun)
 
@@ -2651,6 +2659,9 @@ def _mk_argsfiles(
     return CompileArgsfile(
         file = argsfile,
         cmd_form = cmd_form,
+        compdb_cmd_form = cmd_args(argsfile, format = argsfile_format, hidden = file_args)
+        if not is_nasm and not is_xcode_argsfile and _BATCH_COMPILATION_DATABASE
+        else None,
         cmd_form_with_header_units = cmd_form_with_header_units,
         cmd_form_cuda_dryrun = cmd_form_cuda_dryrun,
         args = args,
@@ -2806,7 +2817,7 @@ def _generate_base_compile_command(
     # targets route there.
     group_params = impl_params._cxx_exec_group
     group_toolchain = group_params.cxx_toolchain.get(CxxToolchainInfo) if group_params != None and group_params.cxx_toolchain != None else None
-    # C, asm and HIP sources stay on the target toolchain: asm is
+    # asm and HIP sources stay on the target toolchain: asm is
     # arch-specific (and the fat assembler's fbcc wrapper misdetects the
     # trampoline compiler, emitting a cc1 invocation the clang driver
     # rejects), and the fat construction toolchain has no HIP compiler.
@@ -2816,7 +2827,7 @@ def _generate_base_compile_command(
         group_toolchain != None
         and not add_coverage_instrumentation_compiler_flags
         and not _has_coverage_instrumentation_flags(impl_params)
-        and ext.value not in (".c", ".s", ".sx", ".S", ".asm", ".asmpp", ".hip")
+        and ext.value not in (".s", ".sx", ".S", ".asm", ".asmpp", ".hip")
     )
     if use_group_toolchain:
         toolchain = group_toolchain

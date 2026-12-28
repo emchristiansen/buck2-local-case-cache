@@ -17,16 +17,13 @@ load(
 )
 load(":attr_selection.bzl", "cxx_by_language_ext")
 load(":cxx_context.bzl", "get_cxx_toolchain_info")
-load(":cxx_toolchain_types.bzl", "CXX_COMPILER_TYPES")
+load(":cxx_toolchain_types.bzl", "CXX_COMPILER_TYPES", "CxxToolchainInfo", "HeaderMode", "HeadersAsRawHeadersMode", "RawHeadersAsHeadersMode")
 load(
     ":headers.bzl",
     "CHeader",  # @unused Used as a type
     "CxxHeadersLayout",  # @unused Used as a type
     "CxxHeadersNaming",
-    "HeaderMode",
     "HeaderStyle",
-    "HeadersAsRawHeadersMode",
-    "RawHeadersAsHeadersMode",
     "as_headers",
     "as_raw_headers",
     "cxx_attr_exported_header_style",
@@ -54,6 +51,7 @@ CPreprocessorArgs = record(
     # Header maps named by `args`, without the header trees behind them. Tools
     # that resolve a header map by reading it need these and nothing else.
     header_maps = field(list[Artifact], []),
+    header_map_dep_file_keys = field(list[Artifact], []),
 )
 
 HeaderUnit = record(
@@ -128,6 +126,9 @@ def _cpreprocessor_precompile_args(pres: list[CPreprocessor]):
 
 def _cpreprocessor_header_maps(pres: list[CPreprocessor]):
     return cmd_args(hidden = [pre.args.header_maps for pre in pres])
+
+def _cpreprocessor_header_map_dep_file_keys(pres: list[CPreprocessor]):
+    return cmd_args(hidden = [pre.args.header_map_dep_file_keys for pre in pres])
 
 def _cpreprocessor_header_units_args_impl(pres: list[CPreprocessor], stub: bool, precompile: bool = False):
     # A command that loads header units takes all its inputs from the set through this
@@ -207,6 +208,7 @@ CPreprocessorTSet = transitive_set(
     args_projections = {
         "args": _cpreprocessor_args,
         "file_prefix_args": _cpreprocessor_file_prefix_args,
+        "header_map_dep_file_keys": _cpreprocessor_header_map_dep_file_keys,
         "header_maps": _cpreprocessor_header_maps,
         "header_unit_stubs_args": _cpreprocessor_header_unit_stubs_args,
         "header_units_args": _cpreprocessor_header_units_args,
@@ -349,6 +351,10 @@ def cxx_exported_preprocessor_info(ctx: AnalysisContext, headers_layout: CxxHead
         raw_system_include_dirs = ctx.attrs.public_system_include_directories,
     )
 
+def _group_toolchain_info(ctx: AnalysisContext) -> [CxxToolchainInfo, None]:
+    dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+    return dep[CxxToolchainInfo] if dep != None else None
+
 def get_exported_preprocessor_args(
     ctx: AnalysisContext,
     headers: dict[str, Artifact],
@@ -359,6 +365,7 @@ def get_exported_preprocessor_args(
 ) -> CPreprocessorArgs:
     cxx_toolchain_info = get_cxx_toolchain_info(ctx)
     allow_cache_upload = cxx_attrs_get_allow_cache_upload(ctx.attrs)
+    group_toolchain_info = _group_toolchain_info(ctx)
     header_root = prepare_headers(
         ctx.actions,
         cxx_toolchain_info,
@@ -368,6 +375,7 @@ def get_exported_preprocessor_args(
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,
         header_namespace = getattr(ctx.attrs, "header_namespace", None),
+        group_toolchain_info = group_toolchain_info,
     )
     precompile_root = prepare_headers(
         ctx.actions,
@@ -377,6 +385,7 @@ def get_exported_preprocessor_args(
         HeaderMode("header_map_only"),
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,
+        group_toolchain_info = group_toolchain_info,
     )
 
     # Process args to handle the `$(cxx-header-tree)` macro.
@@ -398,11 +407,14 @@ def get_exported_preprocessor_args(
     # Propagate the exported header tree.
     file_prefix_args = []
     header_maps = []
+    header_map_dep_file_keys = []
     if header_root != None:
         args.extend(_header_style_args(style, header_root.include_path, compiler_type))
         precompile_args.extend(_header_style_args(style, precompile_root.include_path, compiler_type))
         if header_root.header_map != None:
             header_maps.append(header_root.header_map)
+        if header_root.header_map_dep_file_key != None:
+            header_map_dep_file_keys.append(header_root.header_map_dep_file_key)
         if header_root.file_prefix_args != None:
             file_prefix_args.append(header_root.file_prefix_args)
 
@@ -420,10 +432,17 @@ def get_exported_preprocessor_args(
         args.extend(pre.args.args)
         precompile_args.extend(pre.args.precompile_args)
         header_maps.extend(pre.args.header_maps)
+        header_map_dep_file_keys.extend(pre.args.header_map_dep_file_keys)
 
     if not args and not file_prefix_args and not precompile_args:
         return _EMPTY_CPREPROCESSOR_ARGS
-    return CPreprocessorArgs(args = args, file_prefix_args = file_prefix_args, precompile_args = precompile_args, header_maps = header_maps)
+    return CPreprocessorArgs(
+        args = args,
+        file_prefix_args = file_prefix_args,
+        precompile_args = precompile_args,
+        header_maps = header_maps,
+        header_map_dep_file_keys = header_map_dep_file_keys,
+    )
 
 def cxx_private_preprocessor_info(
     ctx: AnalysisContext,
@@ -432,8 +451,9 @@ def cxx_private_preprocessor_info(
     extra_preprocessors: list[CPreprocessor] = [],
     non_exported_deps: list[Dependency] = [],
     is_test: bool = False,
+    header_map_name: str = "buck-private-headers",
 ) -> (CPreprocessor, list[CPreprocessor]):
-    private_preprocessor = _cxx_private_preprocessor_info(ctx, headers_layout, raw_headers, extra_preprocessors)
+    private_preprocessor = _cxx_private_preprocessor_info(ctx, headers_layout, raw_headers, extra_preprocessors, header_map_name)
 
     test_preprocessors = []
     if is_test:
@@ -445,7 +465,11 @@ def cxx_private_preprocessor_info(
     return (private_preprocessor, test_preprocessors)
 
 def _cxx_private_preprocessor_info(
-    ctx: AnalysisContext, headers_layout: CxxHeadersLayout, raw_headers: list[Artifact], extra_preprocessors: list[CPreprocessor]
+    ctx: AnalysisContext,
+    headers_layout: CxxHeadersLayout,
+    raw_headers: list[Artifact],
+    extra_preprocessors: list[CPreprocessor],
+    header_map_name: str,
 ) -> CPreprocessor:
     """
     This rule's preprocessor info which is only applied to the compilation of
@@ -501,7 +525,7 @@ def _cxx_private_preprocessor_info(
     else:
         include_dirs.extend([ctx.label.path.add(x) for x in ctx.attrs.include_directories])
 
-    args = _get_private_preprocessor_args(ctx, header_map, compiler_type, all_raw_headers)
+    args = _get_private_preprocessor_args(ctx, header_map, compiler_type, all_raw_headers, header_map_name)
 
     # The remaining CPreprocessor fields use their defaults below, so these
     # checks cover every field in the record.
@@ -517,29 +541,33 @@ def _cxx_private_preprocessor_info(
     )
 
 def _get_private_preprocessor_args(
-    ctx: AnalysisContext, headers: dict[str, Artifact], compiler_type: str, all_raw_headers: list[Artifact]
+    ctx: AnalysisContext, headers: dict[str, Artifact], compiler_type: str, all_raw_headers: list[Artifact], header_map_name: str
 ) -> CPreprocessorArgs:
     # Create private header tree and propagate via args.
     args = get_target_sdk_version_flags(ctx)
     cxx_toolchain_info = get_cxx_toolchain_info(ctx)
     file_prefix_args = []
     header_maps = []
+    header_map_dep_file_keys = []
     header_mode = map_val(HeaderMode, getattr(ctx.attrs, "header_mode", None))
     allow_cache_upload = cxx_attrs_get_allow_cache_upload(ctx.attrs)
     header_root = prepare_headers(
         ctx.actions,
         cxx_toolchain_info,
         headers,
-        "buck-private-headers",
+        header_map_name,
         header_mode = header_mode,
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,
         header_namespace = getattr(ctx.attrs, "header_namespace", None),
+        group_toolchain_info = _group_toolchain_info(ctx),
     )
     if header_root != None:
         args.extend(_format_include_arg("-I", header_root.include_path, compiler_type))
         if header_root.header_map != None:
             header_maps.append(header_root.header_map)
+        if header_root.header_map_dep_file_key != None:
+            header_map_dep_file_keys.append(header_root.header_map_dep_file_key)
         if header_root.file_prefix_args != None:
             file_prefix_args.append(header_root.file_prefix_args)
 
@@ -552,7 +580,7 @@ def _get_private_preprocessor_args(
 
     if not args and not file_prefix_args:
         return _EMPTY_CPREPROCESSOR_ARGS
-    return CPreprocessorArgs(args = args, file_prefix_args = file_prefix_args, header_maps = header_maps)
+    return CPreprocessorArgs(args = args, file_prefix_args = file_prefix_args, header_maps = header_maps, header_map_dep_file_keys = header_map_dep_file_keys)
 
 def _by_language_cxx(x: dict[typing.Any, typing.Any]) -> list[typing.Any]:
     return cxx_by_language_ext(x, ".cpp")

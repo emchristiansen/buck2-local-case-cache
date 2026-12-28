@@ -66,6 +66,7 @@ use crate::artifact::source_artifact::SourceArtifact;
     Pagable,
     starlark::values::StarlarkPagableViaPagable
 )]
+#[pagable(overlap_vec)]
 pub struct Artifact(Arc<ArtifactData>);
 
 #[derive(
@@ -515,8 +516,6 @@ enum DeclaredArtifactKind {
 #[derive(Debug, Allocative, ProvidesStaticType, Trace, StarlarkPagablePanic)]
 #[repr(transparent)]
 pub struct DeclaredArtifactCell(RefCell<DeclaredArtifactKind>);
-
-starlark::register_starlark_any_complex!(DeclaredArtifactCell);
 
 impl DeclaredArtifactKind {
     pub fn is_bound(&self) -> bool {

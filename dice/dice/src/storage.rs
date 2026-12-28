@@ -17,13 +17,16 @@
 //!
 //! See `Dice::page_out` for the user-facing entry point.
 
+use std::any::Any;
 use std::fmt;
 use std::fmt::Display;
+use std::mem;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -31,10 +34,15 @@ use allocative::Allocative;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use dice_error::storage::PagableStorageBackendParseError;
+use dice_futures::spawn::spawn_dropcancel;
+use dice_futures::spawner::TokioSpawner;
 use dupe::Dupe;
+use futures::FutureExt;
 use pagable::DataKey;
+use pagable::DeferredReadFailures;
 use pagable::StorageContext;
 use pagable::arc_erase::ArcEraseDyn;
+use pagable::deser_recipe::DetachedRows;
 use pagable::storage::data::PagableData;
 use pagable::storage::handle::PagableStorageHandle;
 use pagable::storage::noop::NoopPagableStorage;
@@ -45,15 +53,22 @@ use pagable::storage::traits::DeserializedArcCache;
 use pagable::storage::traits::EvictExpiredStats;
 use pagable::storage::traits::PagableStorage;
 use pagable::storage::traits::PageOutError;
+use pagable::storage::traits::PageOutRoot;
 use pagable::storage::traits::WriteTicket;
 use pagable_storage::storage::sled::SledBackedPagableStorage;
 use pagable_storage::storage::sqlite::SqliteBackedPagableStorage;
+pub use pagable_storage::storage::sqlite::SqliteOptions;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
+use tokio::task::JoinError;
+use tokio::task::JoinSet;
 
 use crate::HashMap;
 use crate::core::graph::BackedSnapshot;
+use crate::core::graph::ValuesToDrop;
 use crate::core::state::CoreStateHandle;
 use crate::dice::PageOutCancel;
 use crate::dice::StorageIoSnapshot;
@@ -62,6 +77,7 @@ use crate::key::DiceKeyErased;
 use crate::key_index::AccessCutoff;
 use crate::key_index::DiceKeyIndex;
 use crate::metrics::AllocWindow;
+use crate::metrics::EvictedValues;
 use crate::metrics::EvictionSnapshot;
 use crate::metrics::PageInKeyTypeMetrics;
 use crate::metrics::PagingMemoryMetrics;
@@ -360,7 +376,7 @@ pub struct DiceStorage {
     /// `store_data` / `fetch_data` is tallied.
     #[allocative(skip)]
     io_metrics: Arc<StorageIoMetrics>,
-    /// Shared with the core state thread, which measures the page-out side.
+    /// Shared with the core state, which counts the nodes it evicts.
     #[allocative(skip)]
     paging_memory: Arc<PagingMemoryMetrics>,
     /// On-disk root of the store, for measuring its size. `None` when constructed
@@ -377,6 +393,59 @@ pub struct DiceStorage {
     page_out_policy: PageOutPolicy,
     /// When the values a page-out writes leave memory; see [`EvictionPolicy`].
     eviction_policy: EvictionPolicy,
+    /// `hydration.compact_retained_memory`.
+    compact_retained_memory: bool,
+    #[allocative(skip)]
+    reallocation_scope: Option<ReallocationScope>,
+    /// Where `storage` counts the reads of deferred fields that fail.
+    #[allocative(skip)]
+    deferred_read_failures: Arc<DeferredReadFailures>,
+    /// The arcs a cancelled page-out wrote that take [`KEPT_ARC_ROWS`] to write, for the
+    /// next page-out to start from: what was cancelled is mostly values that reach, between
+    /// them, the arcs written so far. `None` after a page-out that was not cancelled, which
+    /// leaves no value to write, and once memory is short.
+    #[allocative(skip)]
+    written_arcs: Arc<parking_lot::Mutex<Option<ArcSerCache>>>,
+    /// Drops the values that page-outs and evictions take out of the graph.
+    #[allocative(skip)]
+    dropper: EvictedValueDropper,
+}
+
+/// Called on a thread that is about to move allocations by copying each and freeing the
+/// original, for what the thread holds meanwhile. An allocator that keeps freed memory in a
+/// cache of the freeing thread makes moving pointless: an original that stays in the cache is
+/// still allocated as far as the rest of the allocator knows. So this is for whatever takes the
+/// thread off that cache. A thread that drops evicted values holds it too.
+pub type ReallocationScope = fn() -> Box<dyn Any>;
+
+/// When the steps of a page-out ended, in the order they run. A step that the page-out did
+/// not reach has no time. A cancelled page-out goes through the steps after the first as one
+/// that writes every value does, and through two of its own, so their times say where it
+/// spent the time it took to stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageOutTimes {
+    /// The values to write are known, and the workers start on them.
+    pub writing_started: Option<Instant>,
+    /// No worker is left serializing a value or handing a row to the store.
+    pub workers_stopped: Option<Instant>,
+    /// The task that pages out, while the workers run, the values whose rows have committed
+    /// has finished its last round.
+    pub evictor_stopped: Option<Instant>,
+    /// Of a cancelled page-out only: the store has had [`CANCELLED_FLUSH_TIME`] to write the
+    /// rows queued, and is told to drop those it has not written.
+    pub rows_dropped: Option<Instant>,
+    /// Of a cancelled page-out only: the values whose rows had committed by then are paged
+    /// out, and their arcs bound.
+    pub cancel_committed: Option<Instant>,
+    /// The store has no row left to write: what was queued is committed, or the write that
+    /// was in progress when a cancelled page-out dropped the rest.
+    pub rows_flushed: Option<Instant>,
+    /// The values whose rows have committed are paged out, and the arcs bound to their rows.
+    pub values_committed: Option<Instant>,
+    /// The record of the arcs written is freed.
+    pub arcs_dropped: Option<Instant>,
+    /// The store's caches are released and its size is measured: the page-out is over.
+    pub finished: Option<Instant>,
 }
 
 /// What the core state is given about paging: where to record what paging moves, and which
@@ -391,15 +460,24 @@ impl DiceStorage {
     /// Construct a `DiceStorage` from any [`PagableStorage`] backend.
     pub fn new(storage: Arc<dyn PagableStorage>) -> Self {
         let io_metrics = Arc::new(StorageIoMetrics::default());
+        let deferred_read_failures = storage
+            .storage_context()
+            .get_or_init(DeferredReadFailures::default);
+        let paging_memory = Arc::new(PagingMemoryMetrics::default());
         Self {
             storage: Arc::new(MeteredPagableStorage::new(storage, io_metrics.dupe())),
             page_in_metrics: Arc::new(PageInMetrics::default()),
             io_metrics,
-            paging_memory: Arc::new(PagingMemoryMetrics::default()),
+            dropper: EvictedValueDropper::new(paging_memory.dupe()),
+            paging_memory,
             path: None,
             cached_db_size_bytes: Arc::new(ArcSwap::new(Arc::new(Ok(0)))),
             page_out_policy: PageOutPolicy::default(),
             eviction_policy: EvictionPolicy::default(),
+            compact_retained_memory: false,
+            reallocation_scope: None,
+            deferred_read_failures,
+            written_arcs: Default::default(),
         }
     }
 
@@ -416,6 +494,38 @@ impl DiceStorage {
 
     pub(crate) fn eviction_policy(&self) -> EvictionPolicy {
         self.eviction_policy
+    }
+
+    /// Sets whether a page-out also moves what stays in memory out of the way of what an
+    /// eviction frees; see [`Dice::compacts_retained_memory`](crate::Dice::compacts_retained_memory).
+    pub fn set_compact_retained_memory(&mut self, compact: bool) {
+        self.compact_retained_memory = compact;
+    }
+
+    pub(crate) fn compacts_retained_memory(&self) -> bool {
+        self.compact_retained_memory
+    }
+
+    /// Sets what a thread holds while it moves allocations for the engine or drops the values
+    /// it evicts; see [`ReallocationScope`].
+    pub fn set_reallocation_scope(&mut self, scope: ReallocationScope) {
+        self.reallocation_scope = Some(scope);
+    }
+
+    pub(crate) fn reallocation_scope(&self) -> Option<ReallocationScope> {
+        self.reallocation_scope
+    }
+
+    /// A permit for a request that has the state thread evict values; see
+    /// [`EvictedValueDropper`].
+    pub(crate) async fn drop_permit(&self) -> DropPermit {
+        self.dropper.permit(self.reallocation_scope).await
+    }
+
+    /// Resolves once the values evicted so far are dropped.
+    #[cfg(test)]
+    pub(crate) async fn evicted_values_dropped(&self) {
+        self.dropper.drained().await
     }
 
     pub(crate) fn tracks_accesses(&self) -> bool {
@@ -438,6 +548,11 @@ impl DiceStorage {
     /// Storage-scoped configuration and state for pagable value implementations.
     pub fn storage_context(&self) -> &StorageContext {
         self.storage.storage_context()
+    }
+
+    /// How many reads of deferred fields have failed since the storage was created.
+    pub(crate) fn failed_deferred_reads(&self) -> u64 {
+        self.deferred_read_failures.failed_reads()
     }
 
     pub(crate) fn storage_handle(&self) -> PagableStorageHandle {
@@ -481,22 +596,22 @@ impl DiceStorage {
     /// Open (or create) a `DiceStorage` rooted at the given directory, using the
     /// given on-disk `backend`.
     pub fn open(path: &Path, backend: PagableStorageBackend) -> anyhow::Result<Self> {
-        Self::open_with_key_read_ahead(path, backend, false)
+        Self::open_with(path, backend, SqliteOptions::default())
     }
 
-    /// As [`Self::open`]. `key_read_ahead` is `hydration.key_read_ahead`, which the SQLite
-    /// backend acts on; the other backends have no key files to read ahead.
-    pub fn open_with_key_read_ahead(
+    /// As [`Self::open`], with the SQLite backend doing what `options` says as well. The
+    /// other backends have none of it to do.
+    pub fn open_with(
         path: &Path,
         backend: PagableStorageBackend,
-        key_read_ahead: bool,
+        options: SqliteOptions,
     ) -> anyhow::Result<Self> {
         let storage: Arc<dyn PagableStorage> = match backend {
             PagableStorageBackend::Sled => Arc::new(SledBackedPagableStorage::try_new(path)?),
             PagableStorageBackend::Noop => Arc::new(NoopPagableStorage::new()),
-            PagableStorageBackend::Sqlite => Arc::new(
-                SqliteBackedPagableStorage::try_new_with_key_read_ahead(path, key_read_ahead)?,
-            ),
+            PagableStorageBackend::Sqlite => {
+                Arc::new(SqliteBackedPagableStorage::try_new_with(path, options)?)
+            }
         };
         // The store is empty until the first page-out, so the size cache starts at 0
         // and is populated there rather than walked here on the async startup path.
@@ -513,29 +628,41 @@ impl DiceStorage {
     /// existing `DataKey` (on-disk copy still valid), no serialization is needed.
     /// For entries without, the value is serialized via the key's `ValueSerialize`.
     ///
-    /// Stops after the current chunk if `cancelled` is set, leaving the remaining
-    /// keys paged in (a valid state). Pass an always-`false` flag for an
-    /// uninterruptible page-out.
+    /// Stops before the next row once `cancelled` returns true, leaving the remaining
+    /// keys paged in (a valid state). The rows queued by then are committed if the store
+    /// writes them within [`CANCELLED_FLUSH_TIME`], and dropped if not. Pass an
+    /// always-`false` flag for an uninterruptible page-out.
+    ///
+    /// Returns when its steps ended: none of them, with nothing to write.
     pub(crate) async fn page_out(
         &self,
         keys: Vec<(DiceKey, DiceValidValue)>,
         key_index: &DiceKeyIndex,
         state_handle: &CoreStateHandle,
         cancelled: PageOutCancel,
-    ) -> anyhow::Result<()> {
-        if keys.is_empty() {
-            return Ok(());
+        roots: Vec<Box<dyn PageOutRoot>>,
+    ) -> anyhow::Result<PageOutTimes> {
+        scopeguard::defer! {
+            self.purge_decoded_rows();
         }
-        // Process this many keys in parallel at a time, limit peak RSS
-        const CHUNK_SIZE: usize = 32768;
-        let finished = Arc::new(ArcSerCache::new());
+        let mut times = PageOutTimes::default();
+        if keys.is_empty() && roots.is_empty() {
+            return Ok(times);
+        }
+        times.writing_started = Some(Instant::now());
+        let written_arcs = self.written_arcs.lock().take();
+        let finished = Arc::new(written_arcs.unwrap_or_else(ArcSerCache::new));
         let rows_before = self.io_metrics.data_keys_out.load(Ordering::Relaxed);
-        let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS");
+        let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS")
+            .unwrap_or_else(|| available_parallelism().min(MAX_PAGE_OUT_WORKERS));
+        let batch_size = page_out_batch_size(keys.len() + roots.len(), num_workers);
         let pending = Arc::new(PendingEvictions::default());
+        let pending_roots = Arc::new(PendingRoots::default());
         let awaiting_commit = AwaitingCommit {
             storage: self.dupe(),
             finished: finished.dupe(),
             pending: pending.dupe(),
+            roots: pending_roots.dupe(),
             state_handle: state_handle.dupe(),
         };
         let (stop_evictor, stopping) = watch::channel(false);
@@ -547,72 +674,73 @@ impl DiceStorage {
             .run(),
         ));
 
-        let mut remaining = keys;
-        let mut worker_error = None;
-        while !remaining.is_empty() {
-            if cancelled() {
+        // A worker pages out one batch of keys, and the next batch starts as soon as any
+        // worker is free. One value can take as long as every other put together, when most
+        // of what the others reference is first reached through it: the batches after its
+        // own do not wait for it, and write much of what it references before it gets there.
+        let failure = |done: Result<anyhow::Result<()>, JoinError>| {
+            done.map_err(anyhow::Error::from)
+                .and_then(|result| result)
+                .err()
+        };
+        let values = keys.into_iter().map(|(k, v)| PageOutItem::Value(k, v));
+        let mut remaining = values.chain(roots.into_iter().map(PageOutItem::Root));
+        let mut workers = JoinSet::new();
+        let mut errors: Vec<anyhow::Error> = Vec::new();
+        // Stop handing out batches that would cancel themselves at once if a command
+        // arrived, or once a worker has failed.
+        while errors.is_empty() && !cancelled() {
+            let items: Vec<_> = (&mut remaining)
+                .take(batch_size)
+                .map(|item| match item {
+                    PageOutItem::Value(k, v) => PageOutItem::Value((k, key_index.get(k).dupe()), v),
+                    PageOutItem::Root(root) => PageOutItem::Root(root),
+                })
+                .collect();
+            if items.is_empty() {
                 break;
             }
-            let split_at = remaining.len().min(CHUNK_SIZE);
-            let mut chunk = remaining.split_off(split_at);
-            std::mem::swap(&mut chunk, &mut remaining);
-
-            let worker_size = chunk.len().div_ceil(num_workers);
-            let mut chunk_iter = chunk.into_iter();
-            let mut handles = Vec::with_capacity(num_workers);
-
-            for _ in 0..num_workers {
-                // Stop spawning workers that would immediately cancel themselves if
-                // a command arrived mid-chunk.
-                if cancelled() {
-                    break;
-                }
-                let items: Vec<_> = (&mut chunk_iter)
-                    .take(worker_size)
-                    .map(|(k, v)| (k, key_index.get(k).dupe(), v))
-                    .collect();
-                if items.is_empty() {
-                    break;
-                }
-                let storage = self.dupe();
-                let finished = finished.clone();
-                let state_handle = state_handle.dupe();
-                let pending = pending.dupe();
-                handles.push(tokio::spawn(async move {
-                    storage.page_out_chunk(items, &finished, &state_handle, &pending, cancelled)
-                }));
-            }
-
-            // Join every worker even after a failure - abandoning one mid-chunk
-            // would leave it writing and evicting concurrently with the flush
-            // below - and keep every error: they may have different root causes.
-            let mut chunk_errors: Vec<anyhow::Error> = Vec::new();
-            for handle in handles {
-                let result = match handle.await {
-                    Ok(result) => result,
-                    Err(join_error) => Err(join_error.into()),
-                };
-                if let Err(e) = result {
-                    chunk_errors.push(e);
-                }
-            }
-            if !chunk_errors.is_empty() {
-                worker_error = Some(if chunk_errors.len() == 1 {
-                    chunk_errors.pop().unwrap()
-                } else {
-                    anyhow::anyhow!(
-                        "{} page-out workers failed: {}",
-                        chunk_errors.len(),
-                        chunk_errors
-                            .iter()
-                            .map(|e| format!("{e:#}"))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    )
-                });
-                break;
+            let storage = self.dupe();
+            let finished = finished.clone();
+            let state_handle = state_handle.dupe();
+            let pending = pending.dupe();
+            let pending_roots = pending_roots.dupe();
+            workers.spawn(async move {
+                storage.page_out_chunk(
+                    items,
+                    &finished,
+                    &state_handle,
+                    &pending,
+                    &pending_roots,
+                    cancelled,
+                )
+            });
+            if workers.len() == num_workers
+                && let Some(done) = workers.join_next().await
+            {
+                errors.extend(failure(done));
             }
         }
+        // Join every worker even after a failure - abandoning one mid-batch
+        // would leave it writing and evicting concurrently with the flush
+        // below - and keep every error: they may have different root causes.
+        while let Some(done) = workers.join_next().await {
+            errors.extend(failure(done));
+        }
+        times.workers_stopped = Some(Instant::now());
+        let mut worker_error = if errors.len() > 1 {
+            Some(anyhow::anyhow!(
+                "{} page-out workers failed: {}",
+                errors.len(),
+                errors
+                    .iter()
+                    .map(|e| format!("{e:#}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        } else {
+            errors.pop()
+        };
 
         stop_evictor.send_replace(true);
         if let Err(error) = (&mut evictor.0).await {
@@ -623,7 +751,14 @@ impl DiceStorage {
                 None => error.into(),
             });
         }
+        times.evictor_stopped = Some(Instant::now());
+        // What had committed when a cancelled page-out dropped the rest.
+        let mut committed_at_cancel = None;
         if cancelled() {
+            // The store first has a moment to write what is queued: a row that is dropped
+            // is written again by the next page-out, with the value it is a row of, and a
+            // page-out cancelled before a buffer filled has every row it wrote queued.
+            self.storage.flush_within(CANCELLED_FLUSH_TIME);
             // Rows committed by now may already back evicted values, so the
             // arcs those rows hold are bound, and the values they cover
             // committed, before anything is dropped; an arc can reach the
@@ -635,34 +770,50 @@ impl DiceStorage {
             // committed.
             let committed = self.storage.commit_frontier();
             self.storage.discard_unwritten();
+            times.rows_dropped = Some(Instant::now());
             awaiting_commit.commit_covered(&committed).await;
             pending.clear();
+            pending_roots.clear();
             finished.discard_unbound();
+            times.cancel_committed = Some(Instant::now());
+            committed_at_cancel = Some(committed);
         }
         let flushed = self.storage.flush();
+        times.rows_flushed = Some(Instant::now());
         // Only rows the flush committed may be bound or evicted: after a failed
         // flush the frontier still names the rows that never landed, and their
         // values stay resident.
         awaiting_commit
             .commit_covered(&self.storage.commit_frontier())
             .await;
-        // Every row was written for some value, and a value is paged out by now or will
-        // not be by this page-out.
+        times.values_committed = Some(Instant::now());
+        // Every row was written for some value or root, and each of those is paged out by now
+        // or will not be by this page-out.
         let rows = self.io_metrics.data_keys_out.load(Ordering::Relaxed) - rows_before;
+        let rows_paged_out = pending.rows_paged_out() + pending_roots.rows_paged_out();
         self.io_metrics
-            .record_discarded(rows.saturating_sub(pending.rows_paged_out()));
+            .record_discarded(rows.saturating_sub(rows_paged_out));
         // Nothing looks up a slot from here on. The slots go before the sweep: an arc that a
         // slot still holds is not freed by it.
         drop(awaiting_commit);
-        drop_in_parallel(finished).await;
-        // Evictions are fire-and-forget. The sweep must run after the core has
-        // processed every one, or the arcs of late evictions stay pinned until
-        // the next sweep. State requests are FIFO, so any round trip is the barrier.
+        // Not by a later frontier: one read after the drop covers the dropped rows too.
+        let keep = committed_at_cancel.filter(|_| worker_error.is_none() && flushed.is_ok());
+        let kept = drop_in_parallel(finished, keep).await;
+        *self.written_arcs.lock() = kept;
+        times.arcs_dropped = Some(Instant::now());
+        // The sweep must run after the core has processed what it was sent and
+        // the values it evicted are dropped, or the arcs those hold stay pinned
+        // until the next sweep. A commit keeps its drop permit until then, so
+        // `drained` waits for the commits. The marks of values that could not
+        // be serialized carry no permit: state requests are FIFO, so any round
+        // trip is the barrier for them.
         let _ = state_handle.pagable_node_counts().await;
+        self.dropper.drained().await;
         let _ = self.release_after_evictions();
         // The append-only store only changes here; refresh the cached size so the
         // command-end path reports it without a filesystem walk.
         self.refresh_db_size_bytes().await;
+        times.finished = Some(Instant::now());
         if let Some(e) = worker_error {
             // The worker error is the root cause; the flush failure still decides
             // whether the evicted keys' data committed, so it rides along.
@@ -674,7 +825,7 @@ impl DiceStorage {
             });
         }
         flushed?;
-        Ok(())
+        Ok(times)
     }
 
     /// Drops the resident values a row already backs, one read back or written by an earlier
@@ -701,21 +852,36 @@ impl DiceStorage {
         // likely in use. They are left for the next eviction.
         let start = Instant::now();
         self.paging_memory.record_eviction();
-        let mut evicted_value_count = 0;
+        let mut evicted = EvictedValues::default();
         for keys in snapshot.keys.chunks(EVICT_BATCH_KEYS) {
             if stop.is_some_and(ReclaimStop::should_stop) {
                 break;
             }
-            evicted_value_count += state_handle
-                .evict_backed_batch(keys.to_vec(), snapshot.cutoff, access_cutoff.dupe())
+            let drop_permit = self.drop_permit().await;
+            // Asked again with the permit in hand: the wait for one lasts until a batch
+            // evicted earlier is dropped, or all of them if a `drained` is waiting too.
+            if stop.is_some_and(ReclaimStop::should_stop) {
+                break;
+            }
+            evicted += state_handle
+                .evict_backed_batch(
+                    keys.to_vec(),
+                    snapshot.cutoff,
+                    access_cutoff.dupe(),
+                    drop_permit,
+                )
                 .await;
         }
-        if stop.is_none() || evicted_value_count != 0 {
+        if stop.is_none() || evicted.values != 0 {
+            // The cleanup is of what the dropped values leave behind.
+            self.dropper.drained().await;
             let graph_done = Instant::now();
             let (freed_bytes, arcs) = self.release_after_evictions();
-            self.paging_memory.record_evicted(0, freed_bytes);
+            self.paging_memory
+                .record_evicted_bytes(evicted, freed_bytes);
             tracing::info!(
-                values_evicted = evicted_value_count,
+                values_evicted = evicted.values,
+                values_first_evicted = evicted.first_time,
                 graph_us = (graph_done - start).as_micros() as u64,
                 cleanup_us = graph_done.elapsed().as_micros() as u64,
                 arc_cache_passes = arcs.passes,
@@ -723,8 +889,9 @@ impl DiceStorage {
                 cleanup_freed_bytes = freed_bytes,
                 "Evicted backed DICE values",
             );
+            self.purge_decoded_rows();
         }
-        evicted_value_count
+        evicted.values
     }
 
     pub(crate) async fn evict_backed_on_memory_pressure(
@@ -732,6 +899,10 @@ impl DiceStorage {
         state_handle: &CoreStateHandle,
         key_index: &DiceKeyIndex,
     ) -> u64 {
+        let written_arcs = self.written_arcs.lock().take();
+        if let Some(written_arcs) = written_arcs {
+            drop_in_parallel(Arc::new(written_arcs), None).await;
+        }
         match self.eviction_policy {
             EvictionPolicy::OnIdle(_) => return 0,
             EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default) => {
@@ -801,6 +972,11 @@ impl DiceStorage {
             .await
     }
 
+    /// Drops the decoded rows that lazy heap reads keep, so a later read fetches its row again.
+    pub(crate) fn purge_decoded_rows(&self) {
+        free_off_thread(self.storage_handle().purge_decoded_rows());
+    }
+
     /// Frees what evictions the core has applied left behind: the backend's caches and the
     /// arc-cache bindings whose values the evictions dropped. Records the memory this frees as
     /// offloaded and returns it, with what the arc-cache sweep did.
@@ -816,36 +992,57 @@ impl DiceStorage {
 
     fn page_out_chunk(
         &self,
-        items: Vec<(DiceKey, DiceKeyErased, DiceValidValue)>,
+        items: Vec<PageOutItem<(DiceKey, DiceKeyErased)>>,
         finished: &ArcSerCache,
         state_handle: &CoreStateHandle,
         pending: &PendingEvictions,
+        pending_roots: &PendingRoots,
         cancelled: PageOutCancel,
     ) -> anyhow::Result<()> {
         // Candidates whose value could not be serialized; marked so they aren't
         // offered as page-out candidates again (until recomputed).
         let mut non_pageable = Vec::new();
-        for (dice_key, key_dyn, value) in items {
+        for item in items {
             // Stop promptly on cancellation; keys not yet processed stay paged
             // in, which is a valid state.
             if cancelled() {
                 break;
             }
-            if let Some((data_key, serialized_bytes, ticket, rows)) =
-                self.page_out_value(&key_dyn, &value, finished)?
-            {
-                pending.push(
-                    dice_key,
-                    PageOutResult {
-                        serialized_value: value,
-                        data_key,
-                        serialized_bytes,
-                    },
+            let ((dice_key, key_dyn), value) = match item {
+                PageOutItem::Value(key, value) => (key, value),
+                PageOutItem::Root(root) => {
+                    let mut serializer = SerializerForPaging::new(self.storage.storage_context());
+                    root.serialize(&mut serializer)?;
+                    match self.write_row(serializer, finished, cancelled) {
+                        Ok((data_key, _, ticket, rows)) => {
+                            pending_roots.push((root, data_key), ticket, rows);
+                        }
+                        Err(PageOutError::AlreadyFailed) => {}
+                        Err(PageOutError::Cancelled) => break,
+                        Err(PageOutError::Failed(e)) => return Err(e),
+                    }
+                    continue;
+                }
+            };
+            match self.page_out_value(&key_dyn, &value, finished, cancelled) {
+                Ok(Some((data_key, serialized_bytes, ticket, rows))) => pending.push(
+                    (
+                        dice_key,
+                        PageOutResult {
+                            serialized_value: value,
+                            data_key,
+                            serialized_bytes,
+                        },
+                    ),
                     ticket,
                     rows,
-                );
-            } else {
-                non_pageable.push((dice_key, value));
+                ),
+                Ok(None) | Err(PageOutError::AlreadyFailed) => {
+                    non_pageable.push((dice_key, value));
+                }
+                // The value was not written, which says nothing about whether it can be.
+                Err(PageOutError::Cancelled) => break,
+                Err(PageOutError::Failed(e)) => return Err(e),
             }
         }
         // No flush here: flushing per worker slice makes the effective
@@ -861,13 +1058,14 @@ impl DiceStorage {
 
     /// Writes `value` and everything it references, and returns its key, the size of its
     /// own row, the ticket that covers its rows, and how many rows this wrote. `None` if
-    /// the value was not written.
+    /// the value has no serializer.
     fn page_out_value(
         &self,
         key_dyn: &DiceKeyErased,
         value: &DiceValidValue,
         finished: &ArcSerCache,
-    ) -> anyhow::Result<Option<(DataKey, u64, WriteTicket, usize)>> {
+        cancelled: PageOutCancel,
+    ) -> Result<Option<(DataKey, u64, WriteTicket, usize)>, PageOutError> {
         let storage_context = self.storage.storage_context();
         let mut serializer = SerializerForPaging::new(storage_context);
         let serialize_result = match key_dyn {
@@ -884,22 +1082,30 @@ impl DiceStorage {
                 );
                 Ok(None)
             }
-            Some(Err(e)) => Err(e),
-            Some(Ok(())) => {
-                let (data, arcs) = serializer.finish();
-                let serialized_bytes = data.len() as u64;
-                match self
-                    .storage
-                    .page_out_item_ticketed(data, arcs, finished, storage_context)
-                {
-                    Ok((data_key, ticket, rows)) => {
-                        Ok(Some((data_key, serialized_bytes, ticket, rows)))
-                    }
-                    Err(PageOutError::Failed(e)) => Err(e),
-                    Err(PageOutError::AlreadyFailed) => Ok(None),
-                }
-            }
+            Some(Err(e)) => Err(PageOutError::Failed(e)),
+            Some(Ok(())) => self.write_row(serializer, finished, cancelled).map(Some),
         }
+    }
+
+    /// Writes what `serializer` holds as a row. Returns the row's key, how many bytes it
+    /// serialized to, the ticket that says when its rows have committed, and how many rows
+    /// this wrote.
+    fn write_row(
+        &self,
+        serializer: SerializerForPaging<'_>,
+        finished: &ArcSerCache,
+        cancelled: PageOutCancel,
+    ) -> Result<(DataKey, u64, WriteTicket, usize), PageOutError> {
+        let (data, arcs) = serializer.finish();
+        let serialized_bytes = data.len() as u64;
+        let (data_key, ticket, rows) = self.storage.page_out_item_ticketed(
+            data,
+            arcs,
+            finished,
+            self.storage.storage_context(),
+            &cancelled,
+        )?;
+        Ok((data_key, serialized_bytes, ticket, rows))
     }
 
     /// Rehydrate all paged-out values in parallel, sending rehydrate messages
@@ -913,7 +1119,8 @@ impl DiceStorage {
         if keys.is_empty() {
             return Ok(());
         }
-        let num_workers = env_concurrency("BUCK2_DICE_PAGE_IN_WORKERS");
+        let num_workers =
+            env_concurrency("BUCK2_DICE_PAGE_IN_WORKERS").unwrap_or_else(available_parallelism);
         let worker_size = keys.len().div_ceil(num_workers);
 
         let handles: Vec<_> = keys
@@ -927,7 +1134,7 @@ impl DiceStorage {
                     .collect();
                 tokio::spawn(async move {
                     for (dice_key, key_dyn, data_key) in &items {
-                        let hydrated = storage.hydrate(key_dyn, *data_key).await?;
+                        let hydrated = storage.hydrate_on_this_task(key_dyn, *data_key).await?;
                         state_handle.rehydrate(*dice_key, *data_key, hydrated);
                     }
                     Ok::<_, anyhow::Error>(())
@@ -951,8 +1158,33 @@ impl DiceStorage {
     }
 
     /// Deserialize the value at `data_key` back into a `DiceValidValue` via `key_dyn`'s
-    /// `ValueSerialize`.
+    /// `ValueSerialize`, on a task of its own.
+    ///
+    /// The read does not yield. On the caller's task it would hold up whatever else that
+    /// task has in progress: a task that asks for many values at once, as a query's
+    /// traversal does, would read them one at a time.
+    ///
+    /// Dropping the returned future skips a read that has not started.
     pub(crate) async fn hydrate(
+        &self,
+        key_dyn: &DiceKeyErased,
+        data_key: DataKey,
+    ) -> anyhow::Result<HydratedValue> {
+        let storage = self.dupe();
+        let key_dyn = key_dyn.dupe();
+        spawn_dropcancel(
+            move |_cancellations| {
+                async move { storage.hydrate_on_this_task(&key_dyn, data_key).await }.boxed()
+            },
+            &TokioSpawner,
+            &(),
+        )
+        .await
+    }
+
+    /// [`hydrate`](Self::hydrate) on the caller's task, for a caller that reads one value
+    /// at a time.
+    async fn hydrate_on_this_task(
         &self,
         key_dyn: &DiceKeyErased,
         data_key: DataKey,
@@ -966,7 +1198,8 @@ impl DiceStorage {
         // so deser_us also covers that nested I/O, not just CPU.
         let deser_start = Instant::now();
         // Rebuilding the value is where page-in adds memory, and it happens on this
-        // thread. No await inside the window, so tokio cannot move us to another
+        // thread and on helpers that load for it, which this thread's counters
+        // include. No await inside the window, so tokio cannot move us to another
         // thread mid-measurement and read a different thread's counters. An arc
         // reused from the cache allocates nothing and so costs nothing here.
         //
@@ -1010,51 +1243,94 @@ impl DiceStorage {
     }
 }
 
-/// Values page-out workers have serialized, held until every row each one
-/// references has committed. Only then is the value evicted, so a row the
-/// storage never writes, after a failure, leaves its value resident rather
-/// than unreadable.
-#[derive(Default)]
-struct PendingEvictions {
+/// At most this many items are with the page-out workers at a time, or an item each if there
+/// are more workers than that, to limit peak RSS.
+pub(crate) const PAGE_OUT_KEYS_IN_FLIGHT: usize = 32768;
+
+/// How long a cancelled page-out lets the store go on writing the rows it has queued before it
+/// drops the rest. The command that cancelled it cannot read a shard that is being written, so
+/// it has the store to itself this much later.
+const CANCELLED_FLUSH_TIME: Duration = Duration::from_secs(2);
+
+/// A cancelled page-out keeps for the next the arcs it wrote that took at least this many
+/// rows to write: an arc's own row and those of the arcs below it. The smaller ones are most
+/// of the arcs, and the next page-out writes again those it reaches.
+pub(crate) const KEPT_ARC_ROWS: u32 = 4096;
+
+/// How many keys and roots a page-out worker is given at a time, of `items` in all: an equal
+/// share of them, or of [`PAGE_OUT_KEYS_IN_FLIGHT`] when there are more than that.
+fn page_out_batch_size(items: usize, workers: usize) -> usize {
+    (items.min(PAGE_OUT_KEYS_IN_FLIGHT) / workers).max(1)
+}
+
+/// What page-out workers have written, held until every row each item
+/// references has committed.
+struct Pending<T> {
     /// Where workers push. The evictor moves entries to `waiting` before it
     /// scans them, so a scan of everything waiting never holds up a worker.
-    incoming: parking_lot::Mutex<Vec<PendingEviction>>,
-    waiting: parking_lot::Mutex<Vec<PendingEviction>>,
-    /// The rows written for the values taken so far.
+    incoming: parking_lot::Mutex<Vec<PendingItem<T>>>,
+    waiting: parking_lot::Mutex<Vec<PendingItem<T>>>,
+    /// The rows written for the items taken so far.
     rows_paged_out: AtomicU64,
 }
 
-/// A value, the ticket that covers its rows, and how many rows were written for it.
-type PendingEviction = (DiceKey, PageOutResult, WriteTicket, usize);
+/// An item, the ticket that covers its rows, and how many rows were written for it.
+type PendingItem<T> = (T, WriteTicket, usize);
 
-impl PendingEvictions {
-    fn push(&self, key: DiceKey, result: PageOutResult, ticket: WriteTicket, rows: usize) {
-        self.incoming.lock().push((key, result, ticket, rows));
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self {
+            incoming: Default::default(),
+            waiting: Default::default(),
+            rows_paged_out: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<T> Pending<T> {
+    fn push(&self, item: T, ticket: WriteTicket, rows: usize) {
+        self.incoming.lock().push((item, ticket, rows));
     }
 
     fn rows_paged_out(&self) -> u64 {
         self.rows_paged_out.load(Ordering::Relaxed)
     }
 
-    /// Drops every pending value, leaving them resident.
+    /// Drops every pending item.
     fn clear(&self) {
         self.incoming.lock().clear();
         self.waiting.lock().clear();
     }
 
-    /// Removes and returns the values whose rows `frontier` says have committed.
-    fn take_covered(&self, frontier: &CommitFrontier) -> Vec<(DiceKey, PageOutResult)> {
+    /// Removes and returns the items whose rows `frontier` says have committed.
+    fn take_covered(&self, frontier: &CommitFrontier) -> Vec<T> {
         let mut waiting = self.waiting.lock();
         waiting.append(&mut self.incoming.lock());
         waiting
-            .extract_if(.., |(_, _, ticket, _)| frontier.covers(ticket))
-            .map(|(key, result, _, rows)| {
+            .extract_if(.., |(_, ticket, _)| frontier.covers(ticket))
+            .map(|(item, _, rows)| {
                 self.rows_paged_out
                     .fetch_add(rows as u64, Ordering::Relaxed);
-                (key, result)
+                item
             })
             .collect()
     }
+}
+
+/// Values page-out workers have serialized. A value is evicted only once its
+/// rows have committed, so a row the storage never writes, after a failure,
+/// leaves its value resident rather than unreadable. Dropped from the list
+/// uncommitted, a value stays resident.
+type PendingEvictions = Pending<(DiceKey, PageOutResult)>;
+
+/// Roots page-out workers have written, each with the key of its row. A root is told its key
+/// only once the row has committed; dropped from the list uncommitted, it is never told.
+type PendingRoots = Pending<(Box<dyn PageOutRoot>, DataKey)>;
+
+/// One thing for a page-out to write, with `K` what identifies a value of the graph.
+enum PageOutItem<K> {
+    Value(K, DiceValidValue),
+    Root(Box<dyn PageOutRoot>),
 }
 
 /// Aborts the task it holds when dropped, so the evictor does not outlive a
@@ -1091,24 +1367,43 @@ impl PageOutEvictor {
 }
 
 /// What a page-out has written whose rows the storage has yet to commit: the arcs to bind to
-/// their rows, and the values for the core state to back or evict.
+/// their rows, the values for the core state to back or evict, and the roots to tell their keys.
 #[derive(Clone, Dupe)]
 struct AwaitingCommit {
     storage: DiceStorage,
     finished: Arc<ArcSerCache>,
     pending: Arc<PendingEvictions>,
+    roots: Arc<PendingRoots>,
     state_handle: CoreStateHandle,
 }
 
 impl AwaitingCommit {
-    /// Binds the arcs, then commits the values to the core state, whose rows `frontier` covers.
+    /// Binds the arcs, then commits the values to the core state and tells the roots their keys,
+    /// whose rows `frontier` covers.
     async fn commit_covered(&self, frontier: &CommitFrontier) {
         bind_in_parallel(&self.storage.storage, self.finished.take_covered(frontier)).await;
         commit_in_batches(
             &self.state_handle,
+            &self.storage,
             self.pending.take_covered(frontier),
             self.storage.eviction_policy,
-        );
+        )
+        .await;
+        for (root, key) in self.roots.take_covered(frontier) {
+            root.committed(key);
+        }
+    }
+}
+
+/// Frees purged rows on the blocking pool: dropping large buffers can take long enough to stall
+/// an async task. Outside a Tokio runtime there is no such task, so they are freed inline.
+fn free_off_thread(rows: DetachedRows) {
+    if rows.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(rows))),
+        Err(_) => drop(rows),
     }
 }
 
@@ -1144,41 +1439,223 @@ async fn bind_in_parallel(
 /// Drops the slots of `finished` on a few threads of the blocking pool. Each slot releases its
 /// arc's allocation, memory that is cold by then: on one thread the 17 million slots of a
 /// `fbcode//buck2:buck2` page-out took 6 s to drop.
-async fn drop_in_parallel(finished: Arc<ArcSerCache>) {
+///
+/// With `keep`, what had committed when a cancelled page-out dropped the rest, the arcs that
+/// had committed and took [`KEPT_ARC_ROWS`] to write are not dropped. They are returned, as
+/// a cache for the next page-out to start from.
+async fn drop_in_parallel(
+    finished: Arc<ArcSerCache>,
+    keep: Option<CommitFrontier>,
+) -> Option<ArcSerCache> {
     // Few tasks: the allocator caches the last blocks that a thread frees, and a cached block
     // keeps its page resident until the thread exits. With a task per 65536 slots, the daemon
     // had about 0.5 GB more resident memory for the seconds after the page-out.
     const DROP_TASKS: usize = 16;
     // Another holder, if one is left, drops the cache when it lets go.
-    let Some(finished) = Arc::into_inner(finished) else {
-        return;
-    };
+    let finished = Arc::into_inner(finished)?;
     let chunk_size = finished.len().div_ceil(DROP_TASKS).max(1);
+    let keep = keep.map(Arc::new);
     let tasks: Vec<_> = finished
         .into_slot_chunks(chunk_size)
         .into_iter()
-        .map(|chunk| tokio::task::spawn_blocking(move || drop(chunk)))
+        .map(|mut chunk| {
+            let keep = keep.dupe();
+            tokio::task::spawn_blocking(move || {
+                let committed = keep?;
+                chunk.retain_covered_with_rows(&committed, KEPT_ARC_ROWS);
+                Some(chunk)
+            })
+        })
         .collect();
+    let mut kept = Vec::new();
     for task in tasks {
-        // A chunk only fails by panicking, in the drop of an arc's contents.
-        if let Err(e) = task.await
-            && e.is_panic()
-        {
-            std::panic::resume_unwind(e.into_panic());
+        match task.await {
+            Ok(chunk) => kept.extend(chunk),
+            // A chunk only fails by panicking, in the drop of an arc's contents.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => {}
         }
+    }
+    keep.as_ref()?;
+    // Not on a thread of the runtime: on a large graph the kept arcs are many.
+    match tokio::task::spawn_blocking(move || kept.into_iter().collect()).await {
+        Ok(kept) => Some(kept),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => None,
     }
 }
 
-/// Sends committed rows in batches small enough to keep the core thread responsive.
-fn commit_in_batches(
+/// Sends committed rows in batches small enough to keep the core thread responsive, no
+/// faster than the core processes them and `storage` drops what they evict.
+async fn commit_in_batches(
     state_handle: &CoreStateHandle,
-    mut keys: Vec<(DiceKey, PageOutResult)>,
+    storage: &DiceStorage,
+    keys: Vec<(DiceKey, PageOutResult)>,
     eviction_policy: EvictionPolicy,
 ) {
     const COMMIT_BATCH_SIZE: usize = 1000;
-    while !keys.is_empty() {
-        let rest = keys.split_off(keys.len().min(COMMIT_BATCH_SIZE));
-        state_handle.commit_page_out(std::mem::replace(&mut keys, rest), eviction_policy);
+    let mut keys = keys.into_iter().peekable();
+    while keys.peek().is_some() {
+        let drop_permit = storage.drop_permit().await;
+        let batch = keys.by_ref().take(COMMIT_BATCH_SIZE).collect();
+        state_handle.commit_page_out(batch, eviction_policy, drop_permit);
+    }
+}
+
+/// Drops evicted values on threads of its own and credits what they release to the paging
+/// memory metrics. Dropped where they are evicted, millions of them would hold the state
+/// thread for the length of a page-out, or of an eviction under memory pressure, while a
+/// command waits on it. The threads do nothing else, so memory that is evicted because the
+/// daemon is short of it is released without waiting for other work.
+///
+/// A request that has the state thread evict values carries a [`DropPermit`], which whoever
+/// sends the request waits for. That bounds the values that have left the graph and are yet
+/// to be dropped, across every page-out and eviction of the storage: a command can read one
+/// of those back meanwhile, and it is then resident twice until the drop.
+#[derive(Clone, Dupe)]
+struct EvictedValueDropper {
+    metrics: Arc<PagingMemoryMetrics>,
+    /// One permit for each batch that is to be evicted or is being dropped.
+    batches: Arc<Semaphore>,
+    /// To the threads that drop the values: one for each permit, so a batch never waits for
+    /// a thread. They exit once the dropper and its permits are gone.
+    jobs: Arc<mpsc::Sender<DropJob>>,
+}
+
+/// A place among the batches of evicted values being dropped. The state thread hands the
+/// values a request evicts to its permit, which is out until they are dropped: the requester
+/// may be gone by then.
+pub(crate) struct DropPermit {
+    batch: OwnedSemaphorePermit,
+    metrics: Arc<PagingMemoryMetrics>,
+    jobs: Arc<mpsc::Sender<DropJob>>,
+    off_allocator_cache: Option<ReallocationScope>,
+}
+
+/// What the memory that dropping evicted values releases counts as in the paging metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropAccounting {
+    /// Values a page-out evicted: offloaded.
+    PagedOut,
+    /// Backed values an eviction took out, and how many: offloaded, and evicted.
+    Evicted(EvictedValues),
+}
+
+impl EvictedValueDropper {
+    /// Batches that may be out at once, each of a thousand keys or so: the bound on the
+    /// values that have left the graph and are yet to be dropped.
+    const MAX_BATCHES: u32 = 8;
+
+    const THREAD_NAME: &str = "dice-drop-evicted";
+
+    fn new(metrics: Arc<PagingMemoryMetrics>) -> Self {
+        let (jobs, queue) = mpsc::channel::<DropJob>();
+        let queue = Arc::new(parking_lot::Mutex::new(queue));
+        for _ in 0..Self::MAX_BATCHES {
+            let queue = queue.dupe();
+            std::thread::Builder::new()
+                .name(Self::THREAD_NAME.to_owned())
+                .spawn(move || {
+                    loop {
+                        // The lock is held while waiting for a job and not while dropping it.
+                        let job = queue.lock().recv();
+                        match job {
+                            Ok(job) => drop(job),
+                            Err(mpsc::RecvError) => return,
+                        }
+                    }
+                })
+                .expect("failed to spawn thread");
+        }
+        Self {
+            metrics,
+            batches: Arc::new(Semaphore::new(Self::MAX_BATCHES as usize)),
+            jobs: Arc::new(jobs),
+        }
+    }
+
+    /// A permit for one more request, once fewer than [`Self::MAX_BATCHES`] are out. The
+    /// thread that drops its values holds `off_allocator_cache` meanwhile.
+    async fn permit(&self, off_allocator_cache: Option<ReallocationScope>) -> DropPermit {
+        DropPermit {
+            off_allocator_cache,
+            batch: self
+                .batches
+                .dupe()
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed"),
+            metrics: self.metrics.dupe(),
+            jobs: self.jobs.dupe(),
+        }
+    }
+
+    /// Resolves once no permit is out: every request sent with one has been processed, and
+    /// every value they evicted is dropped.
+    async fn drained(&self) {
+        drop(self.batches.acquire_many(Self::MAX_BATCHES).await);
+    }
+}
+
+impl DropPermit {
+    /// Drops `values`, off the calling thread. What the evicted
+    /// ones release is credited to the paging memory metrics as `accounting` says; what a
+    /// stale handle releases, of a value the graph had replaced, was not paged out.
+    pub(crate) fn drop_values(self, values: ValuesToDrop, accounting: DropAccounting) {
+        let ValuesToDrop { evicted, stale } = values;
+        if evicted.is_empty() && stale.is_empty() {
+            return;
+        }
+        let DropPermit {
+            batch,
+            metrics,
+            jobs,
+            off_allocator_cache,
+        } = self;
+        let job = DropJob {
+            stale,
+            evicted,
+            accounting,
+            metrics,
+            off_allocator_cache,
+            _batch: batch,
+        };
+        // The threads outlive every permit, so the job is always taken; were it not, it is
+        // returned and dropped here.
+        drop(jobs.send(job));
+    }
+}
+
+/// Evicted values on their way to being dropped. Dropping the job drops them and credits
+/// what they release, on whichever thread that happens.
+struct DropJob {
+    stale: Vec<DiceValidValue>,
+    evicted: Vec<DiceValidValue>,
+    accounting: DropAccounting,
+    metrics: Arc<PagingMemoryMetrics>,
+    /// Held while the values are dropped. Part of what a thread frees stays in its allocator
+    /// cache otherwise, and the threads keep theirs for as long as they live.
+    off_allocator_cache: Option<ReallocationScope>,
+    /// Returned once the values are dropped.
+    _batch: OwnedSemaphorePermit,
+}
+
+impl Drop for DropJob {
+    fn drop(&mut self) {
+        let _off_allocator_cache = self.off_allocator_cache.map(|scope| scope());
+        drop(mem::take(&mut self.stale));
+        // jemalloc charges a free to the thread performing it, so the window is opened
+        // on this thread, around nothing but the values: the list they came in is the
+        // state thread's.
+        let mut evicted = mem::take(&mut self.evicted);
+        let window = AllocWindow::open();
+        evicted.clear();
+        let freed = window.net_freed();
+        drop(evicted);
+        self.metrics.record_offloaded(freed);
+        if let DropAccounting::Evicted(counts) = self.accounting {
+            self.metrics.record_evicted_bytes(counts, freed);
+        }
     }
 }
 
@@ -1316,21 +1793,32 @@ impl PagableStorage for MeteredPagableStorage {
         self.inner.flush()
     }
 
+    fn flush_within(&self, timeout: Duration) {
+        self.inner.flush_within(timeout)
+    }
+
     fn release_memory(&self) {
         self.inner.release_memory()
     }
 }
 
-fn env_concurrency(var: &str) -> usize {
+/// The page-out workers a daemon runs unless `BUCK2_DICE_PAGE_OUT_WORKERS` says otherwise.
+/// They all hand their rows to the store's few shards, each behind a lock, so past a few
+/// dozen of them a page-out gets little faster for the CPU it adds.
+const MAX_PAGE_OUT_WORKERS: usize = 32;
+
+/// The worker count `var` asks for, if it asks for one.
+fn env_concurrency(var: &str) -> Option<usize> {
     std::env::var(var)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        })
+}
+
+fn available_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 /// Sum the sizes of all files under `path`, recursing into subdirectories. Any
@@ -1355,7 +1843,9 @@ mod cleanup_tests;
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::Poll;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1370,16 +1860,60 @@ mod tests {
     use pagable::storage::traits::PagableStorage;
     use pagable::storage::traits::WriteTicket;
 
+    use crate::api::cycles::DetectCycles;
+    use crate::core::graph::BackedSnapshot;
+    use crate::dice::Dice;
     use crate::key::DiceKey;
     use crate::key_index::AccessCutoff;
     use crate::storage::DiceStorage;
+    use crate::storage::EvictedValueDropper;
     use crate::storage::MeteredPagableStorage;
+    use crate::storage::PAGE_OUT_KEYS_IN_FLIGHT;
     use crate::storage::PagableStorageBackend;
     use crate::storage::PageInMetrics;
     use crate::storage::PageInSample;
     use crate::storage::ReclaimStop;
     use crate::storage::StorageIoMetrics;
     use crate::storage::order_by_generation;
+    use crate::storage::page_out_batch_size;
+
+    #[test]
+    fn page_out_batches_share_the_keys_among_the_workers() {
+        // Fewer keys than the workers may hold at a time: every worker gets a share.
+        assert_eq!(page_out_batch_size(1000, 100), 10);
+        assert_eq!(page_out_batch_size(50, 100), 1);
+        // More: the workers together hold at most `PAGE_OUT_KEYS_IN_FLIGHT`.
+        assert_eq!(
+            page_out_batch_size(10 * PAGE_OUT_KEYS_IN_FLIGHT, 4),
+            PAGE_OUT_KEYS_IN_FLIGHT / 4
+        );
+        assert!(3 * page_out_batch_size(usize::MAX, 3) <= PAGE_OUT_KEYS_IN_FLIGHT);
+    }
+
+    /// An eviction that has been told to stop does not wait for a drop permit: every permit
+    /// is out here, and stays out.
+    #[tokio::test]
+    async fn a_stopped_eviction_does_not_wait_for_a_drop_permit() {
+        let backing = InMemoryPagableStorage::new();
+        let storage = DiceStorage::new(backing.handle());
+        let dice = Dice::builder().build(DetectCycles::Disabled);
+        let mut permits = Vec::new();
+        for _ in 0..EvictedValueDropper::MAX_BATCHES {
+            permits.push(storage.drop_permit().await);
+        }
+
+        let snapshot = BackedSnapshot {
+            keys: vec![DiceKey { index: 0 }],
+            cutoff: 0,
+        };
+        let stop = ReclaimStop {
+            started: Instant::now(),
+            max_duration: Duration::MAX,
+            cancelled: || true,
+        };
+        let evicted = storage.evict_candidates(&dice.state_handle, snapshot, None, Some(stop));
+        assert_eq!(futures::poll!(pin!(evicted)), Poll::Ready(0));
+    }
 
     #[test]
     fn generation_partition_preserves_keys_and_excludes_protected_class() {
@@ -1572,8 +2106,7 @@ mod tests {
             "each store_data counts one DataKey and its value-payload bytes"
         );
 
-        // Reads count the same value-payload bytes, so a value read back nets to
-        // zero (`bytes_out - bytes_in`) for that DataKey.
+        // Reads count payload bytes each time, including repeated fetches.
         storage.fetch_data_blocking(&a).unwrap();
         storage.fetch_data_blocking(&b).unwrap();
         let snap = metrics.snapshot();
@@ -1582,6 +2115,11 @@ mod tests {
             (2, 30),
             "each fetch counts one DataKey and its value-payload bytes"
         );
+        storage.fetch_data_blocking(&a).unwrap();
+        storage.fetch_data_blocking(&b).unwrap();
+        let snap = metrics.snapshot();
+        assert_eq!((snap.data_keys_in, snap.bytes_in), (4, 60));
+        assert!(snap.bytes_in > snap.bytes_out);
     }
 
     /// Nested `PagableArc` sub-values get their own `DataKey` and are counted too —

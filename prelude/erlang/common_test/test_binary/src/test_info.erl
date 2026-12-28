@@ -9,7 +9,7 @@
 -module(test_info).
 -compile(warn_missing_spec_all).
 
--export([load_from_file/1, write_to_file/2, try_make_path_relative/1]).
+-export([load_from_file/1, make_path_absolute/1, write_to_file/2, try_make_path_relative/1]).
 -export_type([test_info/0]).
 
 -include_lib("common/include/buck_ct_records.hrl").
@@ -21,6 +21,7 @@
 -spec load_from_file(file:filename_all()) -> test_info().
 load_from_file(TestInfoFile) ->
     {ok, Content} = file:read_file(TestInfoFile, [raw]),
+    Info = json:decode(Content),
     #{
         <<"dependencies">> := Dependencies,
         <<"test_suite">> := SuiteName,
@@ -35,7 +36,7 @@ load_from_file(TestInfoFile) ->
         <<"common_app_env">> := CommonAppEnv,
         <<"raw_target">> := RawTarget,
         <<"trampolines">> := Trampolines
-    } = json:decode(Content),
+    } = Info,
     Providers1 = buck_ct_parser:parse_str(Providers),
     CtOpts1 = make_ct_opts(
         buck_ct_parser:parse_str(CtOpts),
@@ -45,6 +46,7 @@ load_from_file(TestInfoFile) ->
     #test_info{
         dependencies = [unicode_characters_to_list(make_path_absolute(Dep)) || Dep <- Dependencies],
         test_suite = filename:join((TestDir), [SuiteName, ".beam"]),
+        suite_source_path = maps:get(<<"suite_source_path">>, Info, undefined),
         config_files = [make_path_absolute(ConfigFile) || ConfigFile <- ConfigFiles],
         providers = Providers1,
         artifact_annotation_mfa = ParsedArtifactAnnotationMFA,
@@ -87,7 +89,12 @@ write_to_file(FileName, TestInfo) ->
         <<"raw_target">> => RawTarget,
         <<"trampolines">> => Trampolines
     },
-    file:write_file(FileName, json:encode(Json), [raw, binary]).
+    JsonWithSource =
+        case TestInfo#test_info.suite_source_path of
+            undefined -> Json;
+            SourcePath -> Json#{<<"suite_source_path">> => SourcePath}
+        end,
+    file:write_file(FileName, json:encode(JsonWithSource), [raw, binary]).
 
 -spec normalize_erl_cmd(file:filename_all()) -> file:filename_all().
 normalize_erl_cmd(ErlCmd) when is_binary(ErlCmd) ->

@@ -27,13 +27,16 @@ import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtClass
 import org.jetbrains.kotlin.psi.KtClassBody
+import org.jetbrains.kotlin.psi.KtClassLiteralExpression
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDelegatedSuperTypeEntry
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
+import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtNullableType
 import org.jetbrains.kotlin.psi.KtParameterList
+import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtSecondaryConstructor
 import org.jetbrains.kotlin.psi.KtSuperTypeCallEntry
 import org.jetbrains.kotlin.psi.KtSuperTypeEntry
@@ -98,10 +101,22 @@ class GenerationContext {
   val companionCallableImports: Set<FullTypeQualifier>
 
   /**
+   * Imports that share a local name in the same file with an import of a known class: Kotlin
+   * rejects two classes under one name, so these name capitalized callables and must not be stubbed
+   * as classes.
+   */
+  private val shadowedCallableImports: Set<FullTypeQualifier>
+
+  /**
    * This contains external types outside from the local source codes, etc: classpath, code
    * generation
    */
   val externalTypeReferences: Set<FullTypeQualifier>
+
+  /**
+   * Classpath and known generated types only (excludes `extraExternalTypes` from stand-in indexes).
+   */
+  val classpathExternalTypeReferences: Set<FullTypeQualifier>
   val knownGeneratedTypes: Set<FullTypeQualifier>
   val pkgsInClasspath: Set<List<String>>
   val interfaceTypes: List<KtUserType>
@@ -127,6 +142,7 @@ class GenerationContext {
   val multiBoundGroups: List<List<KtUserType>>
   val annotationEntries: List<KtAnnotationEntry>
   val declaredTypes: Set<FullTypeQualifier>
+  val extraDeclaredCallables: Set<List<String>>
   val fullQualifierTypes: Set<FullTypeQualifier>
 
   /**
@@ -172,6 +188,22 @@ class GenerationContext {
   val typeValueArgs: Map<String, Int>
   val usedUserTypes: Set<KtUserType>
 
+  /** Star-import prefixes (`import a.b.*` -> `[a, b]`) declared in each file. */
+  private val starImportPrefixesByFile: Map<KtFile, Set<List<String>>>
+
+  /** The referenced names of [usedUserTypes]: the proven-import checks probe it once per import. */
+  private val usedUserTypeNames: Set<String> by
+      lazy(LazyThreadSafetyMode.NONE) {
+        usedUserTypes.mapNotNullTo(HashSet()) { it.referencedName }
+      }
+
+  /**
+   * The segments of explicit imports whose bound local name in the importing file (`aliasName`, or
+   * the imported FQN's last segment when unaliased) appears as a single-segment type usage in that
+   * same file.
+   */
+  private val provenTypeImportSegments: Set<List<String>>
+
   /**
    * Each candidate collection passed to [resolveImportedType], grouped by last name. A generator
    * builds its candidates once and resolves every usage against them, so the grouping is reused
@@ -187,15 +219,19 @@ class GenerationContext {
       knownGeneratedTypes: Set<FullTypeQualifier> = emptySet(),
       lightweight: Boolean = true,
       javaSources: Collection<JavaSourceInfo> = emptyList(),
+      extraExternalTypes: Set<FullTypeQualifier> = emptySet(),
+      extraDeclaredCallables: Set<List<String>> = emptySet(),
   ) {
     this.projectFiles = projectFiles
     this.stubsContainer = StubsContainerImpl()
     this.kotlinClasspathDeclarations = KotlinClasspathDeclarations(classpath)
     this.classpath = classpath
     this.knownGeneratedTypes = knownGeneratedTypes
+    this.extraDeclaredCallables = extraDeclaredCallables
 
     if (lightweight) {
       this.externalTypeReferences = emptySet()
+      this.classpathExternalTypeReferences = emptySet()
       this.pkgsInClasspath = emptySet()
       this.importedDeclarations = emptySet()
       this.importedTypes = emptySet()
@@ -204,6 +240,8 @@ class GenerationContext {
       this.javaGenericTypeUsages = emptySet()
       this.importedTypesByFile = emptyMap()
       this.companionCallableImports = emptySet()
+      this.shadowedCallableImports = emptySet()
+      this.starImportPrefixesByFile = emptyMap()
       this.interfaceTypes = emptyList()
       this.ambiguousInterfaceTypes = emptySet()
       this.superclassCallTypes = emptyList()
@@ -220,6 +258,7 @@ class GenerationContext {
       this.fullQualifierTypes = emptySet()
       this.fullQualifierTypesByFile = emptyMap()
       this.usedUserTypes = emptySet()
+      this.provenTypeImportSegments = emptySet()
       this.typeAliasSymbol = emptySet()
       this.parameterNames = emptySet()
     } else {
@@ -273,7 +312,12 @@ class GenerationContext {
 
       val dataInClasspath: Pair<Set<FullTypeQualifier>, Set<List<String>>> =
           parseClasspathFileClassesAndPackages(classpath)
-      externalTypeReferences = dataInClasspath.first + knownGeneratedTypes
+      classpathExternalTypeReferences =
+          if (knownGeneratedTypes.isEmpty()) dataInClasspath.first
+          else dataInClasspath.first + knownGeneratedTypes
+      externalTypeReferences =
+          if (extraExternalTypes.isEmpty()) classpathExternalTypeReferences
+          else UnionSet(classpathExternalTypeReferences, extraExternalTypes)
       pkgsInClasspath = dataInClasspath.second
 
       // declaredTypes is a structural getChildrenOfType recursion (it intentionally excludes
@@ -299,8 +343,11 @@ class GenerationContext {
       // superCall -> callExpr -> class ordering so the last-key-wins toMap is unchanged.
       val annotations = mutableListOf<KtAnnotationEntry>()
       val aliasNames = mutableSetOf<String>()
+      // The qualified names of the module's top-level typealiases.
+      val moduleAliasSegments = HashSet<List<String>>()
       val paramNames = mutableSetOf<String>()
       val usedTypes = mutableSetOf<KtUserType>()
+      val classLiteralNames = mutableListOf<Pair<KtFile, String>>()
       val multiSegByFile = mutableMapOf<KtFile, MutableList<List<String>>>()
       val interfaceUserTypes = mutableListOf<KtUserType>()
       val ambiguousInterfaceUserTypes = mutableSetOf<KtUserType>()
@@ -323,6 +370,13 @@ class GenerationContext {
                   element.name?.let {
                     aliasNames.add(it)
                     fileClassifierNames.add(it)
+                    if (element.parent is KtFile) {
+                      moduleAliasSegments.add(
+                          ktFile.packageFqName.pathSegments().map { segment ->
+                            segment.asString()
+                          } + it,
+                      )
+                    }
                   }
                 }
                 if (element is KtTypeParameter) {
@@ -333,6 +387,14 @@ class GenerationContext {
                 }
                 if (element is KtUserType && element.calculateQualifierList().size == 1) {
                   usedTypes.add(element)
+                }
+                if (
+                    element is KtClassLiteralExpression &&
+                        element.getStrictParentOfType<KtAnnotationEntry>() != null
+                ) {
+                  (element.receiverExpression as? KtNameReferenceExpression)
+                      ?.getReferencedName()
+                      ?.let { classLiteralNames.add(ktFile to it) }
                 }
                 if (element is KtTypeReference) {
                   element.userTypeForQualifier()?.calculateQualifierList()?.let { qualifier ->
@@ -379,31 +441,187 @@ class GenerationContext {
         typeValueArgPairs.addAll(classCtorPairs)
       }
 
+      this.starImportPrefixesByFile = projectFiles.associateWith { file ->
+        file.importDirectives
+            .filter { it.isAllUnder && it.aliasName == null }
+            .mapNotNull { directive ->
+              directive.importedFqName
+                  ?.pathSegments()
+                  ?.map { it.asString() }
+                  ?.takeIf { it.isNotEmpty() }
+            }
+            .toSet()
+      }
       this.annotationEntries = annotations
       this.typeAliasSymbol = aliasNames
       this.parameterNames = paramNames
       this.usedUserTypes = usedTypes
+      // A leading package segment of a fully-qualified type (`com` in `com.dep.Foo`) is a
+      // single-segment KtUserType whose parent is the next lowercase package segment (`dep`).
+      // Only standalone type names (`lower_type`, `@Alias`) or qualifiers whose immediate next
+      // segment starts uppercase (`lower_mid.Deep`, `Alias.Deep`) may prove an import as a type.
+      val provenUsedNamesByFile = HashMap<KtFile, MutableSet<String>>()
+      for (userType in usedTypes) {
+        val parentType = userType.parent as? KtUserType
+        if (parentType != null && parentType.referencedName?.firstOrNull()?.isUpperCase() != true) {
+          continue
+        }
+        val name = userType.referencedName ?: continue
+        provenUsedNamesByFile.getOrPut(userType.containingKtFile) { HashSet() }.add(name)
+      }
+      // A class literal of an annotation argument (`@A(lower_type::class)`) names a class too;
+      // elsewhere a class literal can take a value (`value::class`).
+      for ((file, name) in classLiteralNames) {
+        provenUsedNamesByFile.getOrPut(file) { HashSet() }.add(name)
+      }
+      // Compute shadowed/colliding callable imports before proven-import matching so an import
+      // shadowed by a known class under the same local name is never proven as a type.
+      fun isKnownClassImport(q: FullTypeQualifier): Boolean {
+        if (q in declaredTypes) return true
+        val member = q.member
+        if (member == null) {
+          if (q in externalTypeReferences) return true
+          if (isJdkClass(q.pkg, q.names.joinToString("$"))) return true
+        } else if (q.names.isEmpty()) {
+          val promoted = FullTypeQualifier.unsafeBuildQualifier(q.segments, q.pkg, listOf(member))
+          if (promoted in declaredTypes || promoted in externalTypeReferences) return true
+          if (isJdkClass(q.pkg, member)) return true
+        }
+        return kotlinClasspathDeclarations
+            .binaryNamesOfOneName(q.segments.joinToString("."))
+            .isNotEmpty()
+      }
+      val collidingCallableImports = HashSet<FullTypeQualifier>()
+      for ((_, imports) in explicitByFile) {
+        val byLocalName = HashMap<String, MutableList<FullTypeQualifier>>()
+        for (directive in imports) {
+          val q = directive.toImportedClass() ?: continue
+          val localName = directive.aliasName ?: directive.plainName() ?: continue
+          byLocalName.getOrPut(localName) { mutableListOf() }.add(q)
+        }
+        for (group in byLocalName.values) {
+          if (group.size < 2) continue
+          val (known, unknown) = group.partition(::isKnownClassImport)
+          if (known.isNotEmpty()) {
+            collidingCallableImports.addAll(unknown)
+          }
+        }
+      }
+      this.shadowedCallableImports = collidingCallableImports
+      // A member-only import (no capitalized segment: `a.b.OTA`, or a lower-case-initial class
+      // such as `a.b.nme_benefits_platform_Tier`) and a lower-case nested member (`a.B.inner`)
+      // name a class only when a file uses the bound local name in type position.
+      fun canProveAsTypeImport(q: FullTypeQualifier): Boolean {
+        if (q in collidingCallableImports) return false
+        val member = q.member ?: return q.names.isNotEmpty()
+        val first = member.firstOrNull() ?: return false
+        return q.names.isEmpty() || first.isLowerCase()
+      }
+      // kotlinc reads a file's explicit simple imports before its package and its star imports
+      // (`computeImportingScopes`, ImportingScopes.kt at kotlin-2.4.21). A class stub for a
+      // member-only import would then shadow, in a file that uses the bound name as a type, a
+      // classifier of that name the file sees through its package or a star import: a class or
+      // typealias the module declares or the classpath provides there. Such an import is never
+      // proven a class.
+      val declaredSegments = declaredTypes.mapTo(HashSet()) { it.segments }
+      fun seesOtherClassifier(file: KtFile, simpleName: String, imported: List<String>): Boolean {
+        val ownPackage = file.packageFqName.asString().split(".").filter { it.isNotEmpty() }
+        return (listOf(ownPackage) + starImportPrefixesByFile[file].orEmpty()).any { scope ->
+          val candidate = scope + simpleName
+          candidate != imported &&
+              (candidate in declaredSegments ||
+                  candidate in moduleAliasSegments ||
+                  kotlinClasspathDeclarations.hasTypeAlias(scope, simpleName) ||
+                  kotlinClasspathDeclarations
+                      .binaryNamesOfOneName(candidate.joinToString("."))
+                      .isNotEmpty())
+        }
+      }
+      val shadowingSegments = HashSet<List<String>>()
+      for ((file, imports) in explicitByFile) {
+        val fileUsedNames = provenUsedNamesByFile[file] ?: continue
+        for (directive in imports) {
+          val q = directive.toImportedClass() ?: continue
+          if (q.member == null || q.names.isNotEmpty()) continue
+          val localName = directive.aliasName ?: directive.plainName() ?: continue
+          if (localName in fileUsedNames && seesOtherClassifier(file, localName, q.segments)) {
+            shadowingSegments.add(q.segments)
+          }
+        }
+      }
+      val provenSegments = HashSet<List<String>>()
+      val importedLowercaseTypeNamesByFile = HashMap<KtFile, MutableSet<String>>()
+      for ((file, imports) in explicitByFile) {
+        val fileUsedNames = provenUsedNamesByFile[file] ?: continue
+        for (directive in imports) {
+          val q = directive.toImportedClass() ?: continue
+          if (!canProveAsTypeImport(q) || q.segments in shadowingSegments) continue
+          val localName = directive.aliasName ?: directive.plainName() ?: continue
+          if (localName in fileUsedNames) {
+            provenSegments.add(q.segments)
+            if (localName.firstOrNull()?.isLowerCase() == true) {
+              importedLowercaseTypeNamesByFile.getOrPut(file) { HashSet() }.add(localName)
+            }
+          }
+        }
+      }
+      this.provenTypeImportSegments = provenSegments
       this.interfaceTypes = interfaceUserTypes
       this.ambiguousInterfaceTypes = ambiguousInterfaceUserTypes
       this.superclassCallTypes = superclassCallUserTypes
       this.multiBoundGroups = multiBoundUserTypes
-      fun qualifiersOf(quals: List<List<String>>): Set<FullTypeQualifier> =
-          quals
-              .distinct()
-              .map { FullTypeQualifier(it).withMemberAsNestedName() }
-              .filterNot { it.isSdkQualifier() }
-              .toSet()
-      this.fullQualifierTypesByFile = multiSegByFile.mapValues { (_, quals) -> qualifiersOf(quals) }
+      fun qualifiersOf(file: KtFile, quals: List<List<String>>): Set<FullTypeQualifier> {
+        val importedLowercase = importedLowercaseTypeNamesByFile[file].orEmpty()
+        return quals
+            .distinct()
+            .filterNot {
+              it.first() in importedLowercase &&
+                  it.getOrNull(1)?.firstOrNull()?.isUpperCase() == true
+            }
+            .map { FullTypeQualifier(it).withMemberAsNestedName() }
+            .filterNot { it.isSdkQualifier() }
+            .toSet()
+      }
+      this.fullQualifierTypesByFile = multiSegByFile.mapValues { (file, quals) ->
+        qualifiersOf(file, quals)
+      }
       this.fullQualifierTypes = fullQualifierTypesByFile.values.flatten().toSet()
       // An all-caps simple name (`IABJSOTA`, `OTA`, `URI`) parses as a static-const member, so
       // its import carries no class name and drops out of the raw type sets above. A member used
       // in type position is really a class: promote those imports, module-wide and per file, so
       // every consumer resolves the owner. A member never used as a type stays out (top-level
       // consts and funs).
-      this.importedTypes = rawImportedTypes + promoteProvenClassImports(importedDeclarations)
+      // A capitalized name the module declares as a top-level function or property parses as a
+      // class, but it names that declaration: a stub class beside it would make a call of it
+      // ambiguous with the stub's constructor. A name some file uses as a type keeps its stub.
+      val localCallables =
+          projectFiles.flatMapTo(HashSet()) { file ->
+            val pkg = file.packageFqName.pathSegments().map { it.asString() }
+            file.declarations.mapNotNull { declaration ->
+              declaration
+                  .takeIf { it is KtNamedFunction || it is KtProperty }
+                  ?.name
+                  ?.let { pkg + it }
+            }
+          }
+      val ownCallables: Set<List<String>> =
+          if (extraDeclaredCallables.isEmpty()) localCallables
+          else UnionSet(localCallables, extraDeclaredCallables)
+      fun namesOwnCallable(imp: FullTypeQualifier): Boolean =
+          imp.member == null &&
+              imp.names.size == 1 &&
+              imp.names.first() !in usedUserTypeNames &&
+              imp.segments !in provenTypeImportSegments &&
+              imp.pkg + imp.names in ownCallables
+      fun isExcludedCallable(imp: FullTypeQualifier): Boolean =
+          namesOwnCallable(imp) || imp in collidingCallableImports
+      this.importedTypes =
+          rawImportedTypes.filterNotTo(LinkedHashSet(), ::isExcludedCallable) +
+              promoteProvenClassImports(importedDeclarations)
       this.importedTypesByFile = importsByFile.mapValues { (_, imports) ->
         val quals = imports.mapNotNull { it.toImportedClass() }
-        quals.filterNot { it.isTopLevelDeclaration() }.toSet() + promoteProvenClassImports(quals)
+        quals.filterNot { it.isTopLevelDeclaration() || isExcludedCallable(it) }.toSet() +
+            promoteProvenClassImports(quals)
       }
       this.companionCallableImports =
           importedTypesByFile.values.flatMapTo(mutableSetOf()) { imports ->
@@ -584,24 +802,31 @@ class GenerationContext {
   }
 
   /**
-   * A member-only import (`import a.b.OTA`) whose name is used in type position names a class: an
-   * all-caps simple name parses as a static-const member, so the import carries no class name until
-   * usage proves it. A member never used as a type stays a declaration (a top-level const or fun).
+   * A member-only import (`import a.b.OTA`, `import a.b.lower_Name`, or either `as Alias`) whose
+   * bound local name in an importing file is used in type position in that file names a class: an
+   * all-caps simple name parses as a static-const member and a lower-case-initial one as a
+   * top-level function, so the import carries no class name until usage proves it. A member never
+   * used as a type stays a declaration (a top-level const or fun).
    */
   fun isProvenClassImport(imp: FullTypeQualifier): Boolean {
-    val name =
-        imp.member?.takeIf { imp.names.isEmpty() && it.first().isUpperCase() } ?: return false
-    return usedUserTypes.any { it.referencedName == name }
+    if (imp in shadowedCallableImports) return false
+    if (imp.member == null || imp.names.isNotEmpty()) return false
+    return imp.segments in provenTypeImportSegments
   }
+
+  /** True when [segments] (`a.b.Name`) are those of an import that type-position usage proves. */
+  fun isProvenTypeImport(segments: List<String>): Boolean = segments in provenTypeImportSegments
 
   /**
    * A lowercase trailing segment parses as a static-method member, so the import carries no nested
-   * name until type-position usage proves it.
+   * name until type-position usage of its bound local name (plain or alias) in an importing file
+   * proves it.
    */
   fun isProvenNestedClassImport(imp: FullTypeQualifier): Boolean {
+    if (imp in shadowedCallableImports) return false
     val member = imp.member ?: return false
     if (imp.names.isEmpty() || !member.first().isLowerCase()) return false
-    return usedUserTypes.any { it.referencedName == member }
+    return imp.segments in provenTypeImportSegments
   }
 
   /**
@@ -652,13 +877,47 @@ class GenerationContext {
       candidates
           .find { it.segments == aliased.segments }
           ?.let {
-            return it
+            return if (it.member != null) it.withMemberAsNestedName() else it
           }
     }
     val renamed = if (file == null) aliasOnlyImports else aliasOnlyImportsByFile[file].orEmpty()
     val grouped =
-        candidatesByLastName.getOrPut(candidates) { candidates.groupBy { it.names.last() } }
+        candidatesByLastName.getOrPut(candidates) {
+          candidates
+              .map { if (isProvenNestedClassImport(it)) it.withMemberAsNestedName() else it }
+              .groupBy { it.names.last() }
+        }
     val byLastName = grouped[simpleName].orEmpty().filter { it.segments !in renamed }
+    return byLastName.firstOrNull { candidate ->
+      aliases.values.none { it.segments == candidate.segments }
+    } ?: byLastName.firstOrNull()
+  }
+
+  /**
+   * Resolves [simpleName] in [file] through one of [file]'s star (`*`) imports against
+   * [pooledCandidates], keeping only candidates whose enclosing package or outer class matches a
+   * star-import prefix of [file].
+   */
+  fun resolveStarImportedType(
+      pooledCandidates: Collection<FullTypeQualifier>,
+      simpleName: String,
+      file: KtFile,
+  ): FullTypeQualifier? {
+    val starPrefixes = starImportPrefixesByFile[file].orEmpty()
+    if (starPrefixes.isEmpty()) return null
+    val renamed = aliasOnlyImportsByFile[file].orEmpty()
+    val aliases = importAliasQualifiersByFile[file].orEmpty()
+    val grouped =
+        candidatesByLastName.getOrPut(pooledCandidates) {
+          pooledCandidates
+              .map { if (isProvenNestedClassImport(it)) it.withMemberAsNestedName() else it }
+              .groupBy { it.names.last() }
+        }
+    val byLastName =
+        grouped[simpleName].orEmpty().filter { candidate ->
+          candidate.segments !in renamed &&
+              (candidate.pkg + candidate.names.dropLast(1)) in starPrefixes
+        }
     return byLastName.firstOrNull { candidate ->
       aliases.values.none { it.segments == candidate.segments }
     } ?: byLastName.firstOrNull()
@@ -717,4 +976,18 @@ private fun FullTypeQualifier.isThroughCompanion(): Boolean {
     if (names[i] == "Companion") return true
   }
   return false
+}
+
+/** Zero-copy union view over two sets so large stand-in exclusion sets are never copied. */
+private class UnionSet<E>(
+    private val first: Set<E>,
+    private val second: Set<E>,
+) : AbstractSet<E>() {
+  override val size: Int
+    get() = first.size + second.size
+
+  override fun contains(element: E): Boolean = element in first || element in second
+
+  override fun iterator(): Iterator<E> =
+      (first.asSequence() + second.asSequence().filter { it !in first }).iterator()
 }

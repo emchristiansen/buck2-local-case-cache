@@ -53,6 +53,7 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::dict::StarlarkDict;
 use crate::values::layout::heap::name::StarlarkTestHeapName;
@@ -61,7 +62,6 @@ use crate::values::list_or_tuple::StarlarkListOrTuple;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
 use crate::values::tuple::StarlarkTuple;
-use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::types::int::view::IntView;
 
 #[test]
@@ -186,6 +186,16 @@ def loop():
         if len(xs) == 3:
             xs.append(4)
 loop()"#,
+        "mutates an iterable",
+    );
+    assert::fail(
+        r#"
+def modify_iterated_list():
+    a = ['a','b','c']
+    for x in a:
+        a.append('d')
+    return a
+modify_iterated_list()"#,
         "mutates an iterable",
     );
 }
@@ -318,11 +328,8 @@ fn test_radd() {
         type Type = Either<Select, StarlarkListOrTuple<'v, IntView<'v>>>;
         type Error = crate::Error;
 
-        fn unpack(
-            _value: ValueOf<'v, Self::Type>,
-            get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-        ) -> crate::Result<Self> {
-            match get {
+        fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> crate::Result<Self> {
+            match read.get() {
                 Either::Left(x) => Ok(x.as_ref().clone()),
                 Either::Right(items) => Ok(Select(
                     items
@@ -549,6 +556,33 @@ add3(8)"#,
     );
 }
 
+/// The call stack of an error that a native method raises ends in the frame of the method,
+/// under the method's name, whichever way the method was called.
+#[test]
+fn test_error_in_native_method_names_its_frame() {
+    let mut a = Assert::new();
+    a.module("imported", "xs = []\nd = {}");
+
+    let frames = |call: &str| -> Vec<String> {
+        let err = a.fail(
+            &format!("load('imported', 'xs', 'd')\ndef f():\n    {call}\nf()"),
+            "Immutable",
+        );
+        err.call_stack()
+            .frames
+            .iter()
+            .map(|frame| frame.name.clone())
+            .collect()
+    };
+
+    // Called by the instruction for a method that is likely one of the standard library's.
+    assert_eq!(frames("xs.append(1)"), ["f", "append"]);
+    // That instruction knows `clear` as the list's, so the dict's is looked up.
+    assert_eq!(frames("d.clear()"), ["f", "clear"]);
+    // Called as a bound method.
+    assert_eq!(frames("g = xs.append\n    g(1)"), ["f", "append"]);
+}
+
 #[test]
 fn test_load_reexport() {
     let mut a = Assert::new();
@@ -701,6 +735,47 @@ fn test_module_level_did_you_mean() {
     assert::fail(
         "_x = 1; print(x)",
         "Variable `x` not found, did you mean `_x`?",
+    );
+}
+
+#[test]
+fn test_dict_iterators() {
+    // The spec makes it a dynamic error to mutate a dict while iterating over
+    // it, and that includes assigning to an existing key.
+    //
+    // Note that starlark also _requires_ that the dict keys be returned in the
+    // order they are added, we should probably have a test for that, too.
+    assert::fail(
+        r#"
+def modify_iterated_dict_value():
+    d = {'a': 0,'b': 0,'c': 0}
+    for k in d:
+        d[k] = 1
+    return d
+modify_iterated_dict_value()"#,
+        "mutates an iterable",
+    );
+
+    assert::fail(
+        r#"
+def modify_iterated_dict_addkey():
+    d = {'a': 0,'b': 0,'c': 0}
+    for k in d:
+        d['d'] = 0
+    return d
+modify_iterated_dict_addkey()"#,
+        "mutates an iterable",
+    );
+
+    assert::fail(
+        r#"
+def modify_iterated_dict_orequals():
+    d = {'a': 0,'b': 0,'c': 0}
+    for k in d:
+        d |= {'d': 0}
+    return d
+modify_iterated_dict_orequals()"#,
+        "mutates an iterable",
     );
 }
 

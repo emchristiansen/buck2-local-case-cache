@@ -33,6 +33,7 @@ use dupe::Dupe;
 use serde::Serialize;
 use starlark_derive::Trace;
 use starlark_derive::starlark_value;
+use starlark_syntax::convert_indices::convert_indices;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
@@ -40,7 +41,8 @@ use crate::hint::likely;
 use crate::hint::unlikely;
 use crate::private::Private;
 use crate::static_starlark_value;
-use crate::typing::Ty;
+use crate::typing::function::TyCallRule;
+use crate::values::Absent;
 use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkType;
@@ -54,13 +56,13 @@ use crate::values::array::Array;
 use crate::values::comparison::compare_slice;
 use crate::values::comparison::equals_slice;
 use crate::values::error::ValueError;
-use crate::values::function::SpecialBuiltinFunction;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
 use crate::values::list::AllocList;
 use crate::values::list::StarlarkList;
-use crate::values::list::globals::ListFunctionTy;
 use crate::values::none::NoneOr;
+use crate::values::none::NoneType;
+use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::StarlarkIter;
 
 #[derive(Clone, Default, Trace, Debug, ProvidesStaticType, Allocative)]
@@ -94,8 +96,6 @@ impl<'v> Debug for FrozenListData<'v> {
 
 /// Runtime type of frozen list. Alias is used in `StarlarkDocs` derive.
 pub(crate) type FrozenList = ListGen<FrozenListData<'static>>;
-
-pub(crate) type List<'v> = ListGen<ListData<'v>>;
 
 static_starlark_value!(pub(crate) VALUE_EMPTY_FROZEN_LIST: FrozenList = unsafe { ListGen(FrozenListData::new(0)) });
 
@@ -162,7 +162,8 @@ impl<'v> ListData<'v> {
         let new_cap = cmp::max(new_cap, 4);
 
         let new_array = heap.alloc_array(new_cap);
-        new_array.extend_from_slice(self.content());
+        // SAFETY: the items are copied before anything else runs.
+        new_array.extend_from_slice(unsafe { self.content() });
         self.content.set(new_array);
     }
 
@@ -175,25 +176,60 @@ impl<'v> ListData<'v> {
         self.reserve_additional_slow(additional, heap);
     }
 
-    pub(crate) fn double(&self, heap: Heap<'v>) {
+    /// Appends the items of the list to itself: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn double(&self, heap: Heap<'v>) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
         self.reserve_additional(self.len(), heap);
         self.content.get().double();
+        Ok(())
     }
 
+    /// Appends the items of `iter`: an error if the list is being iterated.
+    ///
+    /// That is checked again for each item. Taking an item from `iter` runs other code,
+    /// Starlark or native, and that code can start to iterate this list.
     #[inline]
-    pub(crate) fn extend<I: IntoIterator<Item = Value<'v>>>(&self, iter: I, heap: Heap<'v>) {
-        match self.try_extend(iter.into_iter().map(Ok::<_, Infallible>), heap) {
+    pub(crate) fn extend<I: IntoIterator<Item = Value<'v>>>(
+        &self,
+        iter: I,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
+        let iter = iter
+            .into_iter()
+            .map(|item| self.check_can_mutate().map(|()| item));
+        // SAFETY: checked above, and again after each item is taken from `iter`.
+        unsafe { self.try_extend_unchecked(iter, heap) }
+    }
+
+    /// Appends the items of `iter` to a list that is known not to be iterated.
+    ///
+    /// # Safety
+    ///
+    /// The list is not being iterated, now or when an item has been taken from `iter`.
+    #[inline]
+    pub(crate) unsafe fn extend_unchecked<I: IntoIterator<Item = Value<'v>>>(
+        &self,
+        iter: I,
+        heap: Heap<'v>,
+    ) {
+        // SAFETY: the caller's.
+        match unsafe { self.try_extend_unchecked(iter.into_iter().map(Ok::<_, Infallible>), heap) }
+        {
             Ok(()) => {}
         }
     }
 
+    /// # Safety
+    ///
+    /// As for [`extend_unchecked`](Self::extend_unchecked).
     #[inline]
-    pub(crate) fn try_extend<E, I: IntoIterator<Item = Result<Value<'v>, E>>>(
+    unsafe fn try_extend_unchecked<E, I: Iterator<Item = Result<Value<'v>, E>>>(
         &self,
         iter: I,
         heap: Heap<'v>,
     ) -> Result<(), E> {
-        let iter = iter.into_iter();
         let (lo, hi) = iter.size_hint();
         match hi {
             Some(hi) if lo == hi => {
@@ -211,29 +247,96 @@ impl<'v> ListData<'v> {
                 // Default slow version.
                 self.reserve_additional(iter.size_hint().0, heap);
                 for item in iter {
-                    self.push(item?, heap);
+                    // SAFETY: the caller's.
+                    unsafe { self.push_unchecked(item?, heap) };
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) fn push(&self, value: Value<'v>, heap: Heap<'v>) {
+    /// Appends `items`, which are not this list's: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn extend_from_slice(
+        &self,
+        items: &[Value<'v>],
+        heap: Heap<'v>,
+    ) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
+        self.reserve_additional(items.len(), heap);
+        self.content.get().extend_from_slice(items);
+        Ok(())
+    }
+
+    /// `this.extend(other)` and `this += other`, where `this` is this list as a value.
+    #[inline]
+    pub(crate) fn extend_from_value(
+        &self,
+        this: Value<'v>,
+        other: Value<'v>,
+        heap: Heap<'v>,
+    ) -> crate::Result<()> {
+        if this.ptr_eq(other) {
+            // The list cannot be iterated while it is changed: its items are appended in place.
+            self.double(heap)?;
+        // SAFETY: `other` is another list, and its items are copied before anything else runs.
+        } else if let Some(items) = unsafe { items_as_slice(other) } {
+            // Nothing that could start to iterate this list runs between the items of a
+            // slice, so the list is checked once.
+            self.extend_from_slice(items, heap)?;
+        } else {
+            self.extend(other.iterate(heap)?, heap)?;
+        }
+        Ok(())
+    }
+
+    /// Appends `value`: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn push(&self, value: Value<'v>, heap: Heap<'v>) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
+        // SAFETY: just checked.
+        unsafe { self.push_unchecked(value, heap) };
+        Ok(())
+    }
+
+    /// Appends `value` to a list that is known not to be iterated.
+    ///
+    /// # Safety
+    ///
+    /// The list is not being iterated.
+    #[inline]
+    pub(crate) unsafe fn push_unchecked(&self, value: Value<'v>, heap: Heap<'v>) {
         self.reserve_additional(1, heap);
         self.content.get().push(value);
     }
 
-    pub(crate) fn clear(&self) {
+    /// Removes every item: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn clear(&self) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
         self.content.get().clear();
+        Ok(())
     }
 
-    pub(crate) fn insert(&self, index: usize, value: Value<'v>, heap: Heap<'v>) {
+    /// Puts `value` at `index`: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn insert(
+        &self,
+        index: usize,
+        value: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
         self.reserve_additional(1, heap);
         self.content.get().insert(index, value);
+        Ok(())
     }
 
-    pub(crate) fn remove(&self, index: usize) -> Value<'v> {
-        self.content.get().remove(index)
+    /// Removes and returns the item at `index`: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn remove(&self, index: usize) -> anyhow::Result<Value<'v>> {
+        self.check_can_mutate()?;
+        Ok(self.content.get().remove(index))
     }
 }
 
@@ -271,11 +374,23 @@ impl<'v> ListData<'v> {
         self.content.get().len()
     }
 
-    /// List content.
+    /// How many items the list holds without growing.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.content.get().capacity()
+    }
+
+    /// The items as they are now, as a slice that does not keep the list from changing.
     ///
-    /// Note this operation does not prevent mutation of this list while
-    /// holding the slice. But such mutation does not violate memory-safety.
-    pub fn content(&self) -> &[Value<'v>] {
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
+    pub(crate) unsafe fn content(&self) -> &[Value<'v>] {
         self.content.get().as_ref().content()
     }
 }
@@ -294,7 +409,17 @@ impl<'v> Display for FrozenListData<'v> {
 
 // This trait need to be `pub(crate)` because `ListGen<T>` is.
 pub(crate) trait ListLike<'v>: Debug + Allocative {
-    fn content(&self) -> &[Value<'v>];
+    /// The items as they are now, as a slice that does not keep the list from changing.
+    ///
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
+    unsafe fn content(&self) -> &[Value<'v>];
     fn set_at(&self, i: usize, v: Value<'v>) -> crate::Result<()>;
 
     // These functions are unsafe for the same reason
@@ -306,7 +431,7 @@ pub(crate) trait ListLike<'v>: Debug + Allocative {
 }
 
 impl<'v> ListLike<'v> for ListData<'v> {
-    fn content(&self) -> &[Value<'v>] {
+    unsafe fn content(&self) -> &[Value<'v>] {
         self.content.get().as_ref().content()
     }
 
@@ -321,8 +446,10 @@ impl<'v> ListLike<'v> for ListData<'v> {
         self.content.get().to_value()
     }
 
-    unsafe fn iter_size_hint(&self, _index: usize) -> (usize, Option<usize>) {
-        panic!("Iteration is performed on Array")
+    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
+        // Iteration is performed on `Array`, so this is asked of a list before it is iterated.
+        let rem = self.len().saturating_sub(index);
+        (rem, Some(rem))
     }
 
     unsafe fn iter_next(&self, _index: usize) -> Option<Value<'v>> {
@@ -335,7 +462,7 @@ impl<'v> ListLike<'v> for ListData<'v> {
 }
 
 impl<'v> ListLike<'v> for FrozenListData<'v> {
-    fn content(&self) -> &[Value<'v>] {
+    unsafe fn content(&self) -> &[Value<'v>] {
         self.content()
     }
 
@@ -415,11 +542,38 @@ impl<'v> ListRepr<'v> {
         }
     }
 
-    /// The items as they are now. The slice does not follow a list that changes: what holds
-    /// it across code that can change the list reads stale items.
+    /// The items as they are now, as a slice that does not keep the list from changing.
+    ///
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
     #[inline]
-    pub(crate) fn content(self) -> &'v [Value<'v>] {
-        with_list!(self, |l| l.content())
+    pub(crate) unsafe fn content(self) -> &'v [Value<'v>] {
+        match self {
+            ListRepr::Frozen(list) => list.as_ref().0.content(),
+            // SAFETY: the caller's.
+            ListRepr::Unfrozen(list) => unsafe { list.as_ref().0.content() },
+        }
+    }
+}
+
+/// The items of `value` as a slice, if it is a list or a tuple.
+///
+/// # Safety
+///
+/// As for [`ListRepr::content`].
+#[inline]
+unsafe fn items_as_slice<'v>(value: Value<'v>) -> Option<&'v [Value<'v>]> {
+    if let Some(list) = ListRepr::of_value(value) {
+        // SAFETY: the caller's.
+        Some(unsafe { list.content() })
+    } else {
+        Tuple::from_value(value).map(|tuple| tuple.content())
     }
 }
 
@@ -431,7 +585,8 @@ fn repeated<'v>(
     times: i32,
     heap: Heap<'v>,
 ) -> ValueOf<'v, StarlarkList<'v>> {
-    let content = list.content();
+    // SAFETY: no Starlark code runs and no list changes while the slice is read.
+    let content = unsafe { list.content_unchecked() };
     let mut result = Vec::with_capacity(content.len() * cmp::max(0, times) as usize);
     for _ in 0..times {
         result.extend(content.iter());
@@ -439,7 +594,16 @@ fn repeated<'v>(
     heap.alloc_list(&result)
 }
 
-#[starlark_value(type = ListData::TYPE, type_expr = by_hand, methods = crate::values::types::list::methods::list_methods)]
+/// The error of `index` and `remove` for an item the list does not have. Out of line, with its
+/// arguments by value: formatted in the method, the list and the item are stored for the
+/// formatter on every call.
+#[cold]
+#[inline(never)]
+fn not_found<'v>(needle: Value<'v>, list: Value<'v>, what: &str) -> starlark::Error {
+    anyhow::anyhow!("Element '{}' not found in {}'{}'", needle, what, list).into()
+}
+
+#[starlark_value(type = ListData::TYPE, type_expr = by_hand)]
 impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     /// [list](
     /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list
@@ -462,17 +626,17 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     #[starlark(
         constructor,
         speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::List,
-        ty_custom_function = ListFunctionTy,
+        call_rule = TyCallRule::List,
     )]
     fn list(
         #[starlark(require = pos, default = EmptyList)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
         Ok(if let Some(xs) = StarlarkList::from_value(a.to_value()) {
-            heap.alloc_list(xs.content())
+            // SAFETY: the items are copied before anything else runs.
+            heap.alloc_list(unsafe { xs.content_unchecked() })
         } else {
-            let it = a.to_value().iterate(heap)?;
+            let it = a.iterate(heap)?;
             heap.alloc(AllocList(it))
         })
     }
@@ -480,7 +644,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     fn collect_repr(this: Self, s: &mut String) {
         // Fast path as repr() for lists is quite hot
         s.push('[');
-        for (i, v) in this.content().iter().enumerate() {
+        // SAFETY: assumed, not checked: the `repr` of a value runs no Starlark code and changes no list.
+        for (i, v) in unsafe { this.content_unchecked() }.iter().enumerate() {
             if i != 0 {
                 s.push_str(", ");
             }
@@ -501,17 +666,20 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     // compiler then tells the operand's representations apart once, where its type is tested,
     // and not again after the list is read (measured: 2 instructions).
     fn equals(this: Self, other: Self) -> crate::Result<bool> {
-        let other = other.content();
-        equals_slice(this.content(), other, |x, y| x.equals(*y))
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        let (this, other) = unsafe { (this.content_unchecked(), other.content_unchecked()) };
+        equals_slice(this, other, |x, y| x.equals(*y))
     }
 
     fn compare(this: Self, other: Self) -> crate::Result<Ordering> {
-        let other = other.content();
-        compare_slice(this.content(), other, |x, y| x.compare(*y))
+        // SAFETY: assumed, not checked: the comparison of values runs no Starlark code and changes no list.
+        let (this, other) = unsafe { (this.content_unchecked(), other.content_unchecked()) };
+        compare_slice(this, other, |x, y| x.compare(*y))
     }
 
     fn at(this: Self, index: i32) -> crate::Result<Value<'v>> {
-        let content = this.content();
+        // SAFETY: one item is read before anything else runs.
+        let content = unsafe { this.content_unchecked() };
         let i = convert_index(index, content.len() as i32)? as usize;
         Ok(content[i])
     }
@@ -521,7 +689,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     }
 
     fn is_in(this: Self, other: Value<'v>) -> crate::Result<bool> {
-        for x in this.content().iter() {
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        for x in unsafe { this.content_unchecked() }.iter() {
             if x.equals(other)? {
                 return Ok(true);
             }
@@ -536,8 +705,9 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         stride: NoneOr<i32>,
         heap: Heap<'v>,
     ) -> crate::Result<ValueOf<'v, StarlarkList<'v>>> {
+        // SAFETY: the items are copied before anything else runs.
         let res = apply_slice(
-            this.content(),
+            unsafe { this.content_unchecked() },
             start.into_option(),
             stop.into_option(),
             stride.into_option(),
@@ -562,8 +732,9 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     }
 
     fn add(this: Self, other: Self, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
-        let other = other.content();
-        heap.alloc_list_concat(this.content(), other)
+        // SAFETY: the items are copied before anything else runs.
+        let (this, other) = unsafe { (this.content_unchecked(), other.content_unchecked()) };
+        heap.alloc_list_concat(this, other)
     }
 
     fn mul(this: Self, times: i32, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
@@ -580,8 +751,260 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         with_list!(this.repr(), |l| l.set_at(i, alloc_value))
     }
 
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_list()
+    /// [list.append](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·append
+    /// ): append an element to a list.
+    ///
+    /// `L.append(x)` appends `x` to the list L, and returns `None`.
+    ///
+    /// `append` fails if the list is frozen or has active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = []
+    /// x.append(1)
+    /// x.append(2)
+    /// x.append(3)
+    /// x == [1, 2, 3]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn append(
+        this: Self,
+        #[starlark(require = pos)] el: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
+        this.push(el, heap)?;
+        Ok(NoneType)
+    }
+
+    /// [list.clear](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·clear
+    /// ): clear a list
+    ///
+    /// `L.clear()` removes all the elements of the list L and returns `None`.
+    /// It fails if the list is frozen or if there are active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = [1, 2, 3]
+    /// x.clear()
+    /// x == []
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn clear(this: Self) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
+        this.clear()?;
+        Ok(NoneType)
+    }
+
+    /// [list.extend](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·extend
+    /// ): extend a list with another iterable's content.
+    ///
+    /// `L.extend(x)` appends the elements of `x`, which must be iterable, to
+    /// the list L, and returns `None`.
+    ///
+    /// `extend` fails if `x` is not iterable, or if the list L is frozen or has
+    /// active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = []
+    /// x.extend([1, 2, 3])
+    /// x.extend(["foo"])
+    /// x == [1, 2, 3, "foo"]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn extend(
+        this: Self,
+        #[starlark(require = pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<NoneType> {
+        this.mutable()?
+            .extend_from_value(this.to_value(), other.to_value(), heap)?;
+        Ok(NoneType)
+    }
+
+    /// [list.index](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·index
+    /// ): get the index of an element in the list.
+    ///
+    /// `L.index(x[, start[, end]])` finds `x` within the list L and returns its
+    /// index.
+    ///
+    /// The optional `start` and `end` parameters restrict the portion of
+    /// list L that is inspected.  If provided and not `None`, they must be list
+    /// indices of type `int`. If an index is negative, `len(L)` is effectively
+    /// added to it, then if the index is outside the range `[0:len(L)]`, the
+    /// nearest value within that range is used; see [Indexing](https://github.com/bazelbuild/starlark/blob/master/spec.md#indexing).
+    ///
+    /// `index` fails if `x` is not found in L, or if `start` or `end`
+    /// is not a valid index (`int` or `None`).
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = ["b", "a", "n", "a", "n", "a"]
+    /// # (
+    /// x.index("a") == 1      # bAnana
+    /// # and
+    /// x.index("a", 2) == 3   # banAna
+    /// # and
+    /// x.index("a", -2) == 5  # bananA
+    /// # )"#);
+    /// ```
+    #[starlark(method, speculative_exec_safe)]
+    fn index(
+        this: Self,
+        #[starlark(require = pos)] needle: Value<'v>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
+    ) -> starlark::Result<i32> {
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        let content = unsafe { this.content_unchecked() };
+        let (start, end) =
+            convert_indices(content.len() as i32, start.into_option(), end.into_option());
+        if let Some(haystack) = content.get(start..end) {
+            for (i, x) in haystack.iter().enumerate() {
+                if x.equals(needle)? {
+                    return Ok((i + start) as i32);
+                }
+            }
+        }
+        Err(not_found(needle, this.to_value(), ""))
+    }
+
+    /// [list.insert](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·insert
+    /// ): insert an element in a list.
+    ///
+    /// `L.insert(i, x)` inserts the value `x` in the list L at index `i`,
+    /// moving higher-numbered elements along by one.  It returns `None`.
+    ///
+    /// As usual, the index `i` must be an `int`. If its value is negative,
+    /// the length of the list is added, then its value is clamped to the
+    /// nearest value in the range `[0:len(L)]` to yield the effective index.
+    ///
+    /// `insert` fails if the list is frozen or has active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = ["b", "c", "e"]
+    /// x.insert(0, "a")
+    /// x.insert(-1, "d")
+    /// x == ["a", "b", "c", "d", "e"]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn insert(
+        this: Self,
+        #[starlark(require = pos)] index: i32,
+        #[starlark(require = pos)] el: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
+        let index = starlark_syntax::convert_indices::convert_index(this.len() as i32, index);
+        this.insert(index, el, heap)?;
+        Ok(NoneType)
+    }
+
+    /// [list.pop](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·pop
+    /// ): removes and returns the last element of a list.
+    ///
+    /// `L.pop([index])` removes and returns the last element of the list L, or,
+    /// if the optional index is provided, at that index.
+    ///
+    /// `pop` fails if the index is negative or not less than the length of
+    /// the list, of if the list is frozen or has active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = [1, 2, 3]
+    /// # (
+    /// x.pop() == 3
+    /// # and
+    /// x.pop() == 2
+    /// # and
+    /// x == [1]
+    /// # )"#);
+    /// ```
+    #[starlark(method)]
+    fn pop(
+        this: Self,
+        #[starlark(require = pos, default = Absent)] index: Option<i32>,
+    ) -> anyhow::Result<Value<'v>> {
+        let this = this.mutable()?;
+        let index = match index {
+            Some(index) => index,
+            None if this.len() == 0 => {
+                return Err(anyhow::anyhow!("Cannot .pop() on an empty list"));
+            }
+            None => (this.len() as i32) - 1,
+        };
+        if index < 0 || index >= this.len() as i32 {
+            return Err(ValueError::IndexOutOfBound(index).into());
+        }
+        this.remove(index as usize)
+    }
+
+    /// [list.remove](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·remove
+    /// ): remove a value from a list
+    ///
+    /// `L.remove(x)` removes the first occurrence of the value `x` from the
+    /// list L, and returns `None`.
+    ///
+    /// `remove` fails if the list does not contain `x`, is frozen, or has
+    /// active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = [1, 2, 3, 2]
+    /// x.remove(2)
+    /// # t = (
+    /// x == [1, 3, 2]
+    /// # )
+    /// x.remove(2)
+    /// # (t and (
+    /// x == [1, 3]
+    /// # ))"#);
+    /// ```
+    ///
+    /// A subsequent call to `x.remove(2)` would yield an error because the
+    /// element won't be found.
+    ///
+    /// ```
+    /// # starlark::assert::fail(r#"
+    /// x = [1, 2, 3, 2]
+    /// x.remove(2)
+    /// x.remove(2)
+    /// x.remove(2) # error: not found
+    /// # "#, "not found");
+    /// ```
+    #[starlark(method)]
+    fn remove(
+        this: Self,
+        #[starlark(require = pos)] needle: Value<'v>,
+    ) -> starlark::Result<NoneType> {
+        let mut position = None;
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        for (i, v) in unsafe { this.content_unchecked() }.iter().enumerate() {
+            // Starlark equality can fail (e.g. on recursive values); report that rather
+            // than treating the element as unequal.
+            if v.equals(needle)? {
+                position = Some(i);
+                break;
+            }
+        }
+        let Some(position) = position else {
+            return Err(not_found(needle, this.to_value(), "list "));
+        };
+        this.mutable()?.remove(position)?;
+        Ok(NoneType)
     }
 }
 
@@ -614,7 +1037,8 @@ impl<'v, T: ListLike<'v>> Serialize for ListGen<T> {
     where
         S: serde::Serializer,
     {
-        serializer.collect_seq(self.0.content().iter())
+        // SAFETY: assumed, not checked: serializing values runs no Starlark code and changes no list.
+        serializer.collect_seq(unsafe { self.0.content() }.iter())
     }
 }
 
@@ -622,6 +1046,41 @@ impl<'v, T: ListLike<'v>> Serialize for ListGen<T> {
 mod tests {
     use crate::assert;
     use crate::assert::Assert;
+
+    #[test]
+    fn test_extend() {
+        assert::all_true(
+            r#"
+xs = [1]; xs.extend([2, 3]); xs == [1, 2, 3]
+xs = [1]; xs.extend((2, 3)); xs == [1, 2, 3]
+xs = [1]; xs.extend({2: "a", 3: "b"}); xs == [1, 2, 3]
+xs = [1]; xs.extend(range(2, 4)); xs == [1, 2, 3]
+xs = [1]; xs.extend([]); xs.extend(()); xs == [1]
+xs = [1]; xs += [2, 3]; xs == [1, 2, 3]
+xs = [1]; xs += (2, 3); xs == [1, 2, 3]
+xs = [1, 2]; xs.extend(xs); xs += xs; xs == [1, 2, 1, 2, 1, 2, 1, 2]
+ys = [2, 3]; xs = [1]; xs.extend(ys); ys.append(4); xs == [1, 2, 3]
+"#,
+        );
+        // A list that grows past the room it has.
+        assert::is_true("xs = []\nfor i in range(100): xs.extend([i, i])\nlen(xs) == 200");
+        // A list is not extended while it is iterated, whatever it is extended with.
+        assert::fail(
+            "xs = [1]\nfor x in xs: xs.extend([2])",
+            "mutates an iterable",
+        );
+        assert::fail(
+            "xs = [1]\nfor x in xs: xs.extend((2,))",
+            "mutates an iterable",
+        );
+        assert::fail(
+            "xs = [1]\nfor x in xs: xs.extend(range(2))",
+            "mutates an iterable",
+        );
+        assert::fail("xs = [1]\nfor x in xs: xs += [2]", "mutates an iterable");
+        // The list it is extended with can be.
+        assert::is_true("ys = [1, 2]\nxs = []\nfor y in ys: xs.extend(ys)\nxs == [1, 2, 1, 2]");
+    }
 
     #[test]
     fn test_to_str() {
@@ -700,5 +1159,58 @@ def list_result():
     fn test_compare() {
         // Lexicographic comparison.
         assert::is_true("[1, 2] < [10]");
+    }
+
+    /// `L.remove(x)` compares with the fallible Starlark equality, so an element whose
+    /// comparison fails reports the error, like `index` and `in`.
+    #[test]
+    fn test_remove_equality_error() {
+        let prog = "a = []\na.append(a)\nb = []\nb.append(b)\nl = [a, b]\n";
+        assert::fail(&format!("{prog}l.remove(b)"), "Too many recursion levels");
+        assert::fail(&format!("{prog}l.index(b)"), "Too many recursion levels");
+        assert::fail(
+            "a = []\na.append(a)\nb = []\nb.append(b)\n[a].remove(b)",
+            "Too many recursion levels",
+        );
+    }
+
+    #[test]
+    fn test_error_codes() {
+        assert::fail(
+            "x = [1, 2, 3, 2]; x.remove(2); x.remove(2); x.remove(2)",
+            "not found in list",
+        );
+    }
+
+    #[test]
+    fn test_the_error_of_pop_on_an_empty_list() {
+        assert::fail("[].pop()", "Cannot .pop() on an empty list");
+        assert::fail("[1].pop(1)", "Index `1` is out of bound");
+    }
+
+    #[test]
+    fn test_index() {
+        // Should fail, but should not panic.
+        assert::fail("[True].index(True, 1, 0)", "not found");
+    }
+
+    /// The errors of `index` and `remove` print the list as `repr` does: a list that contains
+    /// itself is cut short where it comes round.
+    #[test]
+    fn test_index_error_prints_a_list_that_contains_itself() {
+        let prog = "a = []\na.append(a)\n";
+        assert::fail(&format!("{prog}a.index(1)"), "not found in '[[...]]'");
+        assert::fail(&format!("{prog}a.remove(1)"), "not found in list '[[...]]'");
+    }
+
+    #[test]
+    fn recursive_list() {
+        assert::is_true(
+            r#"
+cyclic = [1, 2, 3]
+cyclic[1] = cyclic
+len(cyclic) == 3 and len(cyclic[1]) == 3
+    "#,
+        )
     }
 }

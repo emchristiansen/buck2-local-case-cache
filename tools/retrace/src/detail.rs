@@ -14,11 +14,16 @@
 //! the parsed `Act` is lean on purpose, the popup is where the full
 //! row comes back.
 
+use fxhash::FxHashMap;
 use serde_json::Value;
 
+use crate::analyses::about_secs;
 use crate::analyses::fmt_bytes_f;
 use crate::analyses::fmt_dur;
 use crate::analyses::fmt_dur_f;
+use crate::analyses::fmt_n;
+use crate::analyses::test_counts_text;
+use crate::analyses::test_status_words;
 
 /// Bound a full-record preview consistently in the GUI and headless inspector.
 pub(crate) const MAX_DETAIL_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -44,6 +49,8 @@ pub enum StageProv {
     DurationSum,
     /// An older conversion used one key for different measurement sources.
     Legacy,
+    /// What buck2's memory-pressure scheduler recorded that it decided.
+    Scheduler,
 }
 
 impl StageProv {
@@ -56,15 +63,15 @@ impl StageProv {
             Self::RemoteState => "client-observed remote state (not worker service time)",
             Self::DurationSum => "sum of recorded durations (may overlap)",
             Self::Legacy => "legacy counter; measurement source is not disambiguated",
+            Self::Scheduler => "from the recorded decisions of buck2's memory-pressure scheduler",
         }
     }
 }
 
 /// Everything that describes one stage band.
 ///
-/// The taxonomy is defined here once and the flat `STAGE_*` arrays below
-/// are derived from it, so a band cannot exist in some of them and not
-/// the others.
+/// The taxonomy is defined once, as the rows of [`STAGES`], so a band
+/// cannot have some of what describes it and not the rest.
 pub struct Stage {
     /// the capture's key for this stage, and the name it is configured
     /// under in `[colors.stage]`
@@ -79,23 +86,35 @@ pub struct Stage {
     /// the one-line glossary shown as legend tooltips and in
     /// Help \u{25b8} Stage glossary
     pub help: &'static str,
+    /// what the stage is called where plain words are wanted: the title of its box on a bar
+    pub plain: &'static str,
+    /// what the stage is, in one plain sentence, for a reader who has not seen the glossary
+    pub says: &'static str,
+    /// the one thing to bear in mind when reading its number, in plain words
+    pub mind: Option<&'static str>,
     /// where this stage's number comes from
     pub prov: StageProv,
     /// the warning that belongs with the number but does not fit the
     /// one-line definition; `None` wherever [`Stage::help`] carries it
     pub caveat: Option<&'static str>,
-    /// `None` is `execute_us`, painted in the action's own build-type
-    /// colour
+    /// `None` is `execute_us`, which has no colour of its own here: every stage bar
+    /// paints it in the window colour `execution_total`
     pub color: Option<[u8; 3]>,
 }
 
 /// The stage taxonomy, in stable counter order (not chronological order).
 /// A new band is one row \u{2014} the
-/// arrays below, the config file's accepted keys and the glossary all
+/// config file's accepted keys, the legends and the glossary all
 /// follow from it.
 pub const STAGES: &[Stage] = &[
     Stage {
         key: "cache_query_us",
+        plain: "Cache lookup",
+        says: "Asking whether a result for the step already exists.",
+        mind: Some(
+            "This is how long the build machine waited for the answer, not the \
+               network's or the cache's own time.",
+        ),
         label: "cache lookup",
         chip: "cache lookup",
         help: "checking for an existing result: the client span includes Buck admission \
@@ -108,6 +127,10 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "input_upload_us",
+        plain: "Inputs upload",
+        says: "Sending the input files that the remote store lacks, before a step \
+               runs remotely.",
+        mind: Some("Part of this time can be a wait for a free upload slot, with no data moving."),
         label: "inputs upload (to CAS)",
         chip: "inputs upload",
         help: "before running remotely, the client asks CAS which input blobs it is \
@@ -122,6 +145,10 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "exec_slot_wait_us",
+        plain: "Waiting for an execution slot",
+        says: "Waiting on the build machine, because Buck2 limits how many steps it \
+               has in remote execution at once.",
+        mind: None,
         label: "waiting for an execution slot (client-side limit)",
         chip: "exec slot wait",
         help: "buck2 caps how many actions may be in remote execution at once \
@@ -133,6 +160,9 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "queue_us",
+        plain: "RE queue",
+        says: "Waiting in remote execution's queue for a worker.",
+        mind: Some("In a trace converted by an older retrace, this can hold more than the queue."),
         label: "RE queue",
         chip: "RE queue",
         help: "recorded remote queue wait, distinct from worker input download",
@@ -146,6 +176,12 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "materialize_us",
+        plain: "Input preparation",
+        says: "Getting each step's input files in place before it runs.",
+        mind: Some(
+            "Input sizes include files that were already in place, so size divided \
+               by time is not network speed.",
+        ),
         label: "worker input preparation (CAS)",
         chip: "worker input prep",
         help: "preparing the assigned worker's inputs, including directory and cache work, \
@@ -160,6 +196,12 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "hashing_us",
+        plain: "Hashing",
+        says: "Working out the content hashes of files.",
+        mind: Some(
+            "Files are hashed several at a time and their times are added up, so \
+               this can be more than the time that passed.",
+        ),
         label: "hashing",
         chip: "hashing",
         help: "reported content hashing; local command metadata measures output-file hashing, while legacy or other sources may not identify inputs versus outputs",
@@ -169,6 +211,9 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "execute_us",
+        plain: "Execution",
+        says: "Running each step's command.",
+        mind: None,
         label: "execution",
         chip: "execution",
         help: "the command itself, on the worker (or locally)",
@@ -178,6 +223,12 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "upload_us",
+        plain: "Outputs upload",
+        says: "The worker sending a step's output files to the remote store.",
+        mind: Some(
+            "Where the worker did not time it, this is how long the build machine \
+               saw the upload last.",
+        ),
         label: "outputs upload (worker to CAS)",
         chip: "outputs upload",
         help: "worker output preparation/upload, measured on the worker when available; \
@@ -189,6 +240,10 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "result_wait_us",
+        plain: "Result stage (older traces)",
+        says: "A time of older traces: how long the build machine saw the worker upload its \
+               outputs.",
+        mind: Some("Open the original event log again to tell the upload from the rest."),
         label: "result stage (legacy)",
         chip: "result stage",
         help: "legacy result-stage counter: older native conversions put the client's \
@@ -201,6 +256,10 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "download_us",
+        plain: "Download",
+        says: "Fetching output files from the remote store to the build machine, once \
+               something there needs them.",
+        mind: None,
         label: "download / materialize (from CAS)",
         chip: "download",
         help: "the client lazily pulls output bytes from CAS only when something \
@@ -211,6 +270,9 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "rtt_us",
+        plain: "Round trips and retries",
+        says: "Round trips to remote execution and retries, in older traces.",
+        mind: None,
         label: "round trips + retries",
         chip: "round trips",
         help: "RE client round trips and retries (legacy captures)",
@@ -220,6 +282,12 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "daemon_us",
+        plain: "Uncovered time",
+        says: "Time of a step that nothing recorded accounts for.",
+        mind: Some(
+            "Nothing recorded says what happened in it: it is not proof of \
+               idleness, nor of work in Buck2.",
+        ),
         label: "uncovered time (client-span residual)",
         chip: "client residual",
         help: "elapsed time outside observed client-span coverage; the cause is \
@@ -234,6 +302,12 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "cache_hit_us",
+        plain: "Cached result handling",
+        says: "Taking in a cached result: reading what its outputs are and declaring them.",
+        mind: Some(
+            "The output files themselves may be fetched later, and that is not in \
+               this time.",
+        ),
         label: "cache-hit result handling",
         chip: "cached result",
         help: "accepting cached outputs: output-tree metadata retrieval and construction, \
@@ -247,6 +321,13 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "prepare_us",
+        plain: "Request preparation",
+        says: "Putting together the request for a step, with its command line and \
+               platform, before the cache is asked or the step runs.",
+        mind: Some(
+            "This is not all of the preparation a step needs, and not the hashing \
+               of its inputs.",
+        ),
         label: "action request preparation",
         chip: "request prep",
         help: "constructing and serializing the action request, command arguments, \
@@ -260,6 +341,10 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "cas_artifact_us",
+        plain: "Stored output preparation",
+        says: "Checking that outputs kept in the remote store have not expired, \
+               extending their stay where needed, and declaring them.",
+        mind: Some("This is not the download of the outputs."),
         label: "CAS artifact preparation",
         chip: "CAS artifact",
         help: "client-observed expiration checks, optional TTL extension, tree metadata preparation, and output declaration",
@@ -271,6 +356,10 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "local_finalize_outputs_us",
+        plain: "Local output finalization",
+        says: "After a step ran on the build machine: collecting its output files, \
+               hashing them and declaring them.",
+        mind: None,
         label: "local output finalization",
         chip: "finalize outputs",
         help: "client-observed collection, hashing, metadata preparation, and declaration of local command outputs",
@@ -282,6 +371,9 @@ pub const STAGES: &[Stage] = &[
     },
     Stage {
         key: "local_cache_check_us",
+        plain: "Local cache check",
+        says: "Checking the build machine's own cache for a result of the same step.",
+        mind: None,
         label: "local cache check",
         chip: "local cache",
         help: "client validation of an identical action or filtered inputs against the local cache, including confirming outputs with the materializer",
@@ -290,6 +382,46 @@ pub const STAGES: &[Stage] = &[
             "An in-memory hit identifies entry provenance, not negligible latency. Persisted-store sub-timers are optional and do not partition the entire check. Remote dep-file checks are not added to this band.",
         ),
         color: Some([0xf1, 0xce, 0x63]),
+    },
+    Stage {
+        key: "memory_hold_us",
+        plain: "Held back by Buck2",
+        says: "Buck2 kept the step from running because memory was short: the step waited \
+               to start, was frozen while it ran, or waited to start again after Buck2 \
+               stopped it.",
+        mind: Some(
+            "The step was not running in this time. How long it lasts depends on what \
+             else Buck2 was running.",
+        ),
+        label: "held back by buck2 (memory pressure)",
+        chip: "memory hold",
+        help: "buck2's memory-pressure scheduler kept the command from running: it \
+               delayed the command's start, froze the command while it ran, or killed it \
+               and started it again later",
+        prov: StageProv::Scheduler,
+        caveat: Some(
+            "A delayed start is counted from the end of the stage before it: the scheduler \
+             records when it let the command go, not when it took hold of it. Time for which \
+             a running command was frozen is counted here, and not in execution. A command \
+             that is stopped takes a moment to end: that part of the hold is counted as the \
+             discarded run, so this total can be shorter than the hold.",
+        ),
+        // the window's pale fill for a caution
+        color: Some([0xf5, 0xe1, 0x9c]),
+    },
+    Stage {
+        key: "discarded_run_us",
+        plain: "Discarded run",
+        says: "A run of the step that Buck2 stopped and discarded because memory was \
+               short. The step ran again later.",
+        mind: Some("The work of this run was lost. The run that counted is under execution."),
+        label: "a run that buck2 stopped and discarded",
+        chip: "discarded run",
+        help: "a run of the command that buck2's memory-pressure scheduler killed, to run \
+               the command again later",
+        prov: StageProv::Client,
+        caveat: Some("The run that counted is the execution stage."),
+        color: Some([0xee, 0x9a, 0x86]),
     },
 ];
 
@@ -306,93 +438,98 @@ const fn stage_keys() -> [&'static str; STAGE_N] {
     out
 }
 
-const fn stage_labels() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].label;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_chips() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].chip;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_helps() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].help;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_provs() -> [StageProv; STAGE_N] {
-    let mut out = [StageProv::Client; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].prov;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_caveats() -> [Option<&'static str>; STAGE_N] {
-    let mut out = [None; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].caveat;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_colors() -> [Option<[u8; 3]>; STAGE_N] {
-    let mut out = [None; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].color;
-        i += 1;
-    }
-    out
-}
-
 /// The capture keys, in display order.
 pub const STAGE_ORDER: [&str; STAGE_N] = stage_keys();
 
-/// Parallel to [`STAGE_ORDER`]: the full display names.
-pub const STAGE_LABEL: [&str; STAGE_N] = stage_labels();
+/// Where the inputs behind an input-preparation time were prepared. The stage is named by it:
+/// a worker has no part in the inputs of an action that ran on the build machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prepared {
+    /// On the workers that ran the steps.
+    OnWorkers,
+    /// On the build machine, for the steps that ran on it.
+    Locally,
+    /// Both: the time is of several steps, some of which ran on a worker and some on the build
+    /// machine.
+    Both,
+}
 
-/// Parallel to [`STAGE_ORDER`]: short forms for tight chips and
-/// bar-segment text.
-pub const STAGE_CHIP: [&str; STAGE_N] = stage_chips();
+impl Prepared {
+    /// For the time of one action. `locally` is [`fetched_locally`] of its record.
+    pub fn for_action(locally: bool) -> Self {
+        if locally {
+            Self::Locally
+        } else {
+            Self::OnWorkers
+        }
+    }
 
-/// Parallel to [`STAGE_ORDER`]: the one-line glossary.
-pub const STAGE_HELP: [&str; STAGE_N] = stage_helps();
+    /// The short name of the input-preparation stage, for a chip or a piece of a bar.
+    pub fn chip(self) -> &'static str {
+        match self {
+            Self::OnWorkers => STAGES[STAGE_FETCH_IDX].chip,
+            Self::Locally => "local input prep",
+            Self::Both => "input prep",
+        }
+    }
 
-/// Parallel to [`STAGE_ORDER`]: where each stage's number comes from.
-pub const STAGE_PROV: [StageProv; STAGE_N] = stage_provs();
+    /// The full name of the input-preparation stage.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OnWorkers => STAGES[STAGE_FETCH_IDX].label,
+            Self::Locally => "local input preparation (CAS)",
+            Self::Both => "input preparation (CAS)",
+        }
+    }
 
-/// Parallel to [`STAGE_ORDER`]: the warning that belongs with the
-/// number but does not fit the one-line definition. `None` wherever
-/// [`STAGE_HELP`] already carries it.
-pub const STAGE_CAVEAT: [Option<&str>; STAGE_N] = stage_caveats();
+    /// What the input-preparation stage is, in the glossary's one line.
+    fn help(self) -> &'static str {
+        match self {
+            Self::OnWorkers => STAGES[STAGE_FETCH_IDX].help,
+            Self::Locally => {
+                "making the action's inputs present on the build machine before it runs \
+                 there: what is not on its disk yet is fetched and written"
+            }
+            Self::Both => {
+                "making a step's inputs present where it runs. On a worker: directory and \
+                 cache work, shared-download handling, and materializing files. On the build \
+                 machine: fetching what is not on its disk yet and writing it"
+            }
+        }
+    }
+}
 
-/// Parallel to [`STAGE_ORDER`]: the built-in stage colours the config
-/// file's `[colors.stage]` overrides. `None` is `execute_us`, painted in
-/// the action's own build-type colour.
-pub const STAGE_COLOR: [Option<[u8; 3]>; STAGE_N] = stage_colors();
+/// Whether an action's inputs were prepared on the build machine: it ran there, or the time is
+/// of the client's own span.
+pub fn fetched_locally(args: &Value) -> bool {
+    args.get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("local"))
+        || args
+            .pointer("/stages/materialize_source")
+            .and_then(Value::as_str)
+            == Some("client_span")
+}
 
-/// [`STAGE_PROV`], with the one entry that depends on where the action
+/// The short name of stage `si`. Input preparation is named by where it was done.
+pub fn stage_chip(si: usize, prepared: Prepared) -> &'static str {
+    if si == STAGE_FETCH_IDX {
+        prepared.chip()
+    } else {
+        STAGES[si].chip
+    }
+}
+
+/// The full name of stage `si`. Input preparation is named by where it was done.
+pub fn stage_label(si: usize, prepared: Prepared) -> &'static str {
+    if si == STAGE_FETCH_IDX {
+        prepared.label()
+    } else {
+        STAGES[si].label
+    }
+}
+
+/// [`Stage::prov`], with the one entry that depends on where the action
 /// ran: a local action's input fetch is this machine's materializer
 /// writing to disk, not a worker filling a sandbox.
 pub fn stage_prov(si: usize, local_fetch: bool) -> StageProv {
@@ -402,7 +539,7 @@ pub fn stage_prov(si: usize, local_fetch: bool) -> StageProv {
     if si == STAGE_EXEC_IDX && local_fetch {
         return StageProv::Client;
     }
-    STAGE_PROV[si]
+    STAGES[si].prov
 }
 
 /// The provenance table folded onto one line, naming only the stages
@@ -417,9 +554,10 @@ pub fn stages_prov_line(lines: &[StageLine], local_fetch: bool) -> String {
         let p = line
             .provenance
             .unwrap_or_else(|| stage_prov(si, local_fetch));
+        let chip = stage_chip(si, prepared_per(p));
         match groups.iter_mut().find(|(g, _)| *g == p) {
-            Some((_, v)) => v.push(STAGE_CHIP[si]),
-            None => groups.push((p, vec![STAGE_CHIP[si]])),
+            Some((_, v)) => v.push(chip),
+            None => groups.push((p, vec![chip])),
         }
     }
     let body = groups
@@ -428,20 +566,6 @@ pub fn stages_prov_line(lines: &[StageLine], local_fetch: bool) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     format!("({body})")
-}
-
-/// Every stage line as plain text, provenance last. The bar-first
-/// layouts put most of these numbers one hover away, and a screenshot of
-/// a hover is not a table — this is what the escalation doc pastes.
-pub fn stage_table_text(lines: &[StageLine], local_fetch: bool) -> String {
-    let mut s = String::new();
-    for l in lines {
-        s.push_str(&l.text);
-        s.push('\n');
-    }
-    s.push_str(&stages_prov_line(lines, local_fetch));
-    s.push('\n');
-    s
 }
 
 /// The hover for one stage: provenance, then the definition, then the
@@ -501,16 +625,54 @@ pub fn stage_hover_for_args(si: usize, args: &Value) -> String {
     stage_hover_with_provenance(si, stage_prov_for_args(si, args))
 }
 
+/// Where an action's inputs were prepared, going by who measured the time: only the build
+/// machine measures its own.
+fn prepared_per(provenance: StageProv) -> Prepared {
+    Prepared::for_action(matches!(
+        provenance,
+        StageProv::LocalMaterializer | StageProv::Client
+    ))
+}
+
 fn stage_hover_with_provenance(si: usize, provenance: StageProv) -> String {
+    let prepared = prepared_per(provenance);
+    let help = if si == STAGE_FETCH_IDX {
+        prepared.help()
+    } else {
+        STAGES[si].help
+    };
     let mut s = format!(
-        "{}\n\n{}: {}",
+        "{}\n\n{}: {help}",
         provenance.text(),
-        STAGE_LABEL[si],
-        STAGE_HELP[si]
+        stage_label(si, prepared),
     );
-    if let Some(c) = STAGE_CAVEAT[si] {
+    if let Some(c) = STAGES[si].caveat {
         s.push_str("\n\n");
         s.push_str(c);
+    }
+    s
+}
+
+/// The hover for one stage of a path's time: [`stage_hover`], but for input preparation, which
+/// the path's steps may have had done in both places.
+pub fn path_stage_hover(si: usize, prepared: Prepared) -> String {
+    if si != STAGE_FETCH_IDX {
+        return stage_hover(si, false);
+    }
+    if prepared != Prepared::Both {
+        return stage_hover(si, prepared == Prepared::Locally);
+    }
+    let mut s = format!(
+        "{} for the steps that ran on one, and {} for the steps that ran on the build \
+         machine\n\n{}: {}",
+        StageProv::Worker.text(),
+        StageProv::LocalMaterializer.text(),
+        prepared.label(),
+        prepared.help()
+    );
+    if let Some(caveat) = STAGES[si].caveat {
+        s.push_str("\n\n");
+        s.push_str(caveat);
     }
     s
 }
@@ -569,11 +731,32 @@ pub const GLOSSARY_TERMS: [(&str, &str); 9] = [
     ("unaccounted", UNACCOUNTED_HELP),
 ];
 
+/// The index in [`STAGES`] of the stage whose key is `key`, worked out as the program is
+/// built: a key that no stage has stops the build.
+const fn index_of(key: &str) -> usize {
+    let key = key.as_bytes();
+    let mut i = 0;
+    while i < STAGE_N {
+        let own = STAGES[i].key.as_bytes();
+        let mut same = own.len() == key.len();
+        let mut at = 0;
+        while same && at < key.len() {
+            same = own[at] == key[at];
+            at += 1;
+        }
+        if same {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("no stage has this key")
+}
+
 /// Index of `cache_query_us` in [`STAGE_ORDER`]. "Simulate as cache hit"
 /// deliberately uses a simplifying lookup-only replacement, excluding
 /// request preparation and cached-result handling. It requires the recorded
 /// key ([`recorded_lookup_us`]); an absent key is not a measured zero.
-pub const STAGE_LOOKUP_IDX: usize = 0;
+pub const STAGE_LOOKUP_IDX: usize = index_of("cache_query_us");
 
 /// The step's recorded cache-lookup time: `Some` only when the record
 /// carries a `stages.cache_query_us` key. An explicit zero is a
@@ -583,39 +766,37 @@ pub fn recorded_lookup_us(args: &Value) -> Option<i64> {
 }
 
 /// Index of `execute_us` in [`STAGE_ORDER`] — the one stage that is the
-/// action doing its own work rather than waiting on machinery. A test
-/// pins it to the array so a reordering cannot silently skew every
-/// consumer.
-pub const STAGE_EXEC_IDX: usize = 6;
+/// action doing its own work rather than waiting on machinery.
+pub const STAGE_EXEC_IDX: usize = index_of("execute_us");
 
 /// Index of `materialize_us` in [`STAGE_ORDER`] — the input-fetch
 /// stage, whose label and child rows depend on where the fetch actually
-/// happened (a worker's sandbox vs this machine's disk). Pinned by the
-/// same test as [`STAGE_EXEC_IDX`].
-pub const STAGE_FETCH_IDX: usize = 4;
+/// happened (a worker's sandbox vs this machine's disk).
+pub const STAGE_FETCH_IDX: usize = index_of("materialize_us");
 
-/// Index of `input_upload_us` in [`STAGE_ORDER`]. Pinned by the same
-/// test as [`STAGE_EXEC_IDX`].
-pub const STAGE_IU_IDX: usize = 1;
+/// Index of `input_upload_us` in [`STAGE_ORDER`].
+pub const STAGE_IU_IDX: usize = index_of("input_upload_us");
+
+/// Index of `upload_us` in [`STAGE_ORDER`], the outputs upload.
+pub const STAGE_UPLOAD_IDX: usize = index_of("upload_us");
 
 /// Index of the synthetic `exec_slot_wait_us` in [`STAGE_ORDER`] — the
 /// execution-admission band, sourced from `args.re.rs_exec_sem_wait_us`
 /// rather than `args.stages` (instrumented captures only; zero and
-/// therefore invisible elsewhere). Pinned by the same test as
-/// [`STAGE_EXEC_IDX`].
-pub const STAGE_SLOT_IDX: usize = 2;
+/// therefore invisible elsewhere).
+pub const STAGE_SLOT_IDX: usize = index_of("exec_slot_wait_us");
 
-/// Index of `daemon_us` in [`STAGE_ORDER`] — the residual band. Pinned
-/// by the same test as [`STAGE_EXEC_IDX`].
-pub const STAGE_DAEMON_IDX: usize = 11;
+/// Index of `daemon_us` in [`STAGE_ORDER`] — the residual band.
+pub const STAGE_DAEMON_IDX: usize = index_of("daemon_us");
 
 /// Existing slot indices stay stable as newly classified client spans are added.
-pub const STAGE_CACHE_HIT_IDX: usize = 12;
-pub const STAGE_PREPARE_IDX: usize = 13;
-pub const STAGE_HASH_IDX: usize = 5;
-pub const STAGE_CAS_ARTIFACT_IDX: usize = 14;
-pub const STAGE_FINALIZE_IDX: usize = 15;
-pub const STAGE_LOCAL_CACHE_IDX: usize = 16;
+pub const STAGE_CACHE_HIT_IDX: usize = index_of("cache_hit_us");
+pub const STAGE_HASH_IDX: usize = index_of("hashing_us");
+#[cfg(test)]
+pub const STAGE_CAS_ARTIFACT_IDX: usize = index_of("cas_artifact_us");
+pub const STAGE_FINALIZE_IDX: usize = index_of("local_finalize_outputs_us");
+pub const STAGE_LOCAL_CACHE_IDX: usize = index_of("local_cache_check_us");
+pub const STAGE_MEMORY_HOLD_IDX: usize = index_of("memory_hold_us");
 
 /// Stage-counter accounting, reconciled per action before aggregation.
 /// Residual in one action and excess counters in another must both
@@ -715,9 +896,9 @@ pub fn slow_stage_marks(dur: i64, st: &[i64]) -> Vec<StageMark> {
         return out;
     }
     let thr = (dur / 4).max(1_000_000);
-    let measured = |i| {
+    let measured = |i: usize| {
         !matches!(
-            STAGE_PROV.get(i),
+            STAGES.get(i).map(|stage| stage.prov),
             Some(StageProv::Derived | StageProv::Legacy)
         )
     };
@@ -751,7 +932,7 @@ pub fn slow_stage_marks(dur: i64, st: &[i64]) -> Vec<StageMark> {
 /// One line of the popup's Stages block, kept structured so the GUI can
 /// front each line with its bar-color chip and paint slow lines red;
 /// text-only surfaces (analysis prompt, tests) join the `text`s.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StageLine {
     /// [`STAGE_ORDER`] index; `None` for the unaccounted, transfer, and
     /// nested child lines
@@ -793,14 +974,8 @@ fn exec_slot_child_lines(args: &Value) -> Vec<StageLine> {
     let mut out: Vec<StageLine> = Vec::new();
     let mut child = |text: String| {
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text,
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     };
     child(format!(
@@ -868,14 +1043,9 @@ fn cache_diagnostic_lines(args: &Value, key: &str) -> Vec<StageLine> {
     let mut out = Vec::new();
     let mut child = |text| {
         out.push(StageLine {
-            stage: None,
             provenance: Some(StageProv::Client),
             text,
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         })
     };
     if let (Some(measured), Some(records)) = (measured, records) {
@@ -1102,33 +1272,22 @@ fn upload_child_lines(args: &Value, parent_slow: bool, iu_inflight: Option<i64>)
     for (k, lbl) in subs {
         let Some(v) = iu(k) else { continue };
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!("    {lbl} {}", fmt_dur(v)),
-            slow: false,
             // one level deeper than the parent's red: the dominant
             // sub-row bolds, teaching "upload time = queue time" at
             // a glance without a second red line
             bold: parent_slow && v > 0 && v == dominant,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
         if k == "iu_materialize_us"
             && let Some(query) = iu("iu_materializer_query_us")
         {
             out.push(StageLine {
-                stage: None,
-                provenance: None,
                 text: format!(
                     "      of which asking the materializer where each file is {}",
                     fmt_dur(query)
                 ),
-                slow: false,
-                bold: false,
-                chip: false,
-                hover: None,
-                parent: None,
+                ..Default::default()
             });
         }
         if k == "iu_materialize_us"
@@ -1136,18 +1295,12 @@ fn upload_child_lines(args: &Value, parent_slow: bool, iu_inflight: Option<i64>)
             && let Some(overlap) = upload_overlap_with_local_inputs(args)
         {
             out.push(StageLine {
-                stage: None,
-                provenance: None,
                 text: format!(
                     "      while the local attempt was preparing this action's inputs on this \
                      machine (overlapping {})",
                     fmt_dur(overlap)
                 ),
-                slow: false,
-                bold: false,
-                chip: false,
-                hover: None,
-                parent: None,
+                ..Default::default()
             });
         }
     }
@@ -1173,28 +1326,16 @@ fn upload_child_lines(args: &Value, parent_slow: bool, iu_inflight: Option<i64>)
         .map(|bytes| format!("sent {} \u{2014} ", fmt_bytes_f(bytes as f64)))
         .unwrap_or_default();
     out.push(StageLine {
-        stage: None,
-        provenance: None,
         text: format!("    {sent}{ab}{checked} digests not in storage"),
-        slow: false,
-        bold: false,
-        chip: false,
-        hover: None,
-        parent: None,
+        ..Default::default()
     });
     if let Some(n) = iu_inflight {
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "    other modeled upload bands at admission: ~{} (not queue depth)",
                 crate::analyses::fmt_n(n as f64)
             ),
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     out
@@ -1237,14 +1378,9 @@ fn daemon_child_lines(args: &Value, parent_red: bool) -> Vec<StageLine> {
             text.push_str(&format!(", of which {what} {}", fmt_dur(us.min(v))));
         }
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text,
-            slow: false,
             bold: parent_red && v == dominant,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     out
@@ -1281,6 +1417,7 @@ pub fn stage_lines(
         .get("kind")
         .and_then(|v| v.as_str())
         .is_some_and(|k| k.starts_with("local"));
+    let prepared = Prepared::for_action(fetched_locally(args));
     let bin = num(args, "bytes_in");
     let mut lines: Vec<StageLine> = Vec::new();
     if args
@@ -1290,16 +1427,10 @@ pub fn stage_lines(
         .is_some_and(|keys| !keys.is_empty())
     {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text:
                 "Invalid counters are unavailable, not zero; valid phase measurements are retained."
                     .to_owned(),
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     for (i, us) in st.iter().enumerate() {
@@ -1316,8 +1447,8 @@ pub fn stage_lines(
                 continue;
             }
         }
-        let label = if i == STAGE_FETCH_IDX && local_fetch {
-            "local input preparation (CAS)"
+        let label = if i == STAGE_FETCH_IDX {
+            prepared.label()
         } else if i == STAGE_HASH_IDX
             && args
                 .pointer("/stages/hashing_source")
@@ -1326,7 +1457,7 @@ pub fn stage_lines(
         {
             "local output hashing"
         } else {
-            STAGE_LABEL[i]
+            STAGES[i].label
         };
         let mut text = if matches!(
             i,
@@ -1354,7 +1485,10 @@ pub fn stage_lines(
                 // excess, not proof that the stages ran concurrently.
                 match red_idx {
                     Some(r) if st[r].saturating_add(*us) > dur => {
-                        text.push_str(&format!("  (with {}, counters exceed wall)", STAGE_CHIP[r]));
+                        text.push_str(&format!(
+                            "  (with {}, counters exceed wall)",
+                            stage_chip(r, prepared)
+                        ));
                     }
                     _ => text.push_str(&format!(
                         "  ({}% of wall)",
@@ -1416,37 +1550,28 @@ pub fn stage_lines(
             && let Some(hash_us) = included_hashing
         {
             lines.push(StageLine {
-                stage: None,
                 provenance: Some(StageProv::DurationSum),
                 text: format!("    local output hashing {} (sum of file durations; included above, may overlap)", fmt_dur(hash_us)),
-                slow: false,
-                bold: false,
-                chip: false,
                 hover: Some(stage_hover_for_args(STAGE_HASH_IDX, args)),
                 parent: Some(i),
+                ..Default::default()
             });
         }
         if i == STAGE_FETCH_IDX && bin != 0.0 {
             // this stage's own data lives under it, not two screens
             // away: bytes, then the effective rate in build context
             lines.push(StageLine {
-                stage: None,
-                provenance: None,
                 text: format!(
                     "    logical inputs {} (may be cache-resident)",
                     fmt_bytes_f(bin)
                 ),
-                slow: false,
-                bold: false,
-                chip: false,
                 hover: Some(hover.clone()),
                 parent: Some(i),
+                ..Default::default()
             });
             if !local_fetch && let Some(downloaded) = re_i64(args, "worker_bytes_in") {
                 let downloaded = downloaded as f64;
                 lines.push(StageLine {
-                    stage: None,
-                    provenance: None,
                     text: if downloaded < bin {
                         format!(
                             "    worker downloaded {}; the rest was already cached on the worker",
@@ -1455,11 +1580,9 @@ pub fn stage_lines(
                     } else {
                         format!("    worker downloaded {}", fmt_bytes_f(downloaded))
                     },
-                    slow: false,
-                    bold: false,
-                    chip: false,
                     hover: Some(hover.clone()),
                     parent: Some(i),
+                    ..Default::default()
                 });
             }
             let rate = if *us >= 1000 {
@@ -1482,22 +1605,16 @@ pub fn stage_lines(
                     }
                 }
                 lines.push(StageLine {
-                    stage: None,
-                    provenance: None,
                     text,
-                    slow: false,
-                    bold: false,
-                    chip: false,
                     hover: Some(hover.clone()),
                     parent: Some(i),
+                    ..Default::default()
                 });
             }
         }
     }
     if let Some((local, stage, _, cancelled_us)) = cancelled_attempt(args) {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "{} attempt, cancelled when the {} result arrived: {} {} (alongside the stages \
                  above, not included in them)",
@@ -1506,9 +1623,6 @@ pub fn stage_lines(
                 attempt_phase(stage),
                 fmt_dur(cancelled_us)
             ),
-            slow: false,
-            bold: false,
-            chip: false,
             hover: Some(
                 if local && stage == "Local.MaterializeInputs" {
                     CANCELLED_LOCAL_INPUTS_HELP
@@ -1517,30 +1631,24 @@ pub fn stage_lines(
                 }
                 .to_owned(),
             ),
-            parent: None,
+            ..Default::default()
         });
     }
     let known: i64 = st.iter().fold(0i64, |a, &v| a.saturating_add(v));
     if dur > known {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "counter remainder {} (not a positioned wait)",
                 fmt_dur(dur.saturating_sub(known))
             ),
-            slow: false,
-            bold: false,
             chip: true,
             hover: Some(UNACCOUNTED_HELP.to_owned()),
-            parent: None,
+            ..Default::default()
         });
     }
     if bin != 0.0 && st[STAGE_FETCH_IDX] == 0 {
         // no fetch stage to nest under: keep the labeled standalone form
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "logical inputs {}{} (may be cache-resident; not network bandwidth)",
                 fmt_bytes_f(bin),
@@ -1550,18 +1658,13 @@ pub fn stage_lines(
                     opt_stage_us(args, "materialize_us")
                 )
             ),
-            slow: false,
-            bold: false,
             chip: true,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     let bout = num(args, "bytes_out");
     if bout != 0.0 {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "outputs {}{}",
                 fmt_bytes_f(bout),
@@ -1571,27 +1674,18 @@ pub fn stage_lines(
                     opt_stage_us(args, "upload_us")
                 )
             ),
-            slow: false,
-            bold: false,
             chip: true,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     if known as f64 > dur as f64 * 1.05 {
         // Excess counters may overlap or be inconsistent; durations
         // alone do not establish concurrency or chronological positions.
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: "(stage counters exceed wall time \u{2014} the bar shows shares of \
                 total counters, not a timeline)"
                 .to_owned(),
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     Some(lines)
@@ -1794,6 +1888,554 @@ impl DataMoved {
     }
 }
 
+/// Where a step's command ran, or why the step ran none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ran {
+    /// On a remote execution worker.
+    Remote,
+    /// On the build machine.
+    Local,
+    /// Nowhere: the step's result came from a cache.
+    CacheHit,
+    /// Nowhere: Buck2 did the step itself, as when it writes or links a file.
+    ByBuck2,
+    /// The record does not say.
+    #[default]
+    Unknown,
+}
+
+impl Ran {
+    /// Read from the record's `kind`, which is one of the names the ingester gives Buck2's
+    /// execution kinds.
+    pub fn of(args: &Value) -> Self {
+        // Whatever kind a record gives, its step ran nothing in this build when the record has
+        // a `cache` object or says that its execution was reused. A remote execution that the
+        // service answered from its cache keeps the kind `remote` and says so only this way.
+        let reused = args
+            .get("execution_metadata")
+            .and_then(Value::as_str)
+            .is_some_and(|said| said == "reused" || said.starts_with("historical"));
+        if reused || args.get("cache").is_some() {
+            return Self::CacheHit;
+        }
+        match args.get("kind").and_then(Value::as_str) {
+            Some("remote" | "remote_worker" | "remote_deduplicated") => Self::Remote,
+            Some("local" | "local_worker") => Self::Local,
+            Some(
+                "action_cache"
+                | "local_action_cache"
+                | "local_dep_file"
+                | "remote_dep_file_cache"
+                | "remote_served_from_cache",
+            ) => Self::CacheHit,
+            Some("simple" | "deferred" | "deferred_dep") => Self::ByBuck2,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What one step of a critical path recorded besides its stage counters: where its command
+/// ran, the CPU time the command reported, and the data the step moved. `None` is "not
+/// recorded", never zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepEvidence {
+    pub ran: Ran,
+    /// Microseconds of CPU the command used (`cpu_us`).
+    pub cpu: Option<f64>,
+    /// The part of it spent in user mode (`cpu_user_us`).
+    pub cpu_user: Option<f64>,
+    /// The part of it spent in system mode (`cpu_sys_us`).
+    pub cpu_sys: Option<f64>,
+    pub moved: DataMoved,
+    /// Whether the step's inputs were prepared on the build machine: [`fetched_locally`].
+    pub fetched_locally: bool,
+    /// Whether the build machine timed the step's execution itself (`stages.execute_source`
+    /// is `client_span`): a command ran there, whatever became of the step.
+    pub executed_locally: bool,
+}
+
+impl StepEvidence {
+    pub fn of(args: &Value) -> Self {
+        let ran = Ran::of(args);
+        // A cached action did not run: CPU time on its record belongs to an earlier execution.
+        let micros = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_f64)
+                .filter(|us| ran != Ran::CacheHit && us.is_finite() && *us >= 0.0)
+        };
+        Self {
+            ran,
+            cpu: micros("cpu_us"),
+            cpu_user: micros("cpu_user_us"),
+            cpu_sys: micros("cpu_sys_us"),
+            moved: DataMoved::of(args),
+            fetched_locally: fetched_locally(args),
+            executed_locally: args
+                .pointer("/stages/execute_source")
+                .and_then(Value::as_str)
+                == Some("client_span"),
+        }
+    }
+
+    /// The place that stage `si` of the step is listed under. The build machine's own timing
+    /// of a stage is of work done there, whatever the step's kind says: a cache hit can
+    /// follow a real attempt on the build machine.
+    fn place(&self, si: usize) -> Place {
+        match si {
+            // Input preparation is timed by the build machine or reported by a worker.
+            STAGE_FETCH_IDX if self.fetched_locally => Place::BuildMachine,
+            STAGE_FETCH_IDX => Place::Workers,
+            STAGE_EXEC_IDX if self.executed_locally => Place::BuildMachine,
+            _ => Place::of(self.ran),
+        }
+    }
+}
+
+/// A number of steps, by where each ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Steps {
+    pub remote: usize,
+    pub local: usize,
+    pub cache_hits: usize,
+    pub by_buck2: usize,
+    pub unknown: usize,
+}
+
+impl Steps {
+    fn add(&mut self, ran: Ran) {
+        *match ran {
+            Ran::Remote => &mut self.remote,
+            Ran::Local => &mut self.local,
+            Ran::CacheHit => &mut self.cache_hits,
+            Ran::ByBuck2 => &mut self.by_buck2,
+            Ran::Unknown => &mut self.unknown,
+        } += 1;
+    }
+}
+
+/// "1 step", "2 steps".
+fn step_count(n: usize) -> String {
+    if n == 1 {
+        "1 step".to_owned()
+    } else {
+        format!("{n} steps")
+    }
+}
+
+/// Where a stage of a step was done, as a line of the stage's box: the step's time in the stage
+/// is listed there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Workers,
+    BuildMachine,
+    CacheHit,
+    ByBuck2,
+    Unknown,
+}
+
+impl Place {
+    /// In the order of a box's lines.
+    const ALL: [Self; 5] = [
+        Self::Workers,
+        Self::BuildMachine,
+        Self::CacheHit,
+        Self::ByBuck2,
+        Self::Unknown,
+    ];
+
+    fn of(ran: Ran) -> Self {
+        match ran {
+            Ran::Remote => Self::Workers,
+            Ran::Local => Self::BuildMachine,
+            Ran::CacheHit => Self::CacheHit,
+            Ran::ByBuck2 => Self::ByBuck2,
+            Ran::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The line's name, under the heading [`WHERE`]. `machine` is the build machine's name,
+    /// where the trace gives it.
+    fn line(self, machine: Option<&str>) -> String {
+        match self {
+            Self::Workers => "On RE workers".to_owned(),
+            Self::BuildMachine => format!("On {}", machine.unwrap_or("the build machine")),
+            Self::CacheHit => "Nowhere: a cache hit".to_owned(),
+            Self::ByBuck2 => "Nowhere: Buck2 did it itself".to_owned(),
+            Self::Unknown => "Not recorded".to_owned(),
+        }
+    }
+
+    /// Said after the name and the time of one step: "35 s on the build machine".
+    fn of_one_step(self, machine: Option<&str>) -> String {
+        match self {
+            Self::Workers => " on an RE worker".to_owned(),
+            Self::BuildMachine => format!(" on {}", machine.unwrap_or("the build machine")),
+            Self::CacheHit => ", a cache hit".to_owned(),
+            Self::ByBuck2 => ", done by Buck2 itself".to_owned(),
+            Self::Unknown => String::new(),
+        }
+    }
+}
+
+/// The heading of the first column of a box's table: its lines are places.
+const WHERE: &str = "Where the step ran";
+
+/// What a number recorded beside a stage's time is a number of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    Time,
+    Size,
+}
+
+/// How many numbers a stage has beside its time, at most.
+const NUMBERS: usize = 3;
+
+/// The numbers recorded beside a stage's time, each by the heading of its column: CPU time for
+/// execution, sizes for the transfers. Most stages have none.
+fn stage_numbers(si: usize) -> &'static [(&'static str, Unit)] {
+    match si {
+        STAGE_EXEC_IDX => &[
+            ("CPU", Unit::Time),
+            ("User", Unit::Time),
+            ("System", Unit::Time),
+        ],
+        STAGE_IU_IDX => &[("Uploaded", Unit::Size)],
+        STAGE_FETCH_IDX => &[("Inputs", Unit::Size), ("Downloaded", Unit::Size)],
+        STAGE_UPLOAD_IDX => &[("Outputs", Unit::Size), ("Uploaded", Unit::Size)],
+        _ => &[],
+    }
+}
+
+/// What a step has of one of a stage's numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Number {
+    Recorded(f64),
+    NotRecorded,
+    /// Left out on purpose, whatever the record gives: it is not of this build's work.
+    LeftOut,
+}
+
+impl Number {
+    fn of(recorded: Option<f64>) -> Self {
+        recorded.map_or(Self::NotRecorded, Self::Recorded)
+    }
+}
+
+impl StepEvidence {
+    /// What the step has of each of the [`stage_numbers`] of stage `si`.
+    fn numbers(&self, si: usize) -> [Number; NUMBERS] {
+        let none = Number::NotRecorded;
+        match si {
+            STAGE_EXEC_IDX => {
+                // A zero is not written to a record, so a step that recorded one mode recorded
+                // the other as well, as none. The total is the two modes added up where the
+                // record gives only those. A record with the total alone says nothing of the
+                // modes.
+                let by_mode = self.cpu_user.is_some() || self.cpu_sys.is_some();
+                let mode = |recorded: Option<f64>| by_mode.then_some(recorded.unwrap_or(0.0));
+                let (user, system) = (mode(self.cpu_user), mode(self.cpu_sys));
+                let modes = user.zip(system).map(|(user, system)| user + system);
+                [
+                    Number::of(self.cpu.or(modes)),
+                    Number::of(user),
+                    Number::of(system),
+                ]
+            }
+            STAGE_IU_IDX => [Number::of(self.moved.uploaded), none, none],
+            STAGE_FETCH_IDX => [
+                // A cache hit's record gives the size of its inputs too, but nothing ran that
+                // needed them present.
+                if self.ran == Ran::CacheHit {
+                    Number::LeftOut
+                } else {
+                    Number::of(self.moved.inputs)
+                },
+                Number::of(self.moved.worker_in),
+                none,
+            ],
+            STAGE_UPLOAD_IDX => [
+                Number::of(self.moved.outputs),
+                Number::of(self.moved.worker_out),
+                none,
+            ],
+            _ => [none; NUMBERS],
+        }
+    }
+}
+
+/// One of a stage's numbers on a line of its box.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct NumberSum {
+    sum: f64,
+    /// How many of the line's steps recorded the number.
+    recorded: usize,
+    /// How many of them have it left out on purpose.
+    left_out: usize,
+}
+
+impl NumberSum {
+    fn add(&mut self, number: Number) {
+        match number {
+            Number::Recorded(amount) => {
+                self.sum += amount;
+                self.recorded += 1;
+            }
+            Number::NotRecorded => {}
+            Number::LeftOut => self.left_out += 1,
+        }
+    }
+
+    /// The number's cell on a line of `steps` steps. `amount` is the sum, as it is written.
+    fn cell(&self, amount: String, steps: usize) -> String {
+        match self.recorded {
+            0 if self.left_out == steps => LEFT_OUT.to_owned(),
+            0 => "not recorded".to_owned(),
+            recorded if recorded < steps => format!("{amount} ({recorded} of {steps} steps)"),
+            _ => amount,
+        }
+    }
+}
+
+/// The cell of a number that is left out on purpose for every step of its line.
+const LEFT_OUT: &str = "\u{2014}";
+
+/// One line of a stage's box: the stage's time in the steps that had it done in one place, and
+/// what those steps recorded beside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PlaceLine {
+    us: i64,
+    /// The steps that spent any time in the stage.
+    steps: usize,
+    /// Each of the stage's numbers.
+    numbers: [NumberSum; NUMBERS],
+}
+
+/// The step that spent the longest in a stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Longest {
+    step: usize,
+    us: i64,
+    place: Place,
+}
+
+/// What the steps of a critical path add up to besides their stage totals: each stage's time
+/// by where it was done, with the numbers recorded beside it and the step that spent the
+/// longest in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PathEvidence {
+    /// The steps added, whether or not they recorded anything.
+    pub steps: Steps,
+    /// The steps of the path whose records have yet to be read. While there are any, the sums
+    /// are of a part of the path, and [`PathEvidence::stage_box`] gives none of them.
+    pub unread: usize,
+    /// Each stage's lines, in the order of [`Place::ALL`].
+    lines: [[PlaceLine; Place::ALL.len()]; STAGE_N],
+    longest: [Option<Longest>; STAGE_N],
+}
+
+impl PathEvidence {
+    /// Adds a step. `index` is what the step is known by, for [`PathEvidence::stage_box`] to
+    /// name it, and `stages` its stage counters, where it has any.
+    pub fn add(&mut self, index: usize, step: &StepEvidence, stages: Option<&[i64; STAGE_N]>) {
+        self.steps.add(step.ran);
+        let Some(stages) = stages else {
+            return;
+        };
+        for (si, &us) in stages.iter().enumerate().filter(|(_, us)| **us > 0) {
+            let place = step.place(si);
+            let line = &mut self.lines[si][place as usize];
+            line.us = line.us.saturating_add(us);
+            line.steps += 1;
+            for (sum, number) in line.numbers.iter_mut().zip(step.numbers(si)) {
+                sum.add(number);
+            }
+            if self.longest[si].is_none_or(|longest| us > longest.us) {
+                self.longest[si] = Some(Longest {
+                    step: index,
+                    us,
+                    place,
+                });
+            }
+        }
+    }
+
+    /// Where the inputs behind the path's input-preparation time were prepared: the places
+    /// that the lines of the stage's box are of. Until every step is read, that is not known,
+    /// and the name that claims neither place is the answer.
+    pub fn prepared(&self) -> Prepared {
+        let has_line = |place: Place| self.lines[STAGE_FETCH_IDX][place as usize].steps > 0;
+        let on_workers = has_line(Place::Workers);
+        let locally = has_line(Place::BuildMachine);
+        match (on_workers, locally) {
+            _ if self.unread > 0 => Prepared::Both,
+            (true, true) => Prepared::Both,
+            (false, true) => Prepared::Locally,
+            (_, false) => Prepared::OnWorkers,
+        }
+    }
+
+    /// The box of stage `si`, whose piece of a bar is `us` long and `share` of the bar.
+    /// `machine` is the build machine's name, where the trace gives it, and `name_of` names a
+    /// step by the index it was added under.
+    pub fn stage_box(
+        &self,
+        si: usize,
+        us: i64,
+        share: &str,
+        machine: Option<&str>,
+        name_of: &dyn Fn(usize) -> String,
+    ) -> StageBox {
+        let mut said = StageBox::of(STAGES[si].plain, us, share, STAGES[si].says);
+        if self.unread > 0 {
+            // the sums would be of a part of the path
+            said.mind.push(format!(
+                "Still reading {} of the path.",
+                step_count(self.unread)
+            ));
+            return said;
+        }
+        let lines = &self.lines[si];
+        let recorded = |number: usize| lines.iter().any(|line| line.numbers[number].recorded > 0);
+        // The first of a stage's numbers always has its column, which says so where no step
+        // recorded it. Another has one only where some step recorded it.
+        let numbers: Vec<(usize, &(&str, Unit))> = stage_numbers(si)
+            .iter()
+            .enumerate()
+            .filter(|(number, _)| *number == 0 || recorded(*number))
+            .collect();
+        for (place, line) in Place::ALL.iter().zip(lines) {
+            if line.steps == 0 {
+                continue;
+            }
+            let mut cells = vec![
+                place.line(machine),
+                crate::humanize::dur(line.us as f64),
+                line.steps.to_string(),
+            ];
+            for (number, (_, unit)) in &numbers {
+                let number = line.numbers[*number];
+                let amount = match unit {
+                    Unit::Time => crate::humanize::dur(number.sum),
+                    Unit::Size => fmt_bytes_f(number.sum),
+                };
+                cells.push(number.cell(amount, line.steps));
+            }
+            said.lines.push(cells);
+        }
+        if !said.lines.is_empty() {
+            said.headings = [WHERE, "Time", "Steps"]
+                .into_iter()
+                .chain(numbers.iter().map(|(_, (heading, _))| *heading))
+                .collect();
+        }
+        let steps: usize = lines.iter().map(|line| line.steps).sum();
+        if let Some(longest) = self.longest[si].filter(|_| steps > 1) {
+            said.longest = Some(format!(
+                "Longest: {}, {}{}",
+                name_of(longest.step),
+                crate::humanize::dur(longest.us as f64),
+                longest.place.of_one_step(machine)
+            ));
+        }
+        said.mind.extend(STAGES[si].mind.map(str::to_owned));
+        said
+    }
+}
+
+/// What a piece of a stage bar says when it is pointed at: what the piece is, how its time
+/// divides by where the steps ran, with the numbers recorded beside the time, the step that
+/// spent the longest in it, and what to bear in mind when reading it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StageBox {
+    /// What the piece is, how long and how much of its bar.
+    pub title: String,
+    /// What it is, in one plain sentence.
+    pub says: String,
+    /// The headings of the table and its lines. Both are empty where there is nothing to
+    /// divide.
+    pub headings: Vec<&'static str>,
+    pub lines: Vec<Vec<String>>,
+    /// The step that spent the longest in it, where there are several.
+    pub longest: Option<String>,
+    /// What to bear in mind when reading it.
+    pub mind: Vec<String>,
+}
+
+impl StageBox {
+    /// A box with its title and what it is, and nothing else yet: `name` is `us` long and
+    /// `share` of its bar.
+    pub fn of(name: &str, us: i64, share: &str, says: &str) -> Self {
+        Self {
+            title: format!(
+                "{name}: {} ({share} of this bar)",
+                crate::humanize::dur(us as f64)
+            ),
+            says: says.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// The box as text, a line each, for a reader that draws no table: the cells of a line are
+    /// set off by two spaces.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        let mut lines = vec![self.title.clone(), self.says.clone()];
+        if !self.lines.is_empty() {
+            lines.push(String::new());
+            lines.push(self.headings.join("  "));
+            lines.extend(self.lines.iter().map(|cells| cells.join("  ")));
+        }
+        if let Some(longest) = &self.longest {
+            lines.push(String::new());
+            lines.push(longest.clone());
+        }
+        if !self.mind.is_empty() {
+            lines.push(String::new());
+            lines.extend(self.mind.iter().cloned());
+        }
+        lines.join("\n")
+    }
+}
+
+/// The pieces of a bar that are not stages: the name of each in the title of its box, and what
+/// it is in a plain sentence.
+pub const BOX_UNACCOUNTED: (&str, &str) = (
+    "Unaccounted",
+    "The part of the steps' time that is in none of their stages. It is not proof that anything \
+     stood idle.",
+);
+pub const BOX_NOT_MEASURED: (&str, &str) = (
+    "Not measured",
+    "Time of the steps that the log has no stage times for. It was not measured, which is not \
+     the same as idle.",
+);
+pub const BOX_SIMULATED: (&str, &str) = (
+    "Simulated",
+    "The durations given to the steps that were edited. An edit does not say which stage shrank.",
+);
+/// On one action's own bar, what none of the action's stages hold.
+pub const BOX_REMAINDER: (&str, &str) = (
+    "Remainder",
+    "The part of the action's time that is in none of its stages. It is not proof that anything \
+     stood idle.",
+);
+
+/// The box of stage `si` on one action's own bar, from the action's record: the stage's piece
+/// is `us` long and `share` of the bar.
+pub fn action_stage_box(
+    si: usize,
+    us: i64,
+    share: &str,
+    args: &Value,
+    machine: Option<&str>,
+) -> StageBox {
+    let mut stages = [0; STAGE_N];
+    stages[si] = us;
+    let mut action = PathEvidence::default();
+    action.add(0, &StepEvidence::of(args), Some(&stages));
+    action.stage_box(si, us, share, machine, &|_| String::new())
+}
+
 fn int_of(args: &Value, key: &str) -> i64 {
     args.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
 }
@@ -1845,36 +2487,13 @@ pub struct PopupCtx {
     pub iu_inflight: Option<i64>,
 }
 
-/// The graph-context keys the strip above the stage bar lifts out of the
-/// "Graph & context" grid. One list, so the strip and the grid's filter
-/// cannot drift into showing the same line twice or losing it entirely.
+/// The keys of the "Graph & context" grid that say where an action sits relative to the
+/// critical path and to its peers.
 pub const CONTEXT_STRIP_KEYS: [&str; 2] = ["Critical path", "Among peers"];
 
 /// Kept separate from `Stages` so overlapping state observations cannot be
 /// mistaken for another additive band by either the popup or copied prompt.
 pub const RE_OBSERVATIONS_KEY: &str = "RE observations";
-
-/// Where this action sits relative to the critical path and to its
-/// peers, on one line. Composed from the values the grid would show, so
-/// the two cannot disagree. `None` when neither is known — the caller
-/// prints nothing rather than a placeholder.
-///
-/// Rank by raw duration is deliberately not here: on a build whose
-/// longest actions are off the critical path it reads as a list of
-/// things to fix. Slack leads instead, because it states what the
-/// reader would otherwise assume.
-pub fn context_strip(extra: &[(String, String)]) -> Option<String> {
-    let parts: Vec<&str> = CONTEXT_STRIP_KEYS
-        .iter()
-        .filter_map(|k| {
-            extra
-                .iter()
-                .find(|(kk, _)| kk == k)
-                .map(|(_, v)| v.as_str())
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" \u{2014} "))
-}
 
 /// The action's recorded command line, or `None` when the event log
 /// carries no usable `argv` — routine on remote captures, where the
@@ -1893,21 +2512,74 @@ pub fn command_argv(rec: &Value) -> Option<Vec<String>> {
 }
 
 /// How buck2 built a local command's environment (`args.env_rule`), before
-/// setting the variables the action declares.
-fn environment_rule_text(rule: &str) -> String {
+/// setting the variables that `what` declares: "the action", or "the test".
+fn environment_rule_text(rule: &str, what: &str) -> String {
     match rule {
-        "inherit_except_exclusions" => {
+        "inherit_except_exclusions" => format!(
             "buck2's own environment, minus a fixed list of variables known to break commands \
-             (such as LD_PRELOAD and PYTHONPATH), plus the variables the action sets"
-                .to_owned()
-        }
+             (such as LD_PRELOAD and PYTHONPATH), plus the variables {what} sets"
+        ),
         "test_allowlist" => {
-            "only the allow-listed variables buck2 had, plus the variables the action sets"
-                .to_owned()
+            format!("only the allow-listed variables buck2 had, plus the variables {what} sets")
         }
-        "cleared" => "only the variables the action sets".to_owned(),
+        "cleared" => format!("only the variables {what} sets"),
         other => format!("recorded as `{other}`"),
     }
+}
+
+/// A duration that the test framework reports, which it does in whole milliseconds: one of
+/// nothing is "0ms".
+fn fmt_case_dur(us: i64) -> String {
+    if us == 0 {
+        "0ms".to_owned()
+    } else {
+        fmt_dur(us)
+    }
+}
+
+/// How many test cases failed of the test process whose row has the arguments `a`, where
+/// the row says that the process failed. A process fails with a test case of it, whatever
+/// its own command exited with. `None` for a row of anything else.
+fn failed_cases(a: &Value) -> Option<i64> {
+    let statuses = a.pointer("/test/statuses")?;
+    let failed: i64 = ["fail", "fatal", "timeout"]
+        .iter()
+        .filter_map(|status| statuses.get(status)?.as_i64())
+        .sum();
+    (failed > 0 && a.get("failed").and_then(Value::as_bool) == Some(true)).then_some(failed)
+}
+
+/// The rows of the detail of a step of the command itself, from its record's `args.step`:
+/// what it is called, when it started, how long it took, and what the log says of it. A
+/// step is no command that buck2 ran, so it has no stages, no executor and no digest.
+fn step_rows(name: &str, started: String, dur: i64, step: &Value) -> Vec<Row> {
+    let said = |key: &str| step.get(key).and_then(Value::as_str);
+    let what = said("what").unwrap_or("(unrecorded)");
+    let mut rows = vec![
+        Row::plain("Target", name.to_owned()),
+        Row::plain("Category", format!("step of the command \u{2014} {what}")),
+        Row::plain("Started", started),
+        Row::plain("Wall time", fmt_dur(dur)),
+    ];
+    for (fact, key) in [
+        ("other_command", "Other command ID"),
+        ("command_name", "Other command"),
+        ("installer", "Installer"),
+        ("artifact", "Sent"),
+        ("path", "File"),
+        ("target", "Test target"),
+    ] {
+        if let Some(value) = said(fact) {
+            rows.push(Row::plain(key, value.to_owned()));
+        }
+    }
+    if step.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        rows.push(Row::plain(
+            "Ended",
+            "cancelled before it finished".to_owned(),
+        ));
+    }
+    rows
 }
 
 /// The popup's row list, top to bottom.
@@ -1917,11 +2589,24 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     let name = rec.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let ts = rec.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
     let dur = rec.get("dur").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Some(step) = a.get("step") {
+        let started = format!(
+            "+{} from selected run origin",
+            fmt_dur(ts.saturating_sub(ctx.t0))
+        );
+        return step_rows(name, started, dur, step);
+    }
     let exit = int_of(a, "exit");
     let sig = int_of(a, "sig");
     let failed = exit != 0 || sig != 0;
     let src = str_of(a, "src").to_owned();
+    // What only the row of a test has. The log has the command of a test in the report of
+    // its process, and nowhere else: a test with no report, or with the report of a remote
+    // command, has none.
+    let test = a.get("test");
+    let served_by_a_cache = a.get("cache").is_some_and(Value::is_object);
     let action_txt = match command_argv(rec) {
+        Some(argv) if argv.is_empty() && test.is_some() => "(not recorded)".to_owned(),
         Some(argv) if argv.is_empty() => "(recorded command argument list is empty)".to_owned(),
         Some(argv) => crate::analyses::shlex_join(&argv),
         None => "(command arguments not recorded in this trace row)".to_owned(),
@@ -1937,15 +2622,30 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
         ));
     }
     if let Some(rule) = a.get("env_rule").and_then(|v| v.as_str()) {
-        rows.push(Row::plain("Environment", environment_rule_text(rule)));
+        let what = if test.is_some() {
+            "the test"
+        } else {
+            "the action"
+        };
+        rows.push(Row::plain("Environment", environment_rule_text(rule, what)));
     }
+    // a test whose result a cache served did not run
+    let served = if served_by_a_cache {
+        ", served by a cache"
+    } else {
+        ""
+    };
     rows.push(Row::plain(
         "Category",
-        format!(
-            "{} \u{2014} {}",
-            if src.is_empty() { "(unrecorded)" } else { &src },
-            crate::analyses::classify_type(&src, name)
-        ),
+        match a.pointer("/test/what").and_then(Value::as_str) {
+            Some("listing") => format!("test listing{served}"),
+            Some(_) => format!("test process{served}"),
+            None => format!(
+                "{} \u{2014} {}",
+                if src.is_empty() { "(unrecorded)" } else { &src },
+                crate::parse::kind_name(&src, name)
+            ),
+        },
     ));
     rows.push(Row::plain(
         "Started",
@@ -1956,7 +2656,13 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     ));
     rows.push(Row::plain("Wall time", fmt_dur(dur)));
     if let Some(k) = a.get("kind").and_then(|v| v.as_str()) {
-        rows.push(Row::plain("Executor", k.to_owned()));
+        // `kind_0` is the converter's name for no kind: a test whose process has no report
+        let executor = if test.is_some() && k == "kind_0" {
+            "(not recorded)"
+        } else {
+            k
+        };
+        rows.push(Row::plain("Executor", executor.to_owned()));
     }
     if failed {
         rows.push(Row {
@@ -1966,6 +2672,16 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             } else {
                 format!("signal {sig}")
             },
+            failed: true,
+        });
+    } else if let Some(cases) = failed_cases(a) {
+        rows.push(Row {
+            key: "Result",
+            value: format!(
+                "FAILED: {} test case{} failed (the process itself exited with 0)",
+                fmt_n(cases as f64),
+                if cases == 1 { "" } else { "s" }
+            ),
             failed: true,
         });
     }
@@ -2009,6 +2725,12 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             insert_after(&mut rows, "Action", Row::plain("Why run", why.to_owned()));
         }
     }
+    let mut after = "Action";
+    for row in test_rows(a, dur).into_iter().chain(memory_hold_row(a)) {
+        let key = row.key;
+        insert_after(&mut rows, after, row);
+        after = key;
+    }
     // inserted immediately before Digest, in call order
     if let Some(ca) = a.get("cache") {
         let mut v = "HIT — reused cached outputs".to_owned();
@@ -2047,7 +2769,7 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             Row::plain(
                 "Resources",
                 format!(
-                    "{}peak RSS {} MiB",
+                    "{}peak memory {} MiB",
                     if a.get("cache").is_some() {
                         "historical reused result: "
                     } else {
@@ -2209,6 +2931,229 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     rows
 }
 
+/// The most decisions about one command that its `Memory hold` row says one by one. The
+/// record has them all.
+const MEMORY_HOLD_LINES: usize = 100;
+
+/// What buck2's memory-pressure scheduler did to the command of a record, from its
+/// `args.guard`: one line for each decision, in order. Times are from the record's start.
+fn memory_hold_row(a: &Value) -> Option<Row> {
+    let guard = a.get("guard")?;
+    // a later version may mean other things by the same keys
+    if guard.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let events = guard.get("events")?.as_array()?;
+    let us = |of: &Value, key: &str| of.get(key).and_then(Value::as_i64);
+    // a test's command is a process; an action's is called a command
+    let it = if a.get("test").is_some() {
+        "this process"
+    } else {
+        "this command"
+    };
+    // what the scheduler read as it stopped the command
+    let read = |event: &Value| {
+        let bytes = |key: &str| event.get(key)?.as_f64().filter(|bytes| *bytes > 0.0);
+        let mut parts = Vec::new();
+        if let Some(own) = bytes("memory") {
+            parts.push(format!("{it} had {}", fmt_bytes_f(own)));
+        }
+        if let Some(all) = bytes("all_memory") {
+            parts.push(format!(
+                "buck2 and everything it ran had {}",
+                fmt_bytes_f(all)
+            ));
+        }
+        if let Some(pressure) = us(event, "pressure") {
+            parts.push(format!("memory pressure {pressure}%"));
+        }
+        let mut said = Vec::from_iter((!parts.is_empty()).then(|| parts.join(", ")));
+        if let Some((running, held)) = us(event, "running").zip(us(event, "suspended")) {
+            let were = if running == 1 {
+                "command was"
+            } else {
+                "commands were"
+            };
+            said.push(format!(
+                "{} {were} running and {} held",
+                fmt_n(running as f64),
+                fmt_n(held as f64)
+            ));
+        }
+        match said.join("; ") {
+            said if said.is_empty() => said,
+            said => format!(": {said}"),
+        }
+    };
+    // how long each hold lasted, by when it ends: of two that end at one time, the first
+    let holds = guard.get("holds").and_then(Value::as_array);
+    let mut lasted: FxHashMap<i64, i64> = FxHashMap::default();
+    for hold in holds.into_iter().flatten() {
+        let ended = hold
+            .get(1)
+            .and_then(Value::as_i64)
+            .zip(hold.get(2).and_then(Value::as_i64));
+        if let Some((start, length)) = ended
+            && let Some(end) = start.checked_add(length)
+        {
+            lasted.entry(end).or_insert(length);
+        }
+    }
+    let mut lines = Vec::new();
+    for event in events.iter().take(MEMORY_HOLD_LINES) {
+        let (Some(kind), Some(at)) = (
+            event.get("kind").and_then(Value::as_str),
+            us(event, "offset_us"),
+        ) else {
+            continue;
+        };
+        let paired = event.get("unpaired").and_then(Value::as_bool) != Some(true);
+        let when = format!("+{}", about_secs(at));
+        let held = about_secs(lasted.get(&at).copied().unwrap_or(0));
+        lines.push(match (kind, paired) {
+            ("wake_delayed_start", true) => {
+                format!("held for {held} before it started (until {when})")
+            }
+            ("suspend_kill" | "suspend_freeze", _) => {
+                // A command takes time to stop: its run goes on past the kill. So the row
+                // says how long the run had lasted at the kill, and when it ended.
+                let run = us(event, "run_offset_us").zip(us(event, "ran_us"));
+                let stopped = match (kind, run) {
+                    ("suspend_kill", Some((start, ran))) if start <= at => format!(
+                        "stopped at {when}, {} into its run (which ended at +{})",
+                        about_secs(at - start),
+                        about_secs(start.saturating_add(ran))
+                    ),
+                    ("suspend_kill", Some((start, ran))) => format!(
+                        "stopped at {when}, before it ran (a run that it still started at \
+                         +{} ended at +{})",
+                        about_secs(start),
+                        about_secs(start.saturating_add(ran))
+                    ),
+                    ("suspend_kill", None) => format!("stopped at {when}"),
+                    _ => format!("frozen at {when}"),
+                };
+                let unpaired = match (kind, paired) {
+                    (_, true) => "",
+                    ("suspend_kill", false) => "; no start again is recorded",
+                    _ => "; no end of the freeze is recorded",
+                };
+                format!("{stopped}{}{unpaired}", read(event))
+            }
+            ("wake_retry", true) => format!("started again {held} later (at {when})"),
+            ("wake_unfreeze", true) => format!("ran on {held} later (at {when})"),
+            ("wake_retry", false) => {
+                format!("started again at {when}; no stop is recorded before it")
+            }
+            ("wake_unfreeze", false) => {
+                format!("ran on at {when}; no freeze is recorded before it")
+            }
+            ("wake_delayed_start", false) => {
+                format!("let go to start at {when}, while it was stopped or frozen: not counted as a hold")
+            }
+            _ => continue,
+        });
+    }
+    if events.len() > MEMORY_HOLD_LINES {
+        lines.push(format!(
+            "\u{2026} and {} more",
+            fmt_n((events.len() - MEMORY_HOLD_LINES) as f64)
+        ));
+    }
+    (!lines.is_empty()).then(|| Row::plain("Memory hold", lines.join("\n")))
+}
+
+/// The most test cases of a test process that its rows name one by one. The record has
+/// them all.
+const TEST_CASE_LINES: usize = 100;
+
+/// The rows that only the record of a test has, from its `args.test`: which target the test
+/// is of, the test cases that the process ran with how each ended and how long it took by
+/// the test framework's own report, what those durations add up to beside the process's
+/// time, and how many instructions the process ran. `dur` is how long the test's bar is.
+fn test_rows(a: &Value, dur: i64) -> Vec<Row> {
+    let Some(test) = a.get("test") else {
+        return Vec::new();
+    };
+    let mut rows = vec![Row::plain("Test target", str_of(test, "suite").to_owned())];
+    if let Some(results) = test.get("results").and_then(Value::as_array) {
+        let cases = int_of(test, "cases");
+        let counts = test_counts_text(test.get("statuses").unwrap_or(&Value::Null), cases);
+        let mut lines = vec![format!(
+            "{} test case{}{}",
+            fmt_n(cases as f64),
+            if cases == 1 { "" } else { "s" },
+            if counts.is_empty() {
+                String::new()
+            } else {
+                format!(": {counts}")
+            }
+        )];
+        // each case as [name, status, its own duration]: those that failed first
+        let failed = |case: &&Value| {
+            matches!(
+                case.get(1).and_then(Value::as_str),
+                Some("fail" | "fatal" | "timeout")
+            )
+        };
+        let in_order = results
+            .iter()
+            .filter(failed)
+            .chain(results.iter().filter(|case| !failed(case)));
+        for case in in_order.take(TEST_CASE_LINES) {
+            lines.push(format!(
+                "{:<10} {:>9}  {}",
+                case.get(1)
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "no result".to_owned(), test_status_words),
+                case.get(2)
+                    .and_then(Value::as_i64)
+                    .map_or_else(|| "\u{2014}".to_owned(), fmt_case_dur),
+                case.get(0).and_then(Value::as_str).unwrap_or("?"),
+            ));
+        }
+        let unnamed = usize::try_from(cases)
+            .unwrap_or(0)
+            .saturating_sub(results.len().min(TEST_CASE_LINES));
+        if unnamed != 0 {
+            lines.push(format!("\u{2026} and {} more", fmt_n(unnamed as f64),));
+        }
+        rows.push(Row::plain("Test cases", lines.join("\n")));
+    }
+    if let Some(case_us) = test.get("case_us").and_then(Value::as_i64) {
+        let served_by_a_cache = a.get("cache").is_some_and(Value::is_object);
+        let process = match a.get("exec_us").and_then(Value::as_i64) {
+            _ if served_by_a_cache => "a cache served the result, and no process ran".to_owned(),
+            Some(exec_us) => format!("the process ran for {}", fmt_dur(exec_us)),
+            None => format!(
+                "the process took {} from its start to its end",
+                fmt_dur(dur)
+            ),
+        };
+        rows.push(Row::plain(
+            "Test time",
+            format!(
+                "the test cases took {} as the test framework reports them; {process}",
+                fmt_case_dur(case_us)
+            ),
+        ));
+    }
+    let instructions: Vec<String> = [
+        ("instructions_user", "in user space"),
+        ("instructions_kernel", "in the kernel"),
+    ]
+    .into_iter()
+    .filter_map(|(key, place)| {
+        let n = test.get(key)?.as_u64()?;
+        Some(format!("{} {place}", fmt_n(n as f64)))
+    })
+    .collect();
+    if !instructions.is_empty() {
+        rows.push(Row::plain("CPU instructions", instructions.join("; ")));
+    }
+    rows
+}
+
 /// This is Buck's client cache-upload outcome, not remote-worker caching
 /// policy, a cache-lookup result, or evidence that the next build must miss.
 /// Keep unknown producer values visible; false legacy booleans are not reasons.
@@ -2326,6 +3271,9 @@ pub fn covered_arg_keys() -> &'static [&'static str] {
         "slot",
         "activity",
         "span_id",
+        "test",
+        "guard",
+        "step",
     ]
 }
 
@@ -2378,8 +3326,16 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
     let ts = rec.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
     let dur = rec.get("dur").and_then(|v| v.as_i64()).unwrap_or(0);
     let src = str_of(a, "src");
+    // A test is none of the command's actions: it is called what it is, and it has no
+    // rank among them.
+    let test = a.pointer("/test/what").and_then(Value::as_str);
     let mut parts: Vec<String> = vec![
-        "You are analyzing one action from a buck2 build trace.".to_owned(),
+        match test {
+            Some("listing") => "You are analyzing one test listing of a buck2 test command.",
+            Some(_) => "You are analyzing one test process of a buck2 test command.",
+            None => "You are analyzing one action from a buck2 build trace.",
+        }
+        .to_owned(),
         format!("Question: {question}"),
         String::new(),
         "Action data:".to_owned(),
@@ -2387,19 +3343,22 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
         format!("  full label:  {}", str_of(a, "target")),
         format!(
             "  build type:  {} (heuristic)",
-            crate::analyses::classify_type(src, name)
+            crate::parse::kind_name(src, name)
         ),
         format!(
             "  category:    {}",
             if src.is_empty() { "(unrecorded)" } else { src }
         ),
         format!("  executor:    {}", str_of(a, "kind")),
-        format!(
-            "  wall time:   {} (rank {} of {} actions by duration)",
-            fmt_dur(dur),
-            ctx.rank,
-            ctx.n_events
-        ),
+        match test {
+            Some(_) => format!("  wall time:   {}", fmt_dur(dur)),
+            None => format!(
+                "  wall time:   {} (rank {} of {} actions by duration)",
+                fmt_dur(dur),
+                ctx.rank,
+                ctx.n_events
+            ),
+        },
         format!(
             "  started:     +{} from selected run origin",
             fmt_dur(ts.saturating_sub(ctx.t0))
@@ -2414,7 +3373,8 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
         let mut ps: Vec<String> = Vec::new();
         for (i, us) in st.iter().enumerate() {
             if *us != 0 {
-                ps.push(format!("{} {}", STAGE_LABEL[i], fmt_dur(*us)));
+                let label = stage_label(i, Prepared::for_action(fetched_locally(a)));
+                ps.push(format!("{label} {}", fmt_dur(*us)));
             }
         }
         if !ps.is_empty() {
@@ -2513,6 +3473,48 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_test_process_that_exited_with_0_says_how_many_of_its_test_cases_failed() {
+        use serde_json::json;
+        let row = |failed: bool, statuses: Value| {
+            let mut args = json!({
+                "exit": 0, "sig": 0,
+                "test": {"what": "run", "suite": "cell//demo:t", "cases": 4, "statuses": statuses},
+            });
+            if failed {
+                args["failed"] = json!(true);
+            }
+            json!({"name": "t (test: 4 cases)", "ts": 0, "dur": 10, "args": args})
+        };
+        let result = |row: &Value| {
+            let rows = popup_rows(row, &PopupCtx::default());
+            let result = rows.into_iter().find(|row| row.key == "Result");
+            result.map(|row| (row.value, row.failed))
+        };
+        let said = |cases: &str| {
+            let said = format!("FAILED: {cases} failed (the process itself exited with 0)");
+            Some((said, true))
+        };
+        // each way of failing counts, and no other way of ending
+        let ended = json!({"fail": 1, "fatal": 1, "timeout": 1, "skip": 5, "pass": 2});
+        assert_eq!(result(&row(true, ended)), said("3 test cases"));
+        assert_eq!(
+            failed_cases(&row(true, json!({"fatal": 2}))["args"]),
+            Some(2)
+        );
+        assert_eq!(
+            result(&row(true, json!({"timeout": 1}))),
+            said("1 test case")
+        );
+        // a process that is failed with no failed test case: its command failed, and the
+        // row says nothing of test cases
+        assert_eq!(result(&row(true, json!({"pass": 4}))), None);
+        // one that has not failed, and a row that is of no test
+        assert_eq!(result(&row(false, json!({"fail": 1}))), None);
+        let action = json!({"name": "a", "ts": 0, "dur": 1, "args": {"failed": true}});
+        assert_eq!(failed_cases(&action["args"]), None);
+    }
 
     #[test]
     fn popup_names_measured_preparation_attempts_and_local_environment() {
@@ -2970,40 +3972,576 @@ mod tests {
     }
 
     #[test]
-    fn exec_index_pins_to_execute_stage() {
+    fn where_a_step_ran_is_read_from_its_records_kind() {
+        let ran = |args: Value| Ran::of(&args);
+        for kind in ["remote", "remote_worker", "remote_deduplicated"] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::Remote, "{kind}");
+        }
+        for kind in ["local", "local_worker"] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::Local, "{kind}");
+        }
+        for kind in [
+            "action_cache",
+            "local_action_cache",
+            "local_dep_file",
+            "remote_dep_file_cache",
+            "remote_served_from_cache",
+        ] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::CacheHit, "{kind}");
+        }
+        for kind in ["simple", "deferred", "deferred_dep"] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::ByBuck2, "{kind}");
+        }
         assert_eq!(
-            STAGE_ORDER[STAGE_EXEC_IDX], "execute_us",
-            "STAGE_EXEC_IDX must track execute_us when stages are \
-             inserted or reordered"
+            ran(json!({"kind": "remote", "cache": {"hit": true}})),
+            Ran::CacheHit,
+            "a record with a cache object is a cache hit's, whatever its kind"
+        );
+        for kind in ["remote", "remote_worker", "remote_deduplicated"] {
+            assert_eq!(
+                ran(json!({"kind": kind, "execution_metadata": "reused"})),
+                Ran::CacheHit,
+                "a remote execution that the service answered from its cache ran nothing: {kind}"
+            );
+        }
+        assert_eq!(ran(json!({"kind": "kind_14"})), Ran::Unknown);
+        assert_eq!(ran(json!({})), Ran::Unknown);
+    }
+
+    /// Adds a step to `path` under `index`: its record, and the time it spent in each of the
+    /// given stages.
+    fn add_step(path: &mut PathEvidence, index: usize, args: Value, spent: &[(usize, i64)]) {
+        let mut stages = [0; STAGE_N];
+        for (si, us) in spent {
+            stages[*si] = *us;
+        }
+        path.add(index, &StepEvidence::of(&args), Some(&stages));
+    }
+
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+
+    /// Two steps on workers, two on the build machine and a cache hit. The third step spends
+    /// the longest in input preparation.
+    fn mixed_path() -> PathEvidence {
+        let fetch = STAGE_FETCH_IDX;
+        let mut path = PathEvidence::default();
+        let remote = |inputs: f64, downloaded: f64| json!({"kind": "remote", "bytes_in": inputs, "re": {"worker_bytes_in": downloaded}});
+        let local = |inputs: f64| json!({"kind": "local", "bytes_in": inputs});
+        add_step(
+            &mut path,
+            0,
+            remote(4.0 * GIB, 30.0 * MIB),
+            &[(fetch, 30_000_000)],
+        );
+        add_step(
+            &mut path,
+            1,
+            remote(5.0 * GIB, 20.0 * MIB),
+            &[(fetch, 15_000_000)],
+        );
+        add_step(&mut path, 2, local(10.0 * GIB), &[(fetch, 35_000_000)]);
+        add_step(&mut path, 3, local(8.0 * GIB), &[(fetch, 8_000_000)]);
+        add_step(
+            &mut path,
+            4,
+            json!({"kind": "action_cache", "bytes_in": GIB}),
+            &[(STAGE_LOOKUP_IDX, 1_000_000)],
+        );
+        path
+    }
+
+    fn step_name(step: usize) -> String {
+        ["first", "second", "the link", "fourth", "fifth"][step].to_owned()
+    }
+
+    #[test]
+    fn a_stages_box_divides_its_time_by_where_the_steps_ran() {
+        let path = mixed_path();
+        let said = path.stage_box(
+            STAGE_FETCH_IDX,
+            88_000_000,
+            "28%",
+            Some("my-laptop"),
+            &step_name,
+        );
+        assert_eq!(said.title, "Input preparation: 88 s (28% of this bar)");
+        assert_eq!(
+            said.says,
+            "Getting each step's input files in place before it runs."
         );
         assert_eq!(
-            STAGE_ORDER[STAGE_FETCH_IDX], "materialize_us",
-            "STAGE_FETCH_IDX must track materialize_us when stages are \
-             inserted or reordered"
+            said.headings,
+            [
+                "Where the step ran",
+                "Time",
+                "Steps",
+                "Inputs",
+                "Downloaded"
+            ]
         );
         assert_eq!(
-            STAGE_ORDER[STAGE_SLOT_IDX], "exec_slot_wait_us",
-            "STAGE_SLOT_IDX must track the synthetic exec_slot_wait_us slot"
+            said.lines,
+            [
+                ["On RE workers", "45 s", "2", "9.0 GiB", "50.0 MiB"],
+                ["On my-laptop", "43 s", "2", "18.0 GiB", "not recorded"],
+            ]
         );
         assert_eq!(
-            STAGE_ORDER[STAGE_IU_IDX], "input_upload_us",
-            "STAGE_IU_IDX must track input_upload_us when stages are \
-             inserted or reordered"
+            said.longest.as_deref(),
+            Some("Longest: the link, 35 s on my-laptop")
         );
         assert_eq!(
-            STAGE_ORDER[STAGE_LOOKUP_IDX], "cache_query_us",
-            "STAGE_LOOKUP_IDX must track cache_query_us when stages are \
-             inserted or reordered"
+            said.mind,
+            [
+                "Input sizes include files that were already in place, so size divided by time \
+              is not network speed."
+            ]
+        );
+
+        // A trace that does not name its machine.
+        let unnamed = path.stage_box(STAGE_FETCH_IDX, 88_000_000, "28%", None, &step_name);
+        assert_eq!(unnamed.lines[1][0], "On the build machine");
+        assert_eq!(
+            unnamed.longest.as_deref(),
+            Some("Longest: the link, 35 s on the build machine")
+        );
+    }
+
+    /// A step is on a stage's line only when it spent time in the stage, and its numbers are
+    /// counted there only.
+    #[test]
+    fn a_step_counts_in_a_stage_only_where_it_spent_time_in_it() {
+        let path = mixed_path();
+        let lookup = path.stage_box(STAGE_LOOKUP_IDX, 1_000_000, "<1%", None, &step_name);
+        assert_eq!(lookup.title, "Cache lookup: 1.0 s (<1% of this bar)");
+        assert_eq!(lookup.headings, ["Where the step ran", "Time", "Steps"]);
+        assert_eq!(lookup.lines, [["Nowhere: a cache hit", "1.0 s", "1"]]);
+        assert_eq!(lookup.longest, None, "one step is not the longest of any");
+
+        // No step of the path spent time in this stage: there is nothing to divide.
+        let queue = path.stage_box(STAGE_SLOT_IDX, 0, "0%", None, &step_name);
+        assert!(queue.headings.is_empty() && queue.lines.is_empty());
+        assert_eq!(queue.longest, None);
+
+        // A cache hit's record gives the size of its inputs, but nothing ran that needed them:
+        // the size is left out, which is not "not recorded". The time is one that a worker
+        // reported, as the record does not say that the build machine timed it.
+        let mut hit = PathEvidence::default();
+        add_step(
+            &mut hit,
+            0,
+            json!({"kind": "action_cache", "bytes_in": GIB}),
+            &[(STAGE_FETCH_IDX, 2_000_000)],
+        );
+        let said = hit.stage_box(STAGE_FETCH_IDX, 2_000_000, "100%", None, &step_name);
+        assert_eq!(said.lines, [["On RE workers", "2.0 s", "1", "\u{2014}"]]);
+
+        // Beside a step that ran, the size is of that step alone, and says so.
+        add_step(
+            &mut hit,
+            1,
+            json!({"kind": "remote", "bytes_in": 3.0 * GIB}),
+            &[(STAGE_FETCH_IDX, 1_000_000)],
+        );
+        let said = hit.stage_box(STAGE_FETCH_IDX, 3_000_000, "100%", None, &step_name);
+        assert_eq!(
+            said.lines,
+            [["On RE workers", "3.0 s", "2", "3.0 GiB (1 of 2 steps)"]]
+        );
+    }
+
+    /// The build machine's own timing of a stage is of work done there. Its time is on the
+    /// build machine's line whatever the step's kind says: a cache hit can follow a real
+    /// attempt on the build machine.
+    #[test]
+    fn time_that_the_build_machine_timed_itself_is_on_its_line() {
+        let exec = STAGE_EXEC_IDX;
+        let mut path = PathEvidence::default();
+        // A cache hit after an attempt on the build machine that ran for 12 s.
+        add_step(
+            &mut path,
+            0,
+            json!({
+                "kind": "action_cache", "cache": {}, "execution_metadata": "reused",
+                "stages": {"execute_us": 12_000_000, "execute_source": "client_span"}
+            }),
+            &[(exec, 12_000_000), (STAGE_LOOKUP_IDX, 1_000_000)],
+        );
+        add_step(&mut path, 1, json!({"kind": "local"}), &[(exec, 3_000_000)]);
+        let said = path.stage_box(exec, 15_000_000, "50%", Some("my-laptop"), &step_name);
+        assert_eq!(said.lines, [["On my-laptop", "15 s", "2", "not recorded"]]);
+        assert_eq!(
+            said.longest.as_deref(),
+            Some("Longest: first, 12 s on my-laptop")
+        );
+        // Its other stages are where a cache hit's are.
+        let lookup = path.stage_box(STAGE_LOOKUP_IDX, 1_000_000, "3%", None, &step_name);
+        assert_eq!(lookup.lines, [["Nowhere: a cache hit", "1.0 s", "1"]]);
+
+        // An execution time with no such source is where the step's kind puts it.
+        let mut hit = PathEvidence::default();
+        add_step(
+            &mut hit,
+            0,
+            json!({"kind": "action_cache"}),
+            &[(exec, 2_000_000)],
+        );
+        let said = hit.stage_box(exec, 2_000_000, "100%", None, &step_name);
+        assert_eq!(
+            said.lines,
+            [["Nowhere: a cache hit", "2.0 s", "1", "not recorded"]]
+        );
+    }
+
+    /// The name of the input-preparation piece and the lines of its box are of the same
+    /// places, also for a record whose kind and whose source of the time disagree.
+    #[test]
+    fn the_name_of_input_preparation_and_the_lines_of_its_box_agree() {
+        let fetch = STAGE_FETCH_IDX;
+        let timed_by_the_build_machine =
+            json!({"materialize_us": 6_000_000, "materialize_source": "client_span"});
+        let one = |args: Value| {
+            let mut path = PathEvidence::default();
+            add_step(&mut path, 0, args, &[(fetch, 6_000_000)]);
+            let said = path.stage_box(fetch, 6_000_000, "100%", Some("my-laptop"), &step_name);
+            let places: Vec<String> = said.lines.iter().map(|line| line[0].clone()).collect();
+            (path.prepared(), places)
+        };
+        let locally = (Prepared::Locally, vec!["On my-laptop".to_owned()]);
+        let on_workers = (Prepared::OnWorkers, vec!["On RE workers".to_owned()]);
+        // A cache hit after an attempt on the build machine that prepared its inputs.
+        assert_eq!(
+            one(json!({"kind": "action_cache", "cache": {}, "stages": timed_by_the_build_machine})),
+            locally
+        );
+        // A step that ran on a worker, with a time that the build machine timed.
+        assert_eq!(
+            one(json!({"kind": "remote", "stages": timed_by_the_build_machine})),
+            locally
+        );
+        // A hit in the build machine's own cache.
+        assert_eq!(
+            one(json!({"kind": "local_dep_file", "stages": {"materialize_us": 6_000_000}})),
+            locally
+        );
+        // A worker's own report.
+        assert_eq!(
+            one(json!({"kind": "remote", "stages": {"materialize_us": 6_000_000}})),
+            on_workers
+        );
+
+        // Both on one path: the box says how much was on workers and how much on the build
+        // machine, and the piece is named for neither.
+        let mut path = PathEvidence::default();
+        add_step(
+            &mut path,
+            0,
+            json!({"kind": "remote", "bytes_in": GIB}),
+            &[(fetch, 45_000_000)],
+        );
+        add_step(
+            &mut path,
+            1,
+            json!({"kind": "action_cache", "cache": {}, "bytes_in": GIB, "stages": timed_by_the_build_machine}),
+            &[(fetch, 6_000_000)],
+        );
+        add_step(
+            &mut path,
+            2,
+            json!({"kind": "local", "bytes_in": 2.0 * GIB}),
+            &[(fetch, 37_000_000)],
+        );
+        assert_eq!(path.prepared(), Prepared::Both);
+        let said = path.stage_box(fetch, 88_000_000, "28%", Some("my-laptop"), &step_name);
+        assert_eq!(
+            said.lines,
+            [
+                ["On RE workers", "45 s", "1", "1.0 GiB"],
+                // the cache hit's inputs are left out
+                ["On my-laptop", "43 s", "2", "2.0 GiB (1 of 2 steps)"],
+            ]
+        );
+    }
+
+    /// Only a command run on a remote worker reports its CPU time, and not every one does. A
+    /// number says how many of its line's steps it is from, where that is not all of them.
+    #[test]
+    fn a_number_that_only_some_steps_recorded_says_how_many() {
+        let exec = STAGE_EXEC_IDX;
+        let mut path = PathEvidence::default();
+        add_step(
+            &mut path,
+            0,
+            json!({"kind": "remote", "cpu_user_us": 17_000_000, "cpu_sys_us": 2_500_000}),
+            &[(exec, 20_000_000)],
+        );
+        add_step(
+            &mut path,
+            1,
+            json!({"kind": "remote"}),
+            &[(exec, 11_000_000)],
+        );
+        add_step(
+            &mut path,
+            2,
+            json!({"kind": "local"}),
+            &[(exec, 46_000_000)],
+        );
+        add_step(
+            &mut path,
+            3,
+            json!({"kind": "simple"}),
+            &[(exec, 1_000_000)],
+        );
+        add_step(&mut path, 4, json!({}), &[(exec, 2_000_000)]);
+        let said = path.stage_box(exec, 80_000_000, "24%", None, &step_name);
+        assert_eq!(said.title, "Execution: 80 s (24% of this bar)");
+        assert_eq!(
+            said.headings,
+            [
+                "Where the step ran",
+                "Time",
+                "Steps",
+                "CPU",
+                "User",
+                "System"
+            ]
+        );
+        let some = |amount: &str| format!("{amount} (1 of 2 steps)");
+        assert_eq!(
+            said.lines,
+            [
+                vec![
+                    "On RE workers".to_owned(),
+                    "31 s".to_owned(),
+                    "2".to_owned(),
+                    // the two modes added up, where a step recorded no total
+                    some("20 s"),
+                    some("17 s"),
+                    some("2.5 s"),
+                ],
+                ["On the build machine", "46 s", "1"]
+                    .into_iter()
+                    .chain(["not recorded"; 3])
+                    .map(str::to_owned)
+                    .collect(),
+                ["Nowhere: Buck2 did it itself", "1.0 s", "1"]
+                    .into_iter()
+                    .chain(["not recorded"; 3])
+                    .map(str::to_owned)
+                    .collect(),
+                ["Not recorded", "2.0 s", "1"]
+                    .into_iter()
+                    .chain(["not recorded"; 3])
+                    .map(str::to_owned)
+                    .collect(),
+            ]
         );
         assert_eq!(
-            STAGE_ORDER[STAGE_DAEMON_IDX], "daemon_us",
-            "STAGE_DAEMON_IDX must track daemon_us when stages are \
-             inserted or reordered"
+            said.longest.as_deref(),
+            Some("Longest: the link, 46 s on the build machine")
         );
-        assert_eq!(STAGE_ORDER[STAGE_HASH_IDX], "hashing_us");
-        assert_eq!(STAGE_ORDER[STAGE_CAS_ARTIFACT_IDX], "cas_artifact_us");
-        assert_eq!(STAGE_ORDER[STAGE_FINALIZE_IDX], "local_finalize_outputs_us");
-        assert_eq!(STAGE_ORDER[STAGE_LOCAL_CACHE_IDX], "local_cache_check_us");
+        assert!(
+            said.mind.is_empty(),
+            "execution has nothing to bear in mind"
+        );
+
+        // The first of a stage's numbers has its column even where no step recorded it. The
+        // others have one only where some step did.
+        let mut local = PathEvidence::default();
+        add_step(
+            &mut local,
+            0,
+            json!({"kind": "local"}),
+            &[(exec, 5_000_000)],
+        );
+        let said = local.stage_box(exec, 5_000_000, "100%", None, &step_name);
+        assert_eq!(
+            said.headings,
+            ["Where the step ran", "Time", "Steps", "CPU"]
+        );
+        assert_eq!(
+            said.lines,
+            [["On the build machine", "5.0 s", "1", "not recorded"]]
+        );
+
+        // A zero is not written to a record: a step that recorded one mode recorded the other
+        // too, as none.
+        let mut modes = PathEvidence::default();
+        add_step(
+            &mut modes,
+            0,
+            json!({"kind": "remote", "cpu_us": 3_000_000, "cpu_user_us": 3_000_000}),
+            &[(exec, 4_000_000)],
+        );
+        add_step(
+            &mut modes,
+            1,
+            json!({"kind": "remote", "cpu_us": 3_000_000, "cpu_sys_us": 3_000_000}),
+            &[(exec, 4_000_000)],
+        );
+        let said = modes.stage_box(exec, 8_000_000, "100%", None, &step_name);
+        assert_eq!(
+            said.lines,
+            [["On RE workers", "8.0 s", "2", "6.0 s", "3.0 s", "3.0 s"]]
+        );
+        assert_eq!(
+            said.longest.as_deref(),
+            Some("Longest: first, 4.0 s on an RE worker"),
+            "of two steps as long as each other, the one that came first"
+        );
+
+        // A record with the total alone says nothing of the modes, and a total of zero is a
+        // number that was recorded.
+        let mut totals = PathEvidence::default();
+        add_step(
+            &mut totals,
+            0,
+            json!({"kind": "remote", "cpu_us": 0}),
+            &[(exec, 4_000_000)],
+        );
+        let said = totals.stage_box(exec, 4_000_000, "100%", None, &step_name);
+        assert_eq!(
+            said.headings,
+            ["Where the step ran", "Time", "Steps", "CPU"]
+        );
+        assert_eq!(
+            said.lines,
+            [[
+                "On RE workers",
+                "4.0 s",
+                "1",
+                crate::humanize::dur(0.0).as_str()
+            ]]
+        );
+    }
+
+    #[test]
+    fn the_transfers_say_what_was_moved() {
+        let mut path = PathEvidence::default();
+        add_step(
+            &mut path,
+            0,
+            json!({
+                "kind": "remote", "bytes_out": 2.0 * MIB,
+                "re": {"iu_bytes_uploaded": MIB, "worker_bytes_out": 3.0 * MIB}
+            }),
+            &[(STAGE_IU_IDX, 2_000_000), (STAGE_UPLOAD_IDX, 3_000_000)],
+        );
+        let uploaded = path.stage_box(STAGE_IU_IDX, 2_000_000, "40%", None, &step_name);
+        assert_eq!(
+            uploaded.headings,
+            ["Where the step ran", "Time", "Steps", "Uploaded"]
+        );
+        assert_eq!(uploaded.lines, [["On RE workers", "2.0 s", "1", "1.0 MiB"]]);
+        let outputs = path.stage_box(STAGE_UPLOAD_IDX, 3_000_000, "60%", None, &step_name);
+        assert_eq!(
+            outputs.headings,
+            ["Where the step ran", "Time", "Steps", "Outputs", "Uploaded"]
+        );
+        assert_eq!(
+            outputs.lines,
+            [["On RE workers", "3.0 s", "1", "2.0 MiB", "3.0 MiB"]]
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_still_being_read_gives_no_sums() {
+        let mut path = mixed_path();
+        path.unread = 2;
+        let said = path.stage_box(STAGE_FETCH_IDX, 88_000_000, "28%", None, &step_name);
+        assert_eq!(said.title, "Input preparation: 88 s (28% of this bar)");
+        assert!(said.headings.is_empty() && said.lines.is_empty());
+        assert_eq!(said.longest, None);
+        assert_eq!(said.mind, ["Still reading 2 steps of the path."]);
+    }
+
+    #[test]
+    fn one_actions_box_has_one_line_and_no_longest_step() {
+        let said = action_stage_box(
+            STAGE_FETCH_IDX,
+            35_000_000,
+            "72%",
+            &json!({"kind": "local", "bytes_in": 4.0 * GIB}),
+            Some("my-laptop"),
+        );
+        assert_eq!(said.title, "Input preparation: 35 s (72% of this bar)");
+        assert_eq!(said.lines, [["On my-laptop", "35 s", "1", "4.0 GiB"]]);
+        assert_eq!(said.longest, None);
+    }
+
+    #[test]
+    fn a_box_reads_as_lines_of_text_too() {
+        let path = mixed_path();
+        let said = path.stage_box(STAGE_FETCH_IDX, 88_000_000, "28%", None, &step_name);
+        assert_eq!(
+            said.text().lines().collect::<Vec<_>>(),
+            [
+                "Input preparation: 88 s (28% of this bar)",
+                "Getting each step's input files in place before it runs.",
+                "",
+                "Where the step ran  Time  Steps  Inputs  Downloaded",
+                "On RE workers  45 s  2  9.0 GiB  50.0 MiB",
+                "On the build machine  43 s  2  18.0 GiB  not recorded",
+                "",
+                "Longest: the link, 35 s on the build machine",
+                "",
+                "Input sizes include files that were already in place, so size divided by time is \
+                 not network speed.",
+            ]
+        );
+        let plain = StageBox::of("Unaccounted", 1_500_000, "2%", "Time that is not covered.");
+        assert_eq!(
+            plain.text(),
+            "Unaccounted: 1.5 s (2% of this bar)\nTime that is not covered."
+        );
+    }
+
+    /// A box is for a reader who has not seen the glossary: its words are plain ones.
+    #[test]
+    fn every_box_is_in_plain_words() {
+        fn plain(text: &str) {
+            for short in ["CAS", "SDK", "TTL"] {
+                assert!(!text.contains(short), "{short} in: {text}");
+            }
+            // in any case: a sentence can begin with one
+            let lower = text.to_lowercase();
+            for word in ["materializ", "daemon", "span", "client", "counter"] {
+                assert!(!lower.contains(word), "{word} in: {text}");
+            }
+        }
+        let named = |name: &str, says: &str| {
+            assert!(
+                name.starts_with(|first: char| first.is_ascii_uppercase()),
+                "{name}"
+            );
+            assert!(says.ends_with('.'), "{says}");
+            plain(name);
+            plain(says);
+        };
+        for (si, stage) in STAGES.iter().enumerate() {
+            named(stage.plain, stage.says);
+            stage.mind.into_iter().for_each(plain);
+            for (heading, _) in stage_numbers(si) {
+                plain(heading);
+            }
+        }
+        // The pieces of a bar that are not stages.
+        for (name, says) in [
+            BOX_UNACCOUNTED,
+            BOX_NOT_MEASURED,
+            BOX_SIMULATED,
+            BOX_REMAINDER,
+        ] {
+            named(name, says);
+        }
+        // The lines of a box's table, and what is said of the longest step.
+        plain(WHERE);
+        for place in Place::ALL {
+            plain(&place.line(None));
+            plain(&place.of_one_step(None));
+        }
     }
 
     /// `docs/stages.md` is the taxonomy's prose definition, and a reader
@@ -3042,7 +4580,7 @@ mod tests {
         for (i, (n, key, label)) in rows.iter().enumerate() {
             assert_eq!(*n, i, "docs/stages.md band rows must be in display order");
             assert_eq!(*key, STAGE_ORDER[i], "docs/stages.md band {i} key");
-            assert_eq!(*label, STAGE_LABEL[i], "docs/stages.md band {i} label");
+            assert_eq!(*label, STAGES[i].label, "docs/stages.md band {i} label");
         }
     }
 
@@ -3163,21 +4701,16 @@ mod tests {
 
     #[test]
     fn every_stage_has_a_composed_hover() {
-        for si in 0..STAGE_N {
-            assert!(
-                !STAGE_LABEL[si].is_empty() && !STAGE_HELP[si].is_empty(),
-                "{si}"
-            );
+        for (si, stage) in STAGES.iter().enumerate() {
+            assert!(!stage.label.is_empty() && !stage.help.is_empty(), "{si}");
             let h = stage_hover(si, false);
-            let prov = STAGE_PROV[si].text();
+            let prov = stage.prov.text();
             assert!(h.starts_with(prov), "provenance leads the hover: {h}");
-            let def = h
-                .find(STAGE_HELP[si])
-                .unwrap_or_else(|| panic!("{si}: {h}"));
+            let def = h.find(stage.help).unwrap_or_else(|| panic!("{si}: {h}"));
             assert!(def > prov.len(), "the definition follows it: {h}");
-            match STAGE_CAVEAT[si] {
+            match stage.caveat {
                 Some(c) => assert!(h.ends_with(c), "the caveat trails both: {h}"),
-                None => assert!(h.ends_with(STAGE_HELP[si]), "{h}"),
+                None => assert!(h.ends_with(stage.help), "{h}"),
             }
         }
         // the one entry that depends on where the action ran
@@ -3188,7 +4721,7 @@ mod tests {
         assert_eq!(stage_prov(STAGE_FETCH_IDX, false), StageProv::Worker);
         assert_eq!(stage_prov(STAGE_EXEC_IDX, true), StageProv::Client);
         for si in (0..STAGE_N).filter(|si| *si != STAGE_FETCH_IDX && *si != STAGE_EXEC_IDX) {
-            assert_eq!(stage_prov(si, true), STAGE_PROV[si], "{si}");
+            assert_eq!(stage_prov(si, true), STAGES[si].prov, "{si}");
         }
     }
 
@@ -3221,7 +4754,7 @@ mod tests {
         let lines = stage_lines(&a, 5_000_000, None, None).unwrap();
         assert_eq!(
             stages_prov_line(&lines, true),
-            "(worker input prep: measured by this machine's materializer; \
+            "(local input prep: measured by this machine's materializer; \
              execution: client-side span)"
         );
     }
@@ -3306,6 +4839,177 @@ mod tests {
             "{:?}",
             fetch.hover
         );
+    }
+
+    #[test]
+    fn input_preparation_is_named_by_where_it_was_done() {
+        for (prepared, chip, label) in [
+            (
+                Prepared::OnWorkers,
+                "worker input prep",
+                "worker input preparation (CAS)",
+            ),
+            (
+                Prepared::Locally,
+                "local input prep",
+                "local input preparation (CAS)",
+            ),
+            (Prepared::Both, "input prep", "input preparation (CAS)"),
+        ] {
+            assert_eq!(stage_chip(STAGE_FETCH_IDX, prepared), chip);
+            assert_eq!(stage_label(STAGE_FETCH_IDX, prepared), label);
+            // no other stage is named by it
+            for si in (0..STAGE_N).filter(|si| *si != STAGE_FETCH_IDX) {
+                assert_eq!(stage_chip(si, prepared), STAGES[si].chip);
+                assert_eq!(stage_label(si, prepared), STAGES[si].label);
+            }
+        }
+        assert_eq!(Prepared::for_action(true), Prepared::Locally);
+        assert_eq!(Prepared::for_action(false), Prepared::OnWorkers);
+    }
+
+    #[test]
+    fn inputs_are_prepared_on_the_build_machine_for_what_runs_there() {
+        assert!(fetched_locally(&json!({"kind": "local"})));
+        assert!(fetched_locally(&json!({"kind": "local_worker"})));
+        // The command's result came from a worker, and the time is of an attempt on the build
+        // machine: no worker reported one.
+        assert!(fetched_locally(&json!({
+            "kind": "remote",
+            "stages": {"materialize_us": 5, "materialize_source": "client_span"}
+        })));
+        assert!(!fetched_locally(
+            &json!({"kind": "remote", "stages": {"materialize_us": 5}})
+        ));
+        assert!(!fetched_locally(&json!({"kind": "action_cache"})));
+        assert!(!fetched_locally(&json!({})));
+    }
+
+    #[test]
+    fn a_time_the_build_machine_measured_is_not_called_a_workers() {
+        // A worker gave the result, yet none prepared inputs for it in this build: the attempt
+        // on the build machine did, and the client timed it.
+        let a = json!({
+            "kind": "remote",
+            "stages": {
+                "materialize_us": 6_000_000, "materialize_source": "client_span",
+                "upload_us": 5_000_000
+            },
+        });
+        let lines = stage_lines(&a, 10_000_000, None, None).unwrap();
+        let line = |si: usize| lines.iter().find(|l| l.stage == Some(si)).unwrap();
+        let fetch = line(STAGE_FETCH_IDX);
+        assert!(
+            fetch.text.starts_with("local input preparation (CAS) "),
+            "{}",
+            fetch.text
+        );
+        let hover = fetch.hover.as_deref().unwrap();
+        assert!(
+            hover.contains("local input preparation (CAS): making the action's inputs present"),
+            "{hover}"
+        );
+        // A line that names the stage as the one it overlaps names it the same way.
+        let upload = line(STAGE_UPLOAD_IDX);
+        assert!(
+            upload
+                .text
+                .ends_with("(with local input prep, counters exceed wall)"),
+            "{}",
+            upload.text
+        );
+        assert_eq!(
+            stages_prov_line(&lines, false),
+            "(local input prep: client-side span; outputs upload: measured by the worker)"
+        );
+    }
+
+    #[test]
+    fn a_path_names_input_preparation_by_where_its_steps_had_it_done() {
+        let on_a_worker = StepEvidence::of(&json!({
+            "kind": "remote", "stages": {"materialize_us": 3_000_000}
+        }));
+        let on_the_machine = StepEvidence::of(&json!({
+            "kind": "local", "stages": {"materialize_us": 2_000_000}
+        }));
+        let cache_hit = StepEvidence::of(&json!({"kind": "action_cache"}));
+        assert!(!on_a_worker.fetched_locally);
+        assert!(on_the_machine.fetched_locally);
+        // The time each step spent preparing its inputs, as its stage counters give it.
+        let spent = |us: i64| {
+            let mut stages = [0; STAGE_N];
+            stages[STAGE_FETCH_IDX] = us;
+            stages
+        };
+
+        let mut path = PathEvidence::default();
+        path.add(0, &cache_hit, Some(&spent(0)));
+        // a step whose record has no stage counters has no such time either
+        path.add(1, &on_the_machine, None);
+        assert_eq!(
+            path.prepared(),
+            Prepared::OnWorkers,
+            "with no such time on the path, the stage keeps its own name"
+        );
+        path.add(2, &on_a_worker, Some(&spent(3_000_000)));
+        assert_eq!(path.prepared(), Prepared::OnWorkers);
+        path.add(3, &on_the_machine, Some(&spent(2_000_000)));
+        path.add(4, &on_the_machine, Some(&spent(2_000_000)));
+        assert_eq!(path.prepared(), Prepared::Both);
+
+        let mut local = PathEvidence::default();
+        local.add(0, &on_the_machine, Some(&spent(2_000_000)));
+        local.add(1, &cache_hit, Some(&spent(0)));
+        assert_eq!(local.prepared(), Prepared::Locally);
+
+        // Until every step is read, the name claims neither place.
+        local.unread = 1;
+        assert_eq!(local.prepared(), Prepared::Both);
+    }
+
+    #[test]
+    fn a_paths_hover_says_who_measured_its_input_preparation() {
+        let fetch = STAGE_FETCH_IDX;
+        let on_workers = path_stage_hover(fetch, Prepared::OnWorkers);
+        assert_eq!(on_workers, stage_hover(fetch, false));
+        assert!(
+            on_workers.starts_with(
+                "measured by the worker\n\nworker input preparation (CAS): preparing the \
+                 assigned worker's inputs"
+            ),
+            "{on_workers}"
+        );
+
+        let locally = path_stage_hover(fetch, Prepared::Locally);
+        assert!(
+            locally.starts_with(
+                "measured by this machine's materializer\n\nlocal input preparation (CAS): \
+                 making the action's inputs present on the build machine"
+            ),
+            "{locally}"
+        );
+        assert!(!locally.contains("worker"), "{locally}");
+
+        let both = path_stage_hover(fetch, Prepared::Both);
+        assert!(
+            both.starts_with(
+                "measured by the worker for the steps that ran on one, and measured by this \
+                 machine's materializer for the steps that ran on the build machine\n\ninput \
+                 preparation (CAS): making a step's inputs present where it runs."
+            ),
+            "{both}"
+        );
+        let caveat = STAGES[fetch].caveat.unwrap();
+        for hover in [&on_workers, &locally, &both] {
+            assert!(hover.ends_with(caveat), "{hover}");
+        }
+
+        // Where inputs were prepared changes what no other stage says.
+        for si in (0..STAGE_N).filter(|si| *si != fetch) {
+            for prepared in [Prepared::OnWorkers, Prepared::Locally, Prepared::Both] {
+                assert_eq!(path_stage_hover(si, prepared), stage_hover(si, false));
+            }
+        }
     }
 
     #[test]
@@ -3641,7 +5345,6 @@ mod tests {
                 .contains("measured by the worker")
         );
         assert!(stages_prov_line(&lines, false).contains("execution: client-side span"));
-        assert!(stage_table_text(&lines, false).contains("execution: client-side span"));
         assert_eq!(
             stage_hover_for_args(STAGE_EXEC_IDX, &current),
             execution.hover.as_deref().unwrap(),
@@ -3715,7 +5418,7 @@ mod tests {
         );
         let get = |k: &str| rows.iter().find(|r| r.key == k).map(|r| r.value.clone());
         assert_eq!(get("Target").unwrap(), "z (cxx_link)");
-        assert_eq!(get("Category").unwrap(), "cxx_link \u{2014} binary");
+        assert_eq!(get("Category").unwrap(), "cxx_link \u{2014} library");
         assert_eq!(get("Started").unwrap(), "+100us from selected run origin");
         assert_eq!(get("Wall time").unwrap(), "800us");
         assert!(get("Stages").unwrap().contains("lookup 100us"));
@@ -4213,13 +5916,6 @@ mod tests {
                 l.text
             );
         }
-        // the clipboard table is the whole list, so a screenshot of any
-        // layout can be replaced by text that lost nothing
-        let table = stage_table_text(&lines, false);
-        for l in &lines {
-            assert!(table.contains(l.text.as_str()), "{:?} missing", l.text);
-        }
-        assert!(table.contains("measured by"), "{table}");
     }
 
     #[test]
@@ -4237,64 +5933,11 @@ mod tests {
         assert_eq!(at("Why run"), at("Action") + 1);
     }
 
+    /// A chip stands for its stage where the label has no room, so it must name it: one
+    /// distinctive word of each. The labels are held to `docs/stages.md`.
     #[test]
-    fn every_stage_slot_is_pinned_across_all_parallel_arrays() {
-        // The full slot order, not just the named indices: a swap of
-        // two unpinned rows in any ONE parallel array silently mislabels
-        // a stage everywhere it is drawn.
-        assert_eq!(
-            STAGE_ORDER,
-            [
-                "cache_query_us",
-                "input_upload_us",
-                "exec_slot_wait_us",
-                "queue_us",
-                "materialize_us",
-                "hashing_us",
-                "execute_us",
-                "upload_us",
-                "result_wait_us",
-                "download_us",
-                "rtt_us",
-                "daemon_us",
-                "cache_hit_us",
-                "prepare_us",
-                "cas_artifact_us",
-                "local_finalize_outputs_us",
-                "local_cache_check_us",
-            ]
-        );
-        // Each parallel array's row must speak about the same stage as
-        // its STAGE_ORDER slot; pin one distinctive word per row.
-        let words = [
-            "lookup",
-            "upload",
-            "slot",
-            "queue",
-            "input preparation",
-            "hashing",
-            "execution",
-            "upload",
-            "result stage",
-            "download",
-            "trips",
-            "client-span residual",
-            "cache-hit result handling",
-            "request preparation",
-            "CAS artifact",
-            "local output finalization",
-            "local cache check",
-        ];
-        for (i, w) in words.iter().enumerate() {
-            assert!(
-                STAGE_LABEL[i].contains(w),
-                "STAGE_LABEL[{i}] ({:?}) does not describe {:?}",
-                STAGE_LABEL[i],
-                STAGE_ORDER[i]
-            );
-            assert!(!STAGE_HELP[i].is_empty(), "STAGE_HELP[{i}] empty");
-        }
-        let chip_words = [
+    fn every_chip_names_its_stage() {
+        let chip_words: [&str; STAGE_N] = [
             "lookup",
             "upload",
             "slot",
@@ -4312,19 +5955,17 @@ mod tests {
             "CAS artifact",
             "finalize outputs",
             "local cache",
+            "memory hold",
+            "discarded run",
         ];
         for (i, w) in chip_words.iter().enumerate() {
             assert!(
-                STAGE_CHIP[i].contains(w),
-                "STAGE_CHIP[{i}] ({:?}) does not describe {:?}",
-                STAGE_CHIP[i],
+                STAGES[i].chip.contains(w),
+                "the chip of stage {i} ({:?}) does not describe {:?}",
+                STAGES[i].chip,
                 STAGE_ORDER[i]
             );
         }
-        // New classifications append slots without shifting legacy indices.
-        assert_eq!(STAGE_ORDER[STAGE_DAEMON_IDX], "daemon_us");
-        assert_eq!(STAGE_ORDER[STAGE_CACHE_HIT_IDX], "cache_hit_us");
-        assert_eq!(STAGE_ORDER[STAGE_PREPARE_IDX], "prepare_us");
     }
 
     #[test]
@@ -4354,6 +5995,38 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_names_a_local_actions_input_preparation_as_local() {
+        let prompt = |kind: &str| {
+            let rec = json!({
+                "name": "y (link)", "ts": 100, "dur": 500,
+                "args": {"src": "ld", "kind": kind, "exit": 0, "sig": 0,
+                         "digest": "deadbeef:1", "stages": {"materialize_us": 50}}
+            });
+            analysis_prompt(
+                &rec,
+                PROMPT_PRESETS[0],
+                &PromptCtx {
+                    t0: 0,
+                    rank: 3,
+                    n_events: 10,
+                    summary: "SUM",
+                    platform: "linux",
+                },
+            )
+        };
+        let local = prompt("local");
+        assert!(
+            local.contains("stages:      local input preparation (CAS) 50us"),
+            "{local}"
+        );
+        let remote = prompt("remote");
+        assert!(
+            remote.contains("stages:      worker input preparation (CAS) 50us"),
+            "{remote}"
+        );
+    }
+
+    #[test]
     fn analysis_prompt_is_buck_flavored() {
         let rec = json!({
             "name": "y (rustc emit)", "ts": 100, "dur": 500,
@@ -4378,36 +6051,28 @@ mod tests {
         assert!(!p.contains("download-action"));
         assert!(p.contains("does not establish this execution's output"));
         assert!(!p.contains("makelevel"), "make-era fields must be gone");
-    }
 
-    fn extra(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn context_strip_reads_the_same_values_the_grid_would_show() {
-        let both = extra(&[
-            ("Among peers", "rank 3 of 10"),
-            ("Critical path", "on it (step 2)"),
-            ("Deps", "4"),
-        ]);
-        // strip order is CONTEXT_STRIP_KEYS, not the order on `d.extra`
-        assert_eq!(
-            context_strip(&both).unwrap(),
-            "on it (step 2) \u{2014} rank 3 of 10"
-        );
-
-        let one = extra(&[("Critical path", "off the critical path \u{2014} slack 2.0s")]);
-        assert_eq!(
-            context_strip(&one).unwrap(),
-            "off the critical path \u{2014} slack 2.0s"
-        );
-
-        assert_eq!(context_strip(&extra(&[("Deps", "4")])), None);
-        assert_eq!(context_strip(&[]), None);
+        // a test is not called an action, and is not ranked among the actions
+        for (what, called) in [("run", "test process"), ("listing", "test listing")] {
+            let mut test = rec.clone();
+            test["args"]["test"] = json!({"what": what, "suite": "cell//demo:y_test"});
+            let p = analysis_prompt(
+                &test,
+                PROMPT_PRESETS[0],
+                &PromptCtx {
+                    rank: 3,
+                    n_events: 10,
+                    ..Default::default()
+                },
+            );
+            let first = format!("You are analyzing one {called} of a buck2 test command.\n");
+            assert!(p.starts_with(&first), "{p}");
+            assert!(p.contains("\n  wall time:   500us\n"), "{p}");
+            assert!(
+                !p.contains("rank") && !p.contains("actions by duration"),
+                "{p}"
+            );
+        }
     }
 
     #[test]

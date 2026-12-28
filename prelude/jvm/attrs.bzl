@@ -6,7 +6,9 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load("@prelude//android:min_sdk_version.bzl", "get_min_sdk_version_constraint_value_name", "get_min_sdk_version_range")
+load("@prelude//cfg/exec_platform:marker.bzl", "get_exec_platform_marker")
 load("@prelude//decls:common.bzl", "AbiGenerationMode")
 
 def _test_env():
@@ -18,6 +20,18 @@ def _test_env():
             default = {},
             doc = """
     A map of environment names and values to set when running the test.
+""",
+        ),
+    }
+
+def _flatten_classpath():
+    return {
+        "flatten_classpath": attrs.bool(
+            default = False,
+            doc = """
+    Copy the test classpath into one directory before running the tests. A remote execution worker lays out an
+     action's inputs one directory at a time, so this makes input fetch much cheaper for tests with many jars. Leave it
+     off for tests that identify classpath entries by their path or file name.
 """,
         ),
     }
@@ -133,6 +147,12 @@ def _exported_provided_deps():
         ),
     }
 
+def is_exec_platform_attr() -> Attr:
+    """True in an execution platform's configuration. Meta's execution platforms
+    carry the transitioned constraint also when one is the target platform."""
+    marker = "ovr_config//platform/execution/constraints:execution-platform-transitioned" if is_full_meta_repo() else get_exec_platform_marker()
+    return attrs.default_only(attrs.bool(default = select({"DEFAULT": False, marker: True})))
+
 def _source_only_abi_deps():
     return {
         "source_only_abi_deps": attrs.list(
@@ -186,9 +206,9 @@ def _required_for_source_only_abi():
 def _incremental():
     return {
         "incremental": attrs.bool(
-            # `[kotlin] incremental_by_default = true` turns it on for every target that does not
-            # set it (Meta's macros set it per target; open-source builds have no such macro).
-            default = read_root_config("kotlin", "incremental_by_default", "false").lower() == "true",
+            # Meta's macros set `incremental` per target; open-source builds have no such macro,
+            # so default on outside Meta. `[kotlin] incremental_by_default` overrides either side.
+            default = read_root_config("kotlin", "incremental_by_default", "false" if is_full_meta_repo() else "true").lower() == "true",
             doc = """
                 Enables Kotlin incremental compilation.
             """,
@@ -347,6 +367,7 @@ def _friend_paths_attr():
 
 jvm_common = struct(
     test_env = _test_env,
+    flatten_classpath = _flatten_classpath,
     friend_paths_attr = _friend_paths_attr,
     resources_arg = _resources_arg,
     remove_classes_arg = _remove_classes_arg,

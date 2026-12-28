@@ -18,45 +18,53 @@
 //! `ActionGraphStart.schema` as soon as the build command starts
 //! and `ActionGraphFooter.schema` in the end-of-build footer, so
 //! even a log truncated short of the footer names its encoding.  This
-//! reader speaks schema 1: integer-id tset projections, and reused
+//! reader speaks schemas 1 and 2: integer-id tset projections, and reused
 //! structure recorded only where an action that ran lies below it. The
 //! rest of the reused graph is named without its inputs, which makes the
-//! capture scoped to what the actions that ran depend on. It refuses any
-//! other declared schema by name — never a shape heuristic — and checks
+//! capture scoped to what the actions that ran depend on. Schema 2 has
+//! what the lambdas of a dynamic output read in `ActionGraphLambdaInputs`
+//! events; schema 1 does not record it. It
+//! refuses any other declared schema by name — never a shape heuristic — and checks
 //! that start and footer declarations agree.  A log with neither
 //! declaration was written without dep capture; absence downgrades
 //! completeness (dangling refs stop being proof of corruption) but is not
 //! a refusal.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::ops::RangeInclusive;
 
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_event_log::stream_value::StreamValue;
 use futures::StreamExt as _;
+use fxhash::FxHashMap;
+use fxhash::FxHashSet;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
+use super::guard;
 use super::normalized;
+use super::testrun;
 use crate::types::CaptureCounts;
 use crate::types::CaptureScope;
 use crate::types::CaptureState;
 use crate::types::CaptureStatus;
 use crate::types::Finality;
 
-/// The one action-graph encoding this reader speaks; compare against
+/// The action-graph encodings this reader speaks; compare against
 /// `ActionGraphStart.schema` / `ActionGraphFooter.schema`.
-pub const SUPPORTED_CAPTURE_SCHEMA: u32 = 1;
+pub const SUPPORTED_CAPTURE_SCHEMAS: RangeInclusive<u32> = 1..=2;
 
 fn schema_mismatch(declared: u32) -> anyhow::Error {
     anyhow::anyhow!(
-        "this log declares action-graph schema {declared} and this retrace reads schema \
-         {SUPPORTED_CAPTURE_SCHEMA}; use a retrace built alongside the buck2 that wrote the log"
+        "this log declares action-graph schema {declared} and this retrace reads schemas {} to \
+         {}; use a retrace built alongside the buck2 that wrote the log",
+        SUPPORTED_CAPTURE_SCHEMAS.start(),
+        SUPPORTED_CAPTURE_SCHEMAS.end()
     )
 }
 
 fn check_capture_schema(schema: u32) -> anyhow::Result<()> {
-    if schema != SUPPORTED_CAPTURE_SCHEMA {
+    if !SUPPORTED_CAPTURE_SCHEMAS.contains(&schema) {
         return Err(schema_mismatch(schema));
     }
     Ok(())
@@ -143,8 +151,7 @@ pub struct LastCmd {
 /// One finished ActionExecution span, PROJECTED at scan time to
 /// exactly what the emitters read.  Holding the intact prost payloads
 /// instead cost ~8x the wire size in allocator shape alone — 11.2 GiB
-/// on a 767k-action capture whose start+end payloads total 1.4 GB
-/// (coord L-122 §B.3).
+/// on a 767k-action capture whose start+end payloads total 1.4 GB.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct ActionRec {
     pub sid: u64,
@@ -323,13 +330,6 @@ pub struct SnapRec {
 /// chunks and DICE re-emissions carrying the same id.
 #[derive(Default)]
 pub struct TsetDef {
-    /// The wire `display_key` is not kept in any form: it is a
-    /// truncated rendering that distinct projections can share
-    /// (`data.proto`: "Display only, never a join key"), so nothing
-    /// downstream may derive identity from it, and on a mobile capture
-    /// the strings run to kilobytes apiece.  The integer id is the
-    /// identity, in the graph as on the wire.
-    ///
     /// Reused producers by key digest, held as their per-command ids
     /// until `resolve_reused_ids`, as in [`ActionRec::dep_action_keys`].
     pub own_keys: Vec<u128>,
@@ -384,36 +384,100 @@ impl FileWatcherSummary {
     }
 }
 
+/// The commit a command ran at, as its log says it. The commit and whether anything was left
+/// uncommitted come in events of their own, in either order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checkout {
+    /// The commit's hash where the checkout is a Sapling or Mercurial one.
+    pub hg: Option<String>,
+    /// The commit's hash where the checkout is a git one.
+    pub git: Option<String>,
+    /// Whether files were changed and not committed. `None` when the log does not say.
+    pub local_changes: Option<bool>,
+}
+
+impl Checkout {
+    fn take_in(&mut self, said: &mut buck2_data::VersionControlRevision) {
+        if let Some(hg) = said.hg_revision.take() {
+            self.hg = Some(hg);
+        }
+        if let Some(git) = said.git_revision.take() {
+            self.git = Some(git);
+        }
+        if let Some(changes) = said.has_local_changes {
+            self.local_changes = Some(changes);
+        }
+    }
+
+    /// The kind of checkout and the commit, when the log names one.
+    pub fn commit(&self) -> Option<(&'static str, &str)> {
+        match (&self.hg, &self.git) {
+            (Some(hg), _) if !hg.is_empty() => Some(("hg", hg)),
+            (_, Some(git)) if !git.is_empty() => Some(("git", git)),
+            _ => None,
+        }
+    }
+}
+
+/// The most characters of who ran a command that are kept.
+const MAX_USER: usize = 64;
+
+/// Who ran a command, where the log gives a name that can be shown as it is: reports print it
+/// on a line of its own, so it is kept only when it is short and holds no control character.
+fn named(user: &str) -> Option<String> {
+    let shown_as_it_is =
+        !user.is_empty() && user.chars().count() <= MAX_USER && !user.chars().any(char::is_control);
+    shown_as_it_is.then(|| user.to_owned())
+}
+
 /// Everything one scan of the log yields.
 pub struct Scan {
     pub trace_id: String,
     pub start_time_us: i64,
     pub working_dir: String,
+    /// Who ran the command, where the log says: buck2 records it as the command starts.
+    pub user: Option<String>,
+    /// The command line with its argument files read into it, where the log has that.
     pub argv: Vec<String>,
-    pub actions: Vec<ActionRec>,
+    /// The command line as it was typed.
+    pub typed_argv: Vec<String>,
+    pub checkout: Checkout,
+    /// Each on its own, so that the table of them never has to be copied to grow, and so
+    /// that one can be freed while the others are still in use.
+    pub actions: Vec<Box<ActionRec>>,
+    /// The test listings and test processes of a `buck2 test` command. They are no actions:
+    /// no count of actions, no cache figure and no dependency is read from them.
+    pub tests: testrun::Tests,
+    /// What the log says of buck2's memory-pressure scheduler: its decisions about the
+    /// commands of the build, which [`guard::resolve`] gives to their rows.
+    pub guard: guard::Guard,
     /// The distinct values of the two strings every action repeats;
     /// [`ActionRec::cfg`] and [`ActionRec::category`] index into these.
     /// A real capture has tens of each against millions of actions.
     pub cfg_names: Vec<String>,
     pub category_names: Vec<String>,
-    pub stages: HashMap<u64, Vec<StageRec>>,
+    pub stages: FxHashMap<u64, Vec<StageRec>>,
     pub phases: Vec<PhaseRec>,
     pub snapshots: Vec<SnapRec>,
-    pub tset_defs: HashMap<u64, TsetDef>,
-    pub structures: HashMap<u128, StructureDef>,
+    pub tset_defs: FxHashMap<u64, TsetDef>,
+    pub structures: FxHashMap<u128, StructureDef>,
     /// Explicit identity evidence, flattened after scanning. Never guessed
     /// from display names, owners, or opaque index suffixes.
-    pub aliases: HashMap<u128, AliasDef>,
+    pub aliases: FxHashMap<u128, AliasDef>,
     /// The key digest of each reused-action id, from the structures and
     /// aliases that define them.
-    pub reused_keys: HashMap<u64, u128>,
+    pub reused_keys: FxHashMap<u64, u128>,
     /// Aliases as carried, by key digest, until `resolve_reused_ids`
     /// resolves what they stand for into `aliases`.
     pub pending_aliases: Vec<(u128, buck2_data::action_graph_alias::Canonical)>,
+    /// What dynamic outputs' lambdas read, by the span of the action they created, until
+    /// `merge_lambda_inputs` adds them to that action's dependencies.
+    pub pending_lambda_inputs: Vec<(u64, buck2_data::ActionGraphProducers)>,
     /// Trace ids of other commands the daemon ran while this one ran.
     pub concurrent_commands: Vec<String>,
     pub structure_def_events_seen: u64,
     pub alias_events_seen: u64,
+    pub lambda_input_events_seen: u64,
     pub capture_schema: Option<u32>,
     pub capture_scope: CaptureScope,
     pub re_session: Option<String>,
@@ -426,7 +490,7 @@ pub struct Scan {
     pub command_end_outcome: Option<bool>,
     pub integrity: crate::types::CaptureIntegrity,
     pub actions_cancelled: u64,
-    pub ambiguous_spans: HashSet<u64>,
+    pub ambiguous_spans: FxHashSet<u64>,
     /// From the client Result record's BuildResponse, if present.
     pub build_errors: Option<usize>,
     pub build_targets: Vec<String>,
@@ -442,9 +506,6 @@ pub struct Scan {
     /// action regardless of execution kind, and on a failed remote
     /// action that names the RE worker, not this machine.
     pub run_host: Option<String>,
-    /// Critical-path chain as ActionExecution span-id candidates, in
-    /// build order (each entry keeps every span id it named).
-    pub critical_path_span_ids: Vec<Vec<u64>>,
     pub footer: Option<buck2_data::ActionGraphFooter>,
     /// Why the scan covers less than the whole build, when it does.
     /// The graph emitter uses this the way the converter used its
@@ -506,16 +567,19 @@ impl Scan {
     fn structure_capture(&self) -> Option<crate::types::StructureCapture> {
         use crate::types::StructureCapture;
         use crate::types::StructureCounts;
-        if self.capture_schema != Some(SUPPORTED_CAPTURE_SCHEMA)
+        if !self
+            .capture_schema
+            .is_some_and(|schema| SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
             && self.structure_def_events_seen == 0
             && self.alias_events_seen == 0
+            && self.lambda_input_events_seen == 0
         {
             return None;
         }
         let footer = self
             .footer
             .as_ref()
-            .filter(|f| f.schema == SUPPORTED_CAPTURE_SCHEMA);
+            .filter(|f| SUPPORTED_CAPTURE_SCHEMAS.contains(&f.schema));
         // The footer marks a walk that could not look something up; it doesn't count the
         // failures. Every reused producer an action that ran refers to is walked, so there are no
         // unexpanded roots, and each definition comes from a lookup, so none is unproven.
@@ -530,12 +594,14 @@ impl Scan {
                 definitions: footer.map(|f| f.structure_defs),
                 definition_events: footer.map(|f| f.structure_defs),
                 alias_events: footer.map(|f| f.aliases),
+                lambda_input_events: footer.map(|f| f.lambda_inputs),
                 unproven: footer.map(|_| 0),
             },
             observed: StructureCounts {
                 definitions: Some(self.structures.len() as u64),
                 definition_events: Some(self.structure_def_events_seen),
                 alias_events: Some(self.alias_events_seen),
+                lambda_input_events: Some(self.lambda_input_events_seen),
                 unproven: Some(0),
             },
             malformed: false,
@@ -619,7 +685,7 @@ const DENSE_PARENT_MAX_GAP: usize = 4_096;
 struct DenseParentIndex {
     base: Option<u64>,
     dense: Vec<u64>,
-    sparse: HashMap<u64, u64>,
+    sparse: FxHashMap<u64, u64>,
     max_entries: usize,
     max_gap: usize,
 }
@@ -630,7 +696,7 @@ impl DenseParentIndex {
         Self {
             base: None,
             dense: Vec::new(),
-            sparse: HashMap::new(),
+            sparse: FxHashMap::default(),
             max_entries,
             max_gap,
         }
@@ -689,6 +755,7 @@ impl DenseParentIndex {
 
 /// Decode and reduce the whole log.  Async because the decoder is;
 /// the caller wraps it in a current-thread runtime.
+#[cfg(test)]
 pub async fn scan(log: &EventLogPathBuf) -> anyhow::Result<Scan> {
     scan_with_phases(log, true).await
 }
@@ -739,6 +806,7 @@ impl Iterator for ScanBatch {
 /// Decode the whole log, optionally retaining the display-only build phases.
 /// Disabling their projection does not skip decoding or parent links: executor
 /// stages may be nested below a phase and still belong to an enclosing action.
+#[cfg(test)]
 pub async fn scan_with_phases(log: &EventLogPathBuf, phases: bool) -> anyhow::Result<Scan> {
     scan_with_workers(log, phases, crate::parallelism::decode_workers()).await
 }
@@ -746,6 +814,7 @@ pub async fn scan_with_phases(log: &EventLogPathBuf, phases: bool) -> anyhow::Re
 /// Spill command/output evidence during ordered reduction. The writer's I/O
 /// failures are fatal; unlike an undecodable input frame they must not publish
 /// an apparently successful partial conversion.
+#[cfg(test)]
 pub async fn scan_with_details(
     log: &EventLogPathBuf,
     phases: bool,
@@ -776,6 +845,24 @@ pub async fn scan_with_details_cancellable(
     .await
 }
 
+/// [`scan_with_details_cancellable`] with no record kept of what each action ran: the
+/// scan of a conversion that writes no execution store.
+pub(crate) async fn scan_without_details_cancellable(
+    log: &EventLogPathBuf,
+    phases: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Scan> {
+    scan_with_workers_and_details_cancellable(
+        log,
+        phases,
+        crate::parallelism::decode_workers(),
+        None,
+        cancel,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn scan_with_workers(
     log: &EventLogPathBuf,
     phases: bool,
@@ -784,6 +871,7 @@ async fn scan_with_workers(
     scan_with_workers_and_details(log, phases, workers, None).await
 }
 
+#[cfg(test)]
 async fn scan_with_workers_and_details(
     log: &EventLogPathBuf,
     phases: bool,
@@ -953,21 +1041,28 @@ async fn scan_input_with_details_cancellable(
         trace_id: invocation.trace_id.to_string(),
         start_time_us,
         working_dir: invocation.working_dir.clone(),
+        user: None,
         argv,
+        typed_argv: invocation.command_line_args.clone(),
+        checkout: Checkout::default(),
         actions: Vec::new(),
+        tests: Default::default(),
+        guard: Default::default(),
         cfg_names: Vec::new(),
         category_names: Vec::new(),
-        stages: HashMap::new(),
+        stages: FxHashMap::default(),
         phases: Vec::new(),
         snapshots: Vec::new(),
-        tset_defs: HashMap::new(),
-        structures: HashMap::new(),
-        aliases: HashMap::new(),
-        reused_keys: HashMap::new(),
+        tset_defs: FxHashMap::default(),
+        structures: FxHashMap::default(),
+        aliases: FxHashMap::default(),
+        reused_keys: FxHashMap::default(),
         pending_aliases: Vec::new(),
+        pending_lambda_inputs: Vec::new(),
         concurrent_commands: Vec::new(),
         structure_def_events_seen: 0,
         alias_events_seen: 0,
+        lambda_input_events_seen: 0,
         capture_schema: None,
         capture_scope: CaptureScope::Full,
         re_session: None,
@@ -979,13 +1074,12 @@ async fn scan_input_with_details_cancellable(
         command_end_outcome: None,
         integrity: Default::default(),
         actions_cancelled: 0,
-        ambiguous_spans: HashSet::new(),
+        ambiguous_spans: FxHashSet::default(),
         build_errors: None,
         build_targets: Vec::new(),
         target_patterns: Vec::new(),
         project_root: None,
         run_host: None,
-        critical_path_span_ids: Vec::new(),
         footer: None,
         incomplete: None,
         action_ends_seen: 0,
@@ -1000,10 +1094,12 @@ async fn scan_input_with_details_cancellable(
     // starts of interesting spans keep (ts, payload) until their end.
     let mut interners = Interners::default();
     let mut parent = DenseParentIndex::new(DENSE_PARENT_MAX_ENTRIES, DENSE_PARENT_MAX_GAP);
-    let mut act_start: HashMap<u64, LiveActionStart> = HashMap::new();
-    let mut stage_start: HashMap<u64, (i64, StageStartKind)> = HashMap::new();
-    let mut phase_start: HashMap<u64, PhaseStart> = HashMap::new();
-    let mut command_observations: HashMap<u64, Vec<crate::execution::DetailRef>> = HashMap::new();
+    let mut act_start: FxHashMap<u64, LiveActionStart> = FxHashMap::default();
+    let mut stage_start: FxHashMap<u64, (i64, StageStartKind)> = FxHashMap::default();
+    let mut phase_start: FxHashMap<u64, PhaseStart> = FxHashMap::default();
+    let mut tests = testrun::Collector::default();
+    let mut command_observations: FxHashMap<u64, Vec<crate::execution::DetailRef>> =
+        FxHashMap::default();
     let mut records: u64 = 0;
 
     'scan: while let Some(batch) = input.next_batch().await {
@@ -1079,7 +1175,7 @@ async fn scan_input_with_details_cancellable(
                             .transpose()?;
                         let mut action = commit_normalized(start, *end, &mut interners)?;
                         action.execution = execution;
-                        out.actions.push(action);
+                        out.actions.push(Box::new(action));
                     } else {
                         out.integrity.orphan_action_ends += 1;
                     }
@@ -1111,6 +1207,16 @@ async fn scan_input_with_details_cancellable(
                 continue;
             }
             command_profile.event(&event);
+            // Who ran the command does not depend on when its event came.
+            if out.user.is_none()
+                && let Some(buck2_data::buck_event::Data::SpanStart(start)) = &event.data
+                && let Some(buck2_data::span_start_event::Data::Command(command)) = &start.data
+            {
+                out.user = command
+                    .metadata
+                    .get("username")
+                    .and_then(|user| named(user));
+            }
             // Capture identity is independent of timestamps. In particular a
             // missing timestamp must not hide an unsupported schema.
             if let Some(buck2_data::buck_event::Data::Instant(i)) = &mut event.data {
@@ -1213,6 +1319,18 @@ async fn scan_input_with_details_cancellable(
                         out.pending_aliases.push((key, canonical));
                         continue;
                     }
+                    InstantKind::ActionGraphLambdaInputs => {
+                        let Some(buck2_data::instant_event::Data::ActionGraphLambdaInputs(d)) =
+                            &mut i.data
+                        else {
+                            unreachable!("instant classifier preserves payload kind")
+                        };
+                        out.capture_started = true;
+                        out.lambda_input_events_seen += 1;
+                        out.pending_lambda_inputs
+                            .push((d.span_id, d.producers.take().unwrap_or_default()));
+                        continue;
+                    }
                     InstantKind::ConcurrentCommands => {
                         let Some(buck2_data::instant_event::Data::ConcurrentCommands(c)) =
                             &mut i.data
@@ -1222,11 +1340,24 @@ async fn scan_input_with_details_cancellable(
                         out.concurrent_commands.append(&mut c.trace_ids);
                         continue;
                     }
+                    InstantKind::VersionControlRevision => {
+                        let Some(buck2_data::instant_event::Data::VersionControlRevision(said)) =
+                            &mut i.data
+                        else {
+                            unreachable!("instant classifier preserves payload kind")
+                        };
+                        out.checkout.take_in(said);
+                        continue;
+                    }
                     InstantKind::ReSession
                     | InstantKind::SystemInfo
                     | InstantKind::Snapshot
                     | InstantKind::BuildGraphInfo
                     | InstantKind::InstallFinished
+                    | InstantKind::TestResult
+                    | InstantKind::TestSession
+                    | InstantKind::EndOfTestResults
+                    | InstantKind::ResourceControl
                     | InstantKind::Ignored => {}
                 }
             }
@@ -1236,6 +1367,11 @@ async fn scan_input_with_details_cancellable(
                 None => {
                     if matches!(&event.data, Some(buck2_data::buck_event::Data::SpanEnd(_))) {
                         stage_start.remove(&event.span_id);
+                    }
+                    if let Some(buck2_data::buck_event::Data::Instant(i)) = &event.data
+                        && let Some(buck2_data::instant_event::Data::TestResult(result)) = &i.data
+                    {
+                        tests.untimed_result(result);
                     }
                     continue;
                 }
@@ -1256,8 +1392,11 @@ async fn scan_input_with_details_cancellable(
                             }
                         }
                         Some(buck2_data::span_start_event::Data::ExecutorStage(st)) => {
-                            let owner = enclosing_action(&parent, &act_start, sid);
-                            let writer = owner.and(details.as_deref_mut());
+                            let owner = enclosing_action(&parent, &act_start, &tests, sid);
+                            // what a test's command ran is in the test's own row
+                            let writer = owner
+                                .filter(|owner| act_start.contains_key(owner))
+                                .and(details.as_deref_mut());
                             let (kind, reference) =
                                 StageStartKind::executor_observed(st, sid, ts, writer)?;
                             if let (Some(owner), Some(reference)) = (owner, reference) {
@@ -1284,6 +1423,12 @@ async fn scan_input_with_details_cancellable(
                         }
                         Some(buck2_data::span_start_event::Data::ReSubmit(..)) => {
                             stage_start.insert(sid, (ts, StageStartKind::ReSubmit));
+                        }
+                        Some(buck2_data::span_start_event::Data::TestRun(start)) => {
+                            tests.start_run(sid, ts, start);
+                        }
+                        Some(buck2_data::span_start_event::Data::TestDiscovery(start)) => {
+                            tests.start_listing(sid, ts, start);
                         }
                         Some(buck2_data::span_start_event::Data::Load(l)) if phases => {
                             phase_start.insert(sid, PhaseStart::new(ts, "Load", l.module_id));
@@ -1380,7 +1525,7 @@ async fn scan_input_with_details_cancellable(
                                         )?,
                                     }
                                 };
-                                out.actions.push(action);
+                                out.actions.push(Box::new(action));
                             } else {
                                 out.integrity.orphan_action_ends += 1;
                             }
@@ -1411,6 +1556,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name: "ReUpload",
@@ -1431,6 +1577,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name: "ReSubmit",
@@ -1452,6 +1599,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name,
@@ -1485,6 +1633,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name,
@@ -1497,15 +1646,44 @@ async fn scan_input_with_details_cancellable(
                                 );
                             }
                         }
+                        Some(buck2_data::span_end_event::Data::TestRun(end)) => {
+                            tests.end(
+                                sid,
+                                testrun::What::Run,
+                                ts,
+                                recorded_dur,
+                                end.command_report,
+                                &mut out.stages,
+                            );
+                        }
+                        Some(buck2_data::span_end_event::Data::TestDiscovery(end)) => {
+                            tests.end(
+                                sid,
+                                testrun::What::Listing,
+                                ts,
+                                recorded_dur,
+                                end.command_report,
+                                &mut out.stages,
+                            );
+                        }
                         Some(buck2_data::span_end_event::Data::SpanCancelled(..)) => {
                             if let Some((start_ts, kind)) = stage
                                 && let Some(rec) = cancelled_stage(start_ts, ts, recorded_dur, kind)
                             {
-                                attribute_stage(&mut out.stages, &parent, &act_start, sid, rec);
+                                attribute_stage(
+                                    &mut out.stages,
+                                    &parent,
+                                    &act_start,
+                                    &tests,
+                                    sid,
+                                    rec,
+                                );
                             }
                             if act_start.remove(&sid).is_some() {
                                 command_observations.remove(&sid);
                                 out.actions_cancelled += 1;
+                            } else {
+                                tests.cancelled(sid);
                             }
                             // Preserve the existing optional phase projection;
                             // executor-stage cancellation is independent of it.
@@ -1574,32 +1752,53 @@ async fn scan_input_with_details_cancellable(
                                 cpu_us: s.buck2_user_cpu_us.saturating_add(s.buck2_system_cpu_us),
                             });
                         }
-                        InstantKind::BuildGraphInfo => {
-                            let Some(buck2_data::instant_event::Data::BuildGraphInfo(b)) = i.data
+                        InstantKind::TestResult => {
+                            let Some(buck2_data::instant_event::Data::TestResult(result)) = i.data
                             else {
                                 unreachable!("instant classifier preserves the payload kind");
                             };
-                            out.critical_path_span_ids = b
-                                .critical_path2
-                                .iter()
-                                .filter(|e| {
-                                    matches!(
-                                e.entry,
-                                Some(buck2_data::critical_path_entry2::Entry::ActionExecution(..))
-                            )
-                                })
-                                .map(|e| e.span_ids.clone())
-                                .collect();
+                            tests.result(ts, result);
+                        }
+                        InstantKind::TestSession => {
+                            let Some(buck2_data::instant_event::Data::TestDiscovery(
+                                buck2_data::TestDiscovery {
+                                    data: Some(buck2_data::test_discovery::Data::Session(session)),
+                                },
+                            )) = i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            tests.session(session);
+                        }
+                        InstantKind::EndOfTestResults => {
+                            let Some(buck2_data::instant_event::Data::EndOfTestResults(end)) =
+                                i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            tests.end_of_results(end.exit_code);
+                        }
+                        InstantKind::ResourceControl => {
+                            let Some(buck2_data::instant_event::Data::ResourceControlEvent(said)) =
+                                i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            out.guard.event(&out.trace_id, ts, *said);
                         }
                         // Capture kinds were handled before timestamp validation;
-                        // installation evidence belongs to the command profile.
-                        InstantKind::ActionGraphStart
+                        // installation evidence and the reported critical path belong to
+                        // the command profile.
+                        InstantKind::BuildGraphInfo
+                        | InstantKind::ActionGraphStart
                         | InstantKind::ActionGraphFooter
                         | InstantKind::TransitiveSetProjectionDef
                         | InstantKind::ActionGraphStructureDef
                         | InstantKind::ActionGraphAlias
+                        | InstantKind::ActionGraphLambdaInputs
                         | InstantKind::ConcurrentCommands
                         | InstantKind::InstallFinished
+                        | InstantKind::VersionControlRevision
                         | InstantKind::Ignored => {}
                     }
                 }
@@ -1613,6 +1812,7 @@ async fn scan_input_with_details_cancellable(
         out.incomplete = Some(Incomplete::NoResult);
     }
     out.command_profile = command_profile.finish(out.incomplete.is_some())?;
+    out.tests = tests.finish();
     out.cfg_names = interners.cfg.names;
     out.category_names = interners.category.names;
 
@@ -1622,17 +1822,23 @@ async fn scan_input_with_details_cancellable(
 }
 
 fn validate_graph_identity(scan: &mut Scan) {
-    let mut producers = HashMap::new();
-    let mut keys = HashMap::new();
+    let mut producers = FxHashMap::default();
+    let mut keys = FxHashMap::default();
     for (i, action) in scan.actions.iter().enumerate() {
         if action.sid == 0 {
             scan.integrity.invalid_span_ids += 1;
             scan.ambiguous_spans.insert(0);
         }
-        if let Some(previous) = producers.insert(action.sid, i) {
-            let first: &ActionRec = &scan.actions[previous];
-            if first.key_hash != action.key_hash || first.full_target != action.full_target {
-                scan.ambiguous_spans.insert(action.sid);
+        // The first row of a span stands for it, as in the graph that is written from the scan.
+        match producers.entry(action.sid) {
+            Entry::Vacant(first) => {
+                first.insert(i);
+            }
+            Entry::Occupied(first) => {
+                let first: &ActionRec = &scan.actions[*first.get()];
+                if first.key_hash != action.key_hash || first.full_target != action.full_target {
+                    scan.ambiguous_spans.insert(action.sid);
+                }
             }
         }
         if let Some(key) = action.key_hash
@@ -1648,6 +1854,7 @@ fn validate_graph_identity(scan: &mut Scan) {
     for sid in &scan.ambiguous_spans {
         scan.stages.remove(sid);
     }
+    merge_lambda_inputs(scan, &producers);
     resolve_reused_ids(scan, &producers);
     for key in scan.aliases.keys() {
         if keys.contains_key(key) || scan.structures.contains_key(key) {
@@ -1656,12 +1863,17 @@ fn validate_graph_identity(scan: &mut Scan) {
     }
     // The recorder writes reused structure only where an action that ran lies below it, and
     // nothing at all when no action ran, so such captures are scoped to what the actions that
-    // ran depend on. When actions ran and no reused producer was defined, every producer ran,
-    // and the graph is the command's whole graph.
+    // ran depend on. When actions ran and no reused producer was defined, every producer below
+    // them ran, and the graph is taken for the command's whole graph. It is not the whole graph
+    // when a target the command asked for was reused whole: nothing that ran depends on it, so
+    // it is not in the graph, and nothing in the log says so. A tset written without its
+    // contents can hide reused producers, unless the footer says that nothing below the actions
+    // that ran was reused: such a tset then has no built file below it.
+    let nothing_reused = scan.footer.as_ref().is_some_and(|f| f.nothing_reused);
     if scan.capture_schema.is_some()
         && (scan.action_ends_seen == 0
             || !scan.structures.is_empty()
-            || scan.tset_defs.values().any(|d| d.contents_omitted))
+            || (!nothing_reused && scan.tset_defs.values().any(|d| d.contents_omitted)))
     {
         scan.capture_scope = CaptureScope::CurrentActionAncestors;
     }
@@ -1731,10 +1943,31 @@ fn validate_graph_identity(scan: &mut Scan) {
     }
 }
 
+/// Adds what dynamic outputs' lambdas read to the dependencies of the actions they created, which
+/// could not start before it was built. Reused ids stay per-command ids for `resolve_reused_ids`.
+fn merge_lambda_inputs(scan: &mut Scan, producers: &FxHashMap<u64, usize>) {
+    for (sid, inputs) in std::mem::take(&mut scan.pending_lambda_inputs) {
+        // A span that two different actions claim stands for neither, and is not in the graph.
+        if scan.ambiguous_spans.contains(&sid) {
+            continue;
+        }
+        let Some(&i) = producers.get(&sid) else {
+            scan.integrity.dangling_producer_spans += 1;
+            continue;
+        };
+        let action = &mut scan.actions[i];
+        action.dep_span_ids.extend(inputs.span_ids);
+        action
+            .dep_action_keys
+            .extend(inputs.reused_ids.into_iter().map(u128::from));
+        action.dep_tset_ids.extend(inputs.tset_ids);
+    }
+}
+
 /// Swaps the per-command reused ids the scan held for the key digests of the
 /// definitions that name them, and resolves what each alias stands for. An id
 /// nothing defines gets a digest that matches no key, so it stays dangling.
-fn resolve_reused_ids(scan: &mut Scan, producers: &HashMap<u64, usize>) {
+fn resolve_reused_ids(scan: &mut Scan, producers: &FxHashMap<u64, usize>) {
     let reused_keys = std::mem::take(&mut scan.reused_keys);
     let digest = |id: u64| {
         reused_keys
@@ -1788,11 +2021,11 @@ fn undefined_reused(id: u64) -> u128 {
 /// long alias chain linear and avoids recursion on untrusted event-log data.
 /// A cycle and aliases feeding it remain unresolved, never arbitrarily joined.
 fn flatten_aliases(
-    aliases: &mut HashMap<u128, AliasDef>,
+    aliases: &mut FxHashMap<u128, AliasDef>,
     integrity: &mut crate::types::CaptureIntegrity,
 ) {
-    let mut resolved: HashMap<u128, Option<u128>> = HashMap::new();
-    let mut visiting = HashSet::new();
+    let mut resolved: FxHashMap<u128, Option<u128>> = FxHashMap::default();
+    let mut visiting = FxHashSet::default();
     for &start in aliases.keys() {
         if resolved.contains_key(&start) {
             continue;
@@ -1841,7 +2074,7 @@ fn command_end_outcome(end: &buck2_data::CommandEnd) -> Option<bool> {
     .then_some(true)
 }
 
-fn observed_duration(start: i64, end: i64, recorded: Option<i64>) -> Option<i64> {
+pub(super) fn observed_duration(start: i64, end: i64, recorded: Option<i64>) -> Option<i64> {
     let elapsed = end.checked_sub(start).filter(|v| *v >= 0)?;
     recorded
         .or(Some(elapsed))
@@ -1894,7 +2127,7 @@ pub(super) fn analysis_detail(target: Option<buck2_data::analysis_start::Target>
     }
 }
 
-fn configured_label(c: &buck2_data::ConfiguredTargetLabel) -> String {
+pub(super) fn configured_label(c: &buck2_data::ConfiguredTargetLabel) -> String {
     match &c.label {
         Some(l) => format!("{}:{}", l.package, l.name),
         None => String::new(),
@@ -1929,7 +2162,7 @@ fn names_of(start: &buck2_data::ActionExecutionStart) -> (String, u32, String) {
 /// each distinct value and the records keep 4-byte indices.
 #[derive(Default)]
 struct Interner {
-    ids: HashMap<String, u32>,
+    ids: FxHashMap<String, u32>,
     names: Vec<String>,
 }
 
@@ -2176,6 +2409,23 @@ fn project_action(
     }
 }
 
+/// What [`project_action`] makes of one start and end by themselves: the reference that the
+/// tests of `normalized` hold its projections to. With the record come the configuration and
+/// the category that its `cfg` and `category`, both 0, stand for.
+#[cfg(test)]
+pub(super) fn reference_action(
+    sid: u64,
+    ts: i64,
+    dur: i64,
+    start: &buck2_data::ActionExecutionStart,
+    end: &buck2_data::ActionExecutionEnd,
+) -> (ActionRec, String, String) {
+    let mut interners = Interners::default();
+    let action = project_action(sid, ts, dur, start, end, &mut interners);
+    let (mut cfg, mut category) = (interners.cfg.names, interners.category.names);
+    (action, cfg.remove(0), category.remove(0))
+}
+
 /// A worker-reported microsecond count as the signed microseconds the records hold.
 pub(super) fn us_i64(us: u64) -> Option<i64> {
     i64::try_from(us).ok()
@@ -2346,23 +2596,25 @@ fn cancelled_stage(
 }
 
 /// Walk the parent chain (bounded, like the converter) to the nearest
-/// enclosing ActionExecution and file the stage under it; a stage
-/// with no live action ancestor is dropped.
+/// enclosing ActionExecution, or test's span, and file the stage under it; a
+/// stage with no live action or test ancestor is dropped.
 fn attribute_stage<T>(
-    stages: &mut HashMap<u64, Vec<StageRec>>,
+    stages: &mut FxHashMap<u64, Vec<StageRec>>,
     parent: &DenseParentIndex,
-    act_start: &HashMap<u64, T>,
+    act_start: &FxHashMap<u64, T>,
+    tests: &testrun::Collector,
     sid: u64,
     rec: StageRec,
 ) {
-    if let Some(action) = enclosing_action(parent, act_start, sid) {
+    if let Some(action) = enclosing_action(parent, act_start, tests, sid) {
         stages.entry(action).or_default().push(rec);
     }
 }
 
 fn enclosing_action<T>(
     parent: &DenseParentIndex,
-    act_start: &HashMap<u64, T>,
+    act_start: &FxHashMap<u64, T>,
+    tests: &testrun::Collector,
     sid: u64,
 ) -> Option<u64> {
     let mut cur = sid;
@@ -2371,7 +2623,7 @@ fn enclosing_action<T>(
         if p == 0 {
             return None;
         }
-        if act_start.contains_key(&p) {
+        if act_start.contains_key(&p) || tests.is_open(p) {
             return Some(p);
         }
         cur = p;
@@ -2513,17 +2765,11 @@ mod execution_tests {
 
     use super::*;
     use crate::execution;
-
-    fn timestamp(us: i64) -> prost_types::Timestamp {
-        prost_types::Timestamp {
-            seconds: 1_700_000_000,
-            nanos: (us * 1000) as i32,
-        }
-    }
+    use crate::ingest::testlog;
 
     fn event(us: i64, sid: u64, parent: u64, data: buck2_data::buck_event::Data) -> StreamValue {
         StreamValue::Event(Box::new(buck2_data::BuckEvent {
-            timestamp: Some(timestamp(us)),
+            timestamp: Some(testlog::ts(us)),
             span_id: sid,
             parent_id: parent,
             data: Some(data),
@@ -2537,14 +2783,7 @@ mod execution_tests {
         parent: u64,
         data: buck2_data::span_start_event::Data,
     ) -> StreamValue {
-        event(
-            us,
-            sid,
-            parent,
-            buck2_data::buck_event::Data::SpanStart(buck2_data::SpanStartEvent {
-                data: Some(data),
-            }),
-        )
+        event(us, sid, parent, testlog::span_start(data))
     }
 
     fn end(
@@ -2553,19 +2792,7 @@ mod execution_tests {
         duration: i64,
         data: buck2_data::span_end_event::Data,
     ) -> StreamValue {
-        event(
-            us,
-            sid,
-            0,
-            buck2_data::buck_event::Data::SpanEnd(buck2_data::SpanEndEvent {
-                duration: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: (duration * 1000) as i32,
-                }),
-                data: Some(data),
-                ..Default::default()
-            }),
-        )
+        event(us, sid, 0, testlog::span_end(duration, data))
     }
 
     fn local() -> buck2_data::LocalCommand {
@@ -2621,7 +2848,7 @@ mod execution_tests {
                             stage: Some(Local::WorkerInit(buck2_data::WorkerInit {
                                 command: Some(buck2_data::WorkerInitCommand {
                                     argv: vec!["worker".to_owned()],
-                                    env: Vec::new(),
+                                    ..Default::default()
                                 }),
                             })),
                         },
@@ -2666,7 +2893,7 @@ mod execution_tests {
                                 signed_exit_code: Some(0),
                                 metadata: Some(buck2_data::CommandExecutionMetadata {
                                     client_attempt: Some(buck2_data::ClientAttempt {
-                                        start_time: Some(timestamp(10)),
+                                        start_time: Some(testlog::ts(10)),
                                     }),
                                     wall_time: Some(prost_types::Duration {
                                         seconds: 0,
@@ -2694,10 +2921,9 @@ mod execution_tests {
     }
 
     fn fixture_log(dir: &std::path::Path, broken: bool) -> EventLogPathBuf {
-        std::fs::create_dir_all(dir).unwrap();
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(crate::ingest::testlog::RUN_ID.to_owned()),
-            start_time: Some(timestamp(0)),
+            start_time: Some(testlog::ts(0)),
             ..Default::default()
         }
         .encode_length_delimited_to_vec();
@@ -2718,12 +2944,7 @@ mod execution_tests {
                     buck2_cli_proto::command_progress::Progress::PartialResult(result)
                 }
             };
-            bytes.extend(
-                buck2_cli_proto::CommandProgress {
-                    progress: Some(progress),
-                }
-                .encode_length_delimited_to_vec(),
-            );
+            bytes.extend(testlog::frame(progress));
         }
         let path = dir.join("input.pb");
         std::fs::write(&path, bytes).unwrap();
@@ -2732,20 +2953,17 @@ mod execution_tests {
 
     #[test]
     fn serial_and_worker_details_are_identical_lazy_and_report_complete() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-execution-ingest-parity-{}",
-            std::process::id()
-        ));
+        let (dir, _scratch) = crate::scratch_dir();
         let log = fixture_log(&dir, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected = None;
         for phases in [false, true] {
             for workers in [0, 1, 4] {
                 let staged = crate::ingest::Staged::beside(dir.join("execution.bin"));
-                let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
+                let mut writer = execution::DetailWriter::in_part(
+                    std::fs::File::create(&staged.write_to).unwrap(),
+                )
+                .unwrap();
                 let scan = runtime
                     .block_on(scan_with_workers_and_details(
                         &log,
@@ -2763,11 +2981,8 @@ mod execution_tests {
                 );
                 let info = writer.finish().unwrap();
                 let bytes = std::fs::read(&staged.write_to).unwrap();
-                if let Some(expected) = &expected {
-                    assert_eq!(&bytes, expected);
-                } else {
-                    expected = Some(bytes);
-                }
+                let which = format!("phases={phases}, workers={workers}");
+                testlog::assert_same(&mut expected, bytes, &which);
                 execution::stamp(&staged.write_to, &scan.trace_id, "test-capture", &info).unwrap();
                 let reader = execution::DetailReader::open(
                     &staged.write_to,
@@ -2823,17 +3038,13 @@ mod execution_tests {
 
     #[test]
     fn execution_store_errors_are_fatal_and_input_error_preserves_only_the_prefix() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-execution-ingest-errors-{}",
-            std::process::id()
-        ));
+        let (dir, _scratch) = crate::scratch_dir();
         let log = fixture_log(&dir, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let staged = crate::ingest::Staged::beside(dir.join("failed.bin"));
-        let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
+        let mut writer =
+            execution::DetailWriter::in_part(std::fs::File::create(&staged.write_to).unwrap())
+                .unwrap();
         writer.fail_writes_after(0);
         let error = runtime
             .block_on(scan_with_workers_and_details(
@@ -2870,7 +3081,9 @@ mod execution_tests {
         let mut expected = None;
         for workers in [0, 1, 4] {
             let staged = crate::ingest::Staged::beside(dir.join("prefix.bin"));
-            let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
+            let mut writer =
+                execution::DetailWriter::in_part(std::fs::File::create(&staged.write_to).unwrap())
+                    .unwrap();
             let scan = runtime
                 .block_on(scan_with_workers_and_details(
                     &log,
@@ -2886,11 +3099,7 @@ mod execution_tests {
             assert_eq!(scan.actions.len(), 1);
             writer.finish().unwrap();
             let bytes = std::fs::read(&staged.write_to).unwrap();
-            if let Some(expected) = &expected {
-                assert_eq!(&bytes, expected);
-            } else {
-                expected = Some(bytes);
-            }
+            testlog::assert_same(&mut expected, bytes, &format!("workers={workers}"));
         }
     }
 }
@@ -2898,6 +3107,7 @@ mod execution_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::testlog;
 
     #[test]
     fn timestamp_and_duration_microseconds_floor_negative_nanos() {
@@ -2965,13 +3175,9 @@ mod tests {
 
     #[test]
     fn real_zstd_complete_and_interrupted_logs_match_serial_and_parallel_decoders() {
-        let dir = crate::temp_path("ingest-compressed-parity");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let raw = crate::ingest::testlog::demo_log(&dir, Some(1), true, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for complete in [false, true] {
             let path = crate::ingest::testlog::zstd_copy(&raw, complete);
             let log = crate::ingest::infer(&path).unwrap();
@@ -2983,26 +3189,18 @@ mod tests {
                 assert!(matches!(scan.incomplete, Some(Incomplete::NoResult)));
                 assert_eq!(scan.actions.len(), 2);
                 let actual = (scan.capture_state(), scan.actions);
-                if let Some(expected) = &expected {
-                    assert_eq!(&actual, expected);
-                } else {
-                    expected = Some(actual);
-                }
+                testlog::assert_same(&mut expected, actual, &format!("workers={workers}"));
             }
         }
     }
 
     #[test]
     fn internal_decoder_failure_is_fatal_even_after_a_readable_prefix() {
-        let dir = crate::temp_path("ingest-internal-failure");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let error = runtime
             .block_on(async {
                 let (invocation, stream) = log.unpack_stream().await.unwrap();
@@ -3033,8 +3231,7 @@ mod tests {
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
         use buck2_data::span_end_event::Data as End;
-        let dir = crate::temp_path("ingest-integrity-parity");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         crate::ingest::testlog::rewrite(&path, |records| {
             for record in records.iter_mut() {
@@ -3071,10 +3268,7 @@ mod tests {
             records.push(foreign);
         });
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected = None;
         for workers in [0, 1, 4] {
             let scan = runtime
@@ -3087,21 +3281,14 @@ mod tests {
             assert!(!scan.stages.contains_key(&20));
             assert_eq!(scan.tset_def_events_seen, 1);
             let state = scan.capture_state();
-            if let Some(expected) = &expected {
-                assert_eq!(&state, expected);
-            } else {
-                expected = Some(state);
-            }
+            testlog::assert_same(&mut expected, state, &format!("workers={workers}"));
         }
-        crate::ingest::testlog::rewrite(&path, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress
-                    && let Some(Data::Instant(instant)) = &mut event.data
-                    && let Some(Instant::ActionGraphStart(start)) = &mut instant.data
-                {
-                    start.schema = 999;
-                    event.timestamp = None;
-                }
+        testlog::rewrite_events(&path, |event| {
+            if let Some(Data::Instant(instant)) = &mut event.data
+                && let Some(Instant::ActionGraphStart(start)) = &mut instant.data
+            {
+                start.schema = 999;
+                event.timestamp = None;
             }
         });
         for workers in [0, 4] {
@@ -3115,36 +3302,27 @@ mod tests {
 
     #[test]
     fn cancelled_actions_stop_owning_later_stages_and_invalid_stage_ends_stay_countable() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         use buck2_data::span_end_event::Data as End;
-        let dir = crate::temp_path("ingest-cancel-stage-owner");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
-        crate::ingest::testlog::rewrite(&path, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress {
-                    if event.span_id == 21 {
-                        event.parent_id = 10;
-                    }
-                    if let Some(Data::SpanEnd(end)) = &mut event.data {
-                        if event.span_id == 10 {
-                            end.data = Some(End::SpanCancelled(Default::default()));
-                        } else if event.span_id == 22 {
-                            end.duration = Some(prost_types::Duration {
-                                seconds: -1,
-                                nanos: 0,
-                            });
-                        }
-                    }
+        testlog::rewrite_events(&path, |event| {
+            if event.span_id == 21 {
+                event.parent_id = 10;
+            }
+            if let Some(Data::SpanEnd(end)) = &mut event.data {
+                if event.span_id == 10 {
+                    end.data = Some(End::SpanCancelled(Default::default()));
+                } else if event.span_id == 22 {
+                    end.duration = Some(prost_types::Duration {
+                        seconds: -1,
+                        nanos: 0,
+                    });
                 }
             }
         });
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for workers in [0, 4] {
             let scan = runtime
                 .block_on(scan_with_workers(&log, false, workers))
@@ -3201,7 +3379,6 @@ mod tests {
                 expected_run: invocation.trace_id.to_string().as_bytes().try_into().ok(),
                 frame_records: 3,
                 decoded_records: 2,
-                heap_mode: super::super::HeapMode::Verify,
                 compact: matches!(interface, 6 | 7),
                 phases,
                 ..Default::default()
@@ -3263,12 +3440,8 @@ mod tests {
         use crate::ingest::testlog::StructureCase;
         use crate::ingest::testlog::structural_log;
         use crate::ingest::testlog::zstd_copy;
-        let dir = crate::temp_path("structural-bridge-native");
-        std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
+        let runtime = testlog::runtime();
         for case in [
             StructureCase::Complete,
             StructureCase::NoTouch,
@@ -3300,24 +3473,17 @@ mod tests {
                             | StructureCase::InputsOmitted
                     ))
                 );
-                if let Some(expected) = &expected {
-                    assert_eq!(&scan.capture_state(), expected);
-                } else {
-                    expected = Some(scan.capture_state());
-                }
+                let state = scan.capture_state();
+                testlog::assert_same(&mut expected, state, &format!("interface {interface}"));
                 if case == StructureCase::AliasCycle {
                     assert_eq!(scan.integrity.alias_cycles, 1);
                 }
                 if matches!(case, StructureCase::Complete | StructureCase::NoTouch) {
-                    let trace = crate::ingest::Staged::beside(
-                        dir.join(format!("trace-{case:?}-{interface}.json")),
-                    );
-                    let graph = crate::ingest::Staged::beside(
-                        dir.join(format!("graph-{case:?}-{interface}.json")),
-                    );
-                    super::super::emit::emit(scan, &trace, Some(&graph), false).unwrap();
-                    let trace = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
-                    let graph = crate::graph::load_graph(graph.write_to.to_str().unwrap()).unwrap();
+                    let name = format!("{case:?}-{interface}");
+                    let (trace, graph, _) = testlog::emitted_files(scan, &dir, &name, false);
+                    let trace = crate::parse::parse(trace.to_str().unwrap()).unwrap();
+                    let graph = graph.expect("the capture gives a graph");
+                    let graph = crate::graph::load_graph(graph.to_str().unwrap()).unwrap();
                     if case == StructureCase::NoTouch {
                         let coverage = graph.meta.coverage.as_ref().unwrap();
                         assert_eq!(coverage.action_rows, Some(0));
@@ -3350,12 +3516,8 @@ mod tests {
         use crate::quality::Claim;
         use crate::quality::Dep;
         use crate::quality::Quality;
-        let dir = crate::temp_path("activity-scope-native");
-        std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
+        let runtime = testlog::runtime();
         for empty in [false, true] {
             let path = crate::ingest::testlog::activity_log(&dir, empty);
             let log = crate::ingest::infer(&path).unwrap();
@@ -3367,21 +3529,15 @@ mod tests {
                 assert_eq!(state.scope(), Some(CaptureScope::CurrentActionAncestors));
                 assert_eq!(state.is_complete(), Some(true), "{:?}", state.problems());
                 assert_eq!(state.to_json()["structure_wall_time_us"], 123);
-                let trace = crate::ingest::Staged::beside(
-                    dir.join(format!("activity-{empty}-{interface}-trace.json")),
-                );
-                let graph = crate::ingest::Staged::beside(
-                    dir.join(format!("activity-{empty}-{interface}-graph.json")),
-                );
-                let emitted = super::super::emit::emit(scan, &trace, Some(&graph), false).unwrap();
+                let name = format!("activity-{empty}-{interface}");
+                let (trace, graph, said) = testlog::emitted_files(scan, &dir, &name, false);
                 assert!(
-                    emitted
-                        .status_lines
-                        .iter()
+                    said.iter()
                         .any(|line| line.contains("actions-that-ran dependency graph"))
                 );
-                let trace = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
-                let graph = crate::graph::load_graph(graph.write_to.to_str().unwrap()).unwrap();
+                let trace = crate::parse::parse(trace.to_str().unwrap()).unwrap();
+                let graph = graph.expect("the capture gives a graph");
+                let graph = crate::graph::load_graph(graph.to_str().unwrap()).unwrap();
                 assert_eq!(graph.meta.enc, Some(3));
                 assert_eq!(graph.meta.kind, "current_action_ancestors");
                 assert_eq!(
@@ -3405,7 +3561,6 @@ mod tests {
                         Dep::Graph,
                         claim,
                         "available",
-                        None,
                         vec![],
                         vec![],
                         serde_json::json!({"cp_us": bundle.dag.cp}),
@@ -3425,7 +3580,6 @@ mod tests {
                     Dep::Graph,
                     Claim::DescendantPath,
                     "available",
-                    None,
                     vec![],
                     vec![],
                     serde_json::Value::Null,
@@ -3443,37 +3597,68 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_schema_fails_closed_on_every_scan_interface() {
-        use buck2_cli_proto::command_progress::Progress;
+    fn tsets_without_contents_scope_a_capture_unless_nothing_was_reused() {
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
-        let dir = crate::temp_path("capture-schema-errors");
-        std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
+        for nothing_reused in [false, true] {
+            let (dir, _scratch) = crate::scratch_dir();
+            let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+            testlog::rewrite_events(&path, |event| {
+                let Some(Data::Instant(instant)) = &mut event.data else {
+                    return;
+                };
+                match &mut instant.data {
+                    // As the recorder writes a tset with no action that ran below it.
+                    Some(Instant::TransitiveSetProjectionDef(def)) => {
+                        def.producers = None;
+                        def.contents_omitted = true;
+                    }
+                    Some(Instant::ActionGraphFooter(footer)) => {
+                        footer.nothing_reused = nothing_reused;
+                    }
+                    _ => {}
+                }
+            });
+            let log = crate::ingest::infer(&path).unwrap();
+            let expected = if nothing_reused {
+                CaptureScope::Full
+            } else {
+                CaptureScope::CurrentActionAncestors
+            };
+            for interface in 0..9 {
+                let scan = runtime
+                    .block_on(fixture_interface_scan(&log, false, interface))
+                    .unwrap();
+                let state = scan.capture_state();
+                assert_eq!(state.scope(), Some(expected), "interface {interface}");
+                assert_eq!(state.is_complete(), Some(true), "{:?}", state.problems());
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_schema_fails_closed_on_every_scan_interface() {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let (dir, _scratch) = crate::scratch_dir();
+        let runtime = testlog::runtime();
         for invalid_start in [false, true] {
             let path = crate::ingest::testlog::activity_log(&dir, true);
-            crate::ingest::testlog::rewrite(&path, |records| {
-                for record in records {
-                    let Some(Progress::Event(event)) = &mut record.progress else {
-                        continue;
-                    };
-                    let Some(Data::Instant(instant)) = &mut event.data else {
-                        continue;
-                    };
-                    match &mut instant.data {
-                        Some(Instant::ActionGraphStart(start)) if invalid_start => {
-                            start.schema = 999;
-                            event.timestamp = None;
-                        }
-                        Some(Instant::ActionGraphFooter(footer)) if !invalid_start => {
-                            footer.schema = 999;
-                            event.timestamp = None;
-                        }
-                        _ => {}
+            testlog::rewrite_events(&path, |event| {
+                let Some(Data::Instant(instant)) = &mut event.data else {
+                    return;
+                };
+                match &mut instant.data {
+                    Some(Instant::ActionGraphStart(start)) if invalid_start => {
+                        start.schema = 999;
+                        event.timestamp = None;
                     }
+                    Some(Instant::ActionGraphFooter(footer)) if !invalid_start => {
+                        footer.schema = 999;
+                        event.timestamp = None;
+                    }
+                    _ => {}
                 }
             });
             let log = crate::ingest::infer(&path).unwrap();
@@ -3489,7 +3674,7 @@ mod tests {
 
     #[test]
     fn alias_resolution_is_iterative_and_does_not_choose_a_cycle_member() {
-        let mut aliases: HashMap<_, _> = (0u128..10_000)
+        let mut aliases: FxHashMap<_, _> = (0u128..10_000)
             .map(|key| (key, AliasDef { canonical: key + 1 }))
             .collect();
         let mut integrity = crate::types::CaptureIntegrity::default();
@@ -3504,15 +3689,11 @@ mod tests {
 
     #[test]
     fn local_cache_stages_survive_serial_parallel_and_compaction_paths() {
-        let dir = crate::temp_path("local-cache-stage-scan");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::local_cache_stage_log(&dir);
         let compressed = crate::ingest::testlog::zstd_copy(&path, true);
         let log = crate::ingest::infer(&compressed).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             for interface in [0, 3, 4, 6, 7, 8] {
                 let scan = runtime
@@ -3562,11 +3743,7 @@ mod tests {
     fn serial_and_worker_scans_preserve_full_pairs_and_json_fallback() {
         use prost::Message as _;
 
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-production-decode-parity-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let proto_path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         let wire = std::fs::read(&proto_path).unwrap();
         let mut input = wire.as_slice();
@@ -3592,10 +3769,7 @@ mod tests {
         }
         let json_path = dir.join("same-log.json-lines");
         std::fs::write(&json_path, json).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             let mut expected = None;
             for path in [&proto_path, &json_path] {
@@ -3605,27 +3779,10 @@ mod tests {
                         .block_on(scan_with_workers(&log, phases, workers))
                         .unwrap();
                     assert!(scan.command_result_seen && scan.incomplete.is_none());
-                    let trace = crate::ingest::Staged::beside(dir.join("trace.json"));
-                    let graph = crate::ingest::Staged::beside(dir.join("graph.json"));
-                    let summary =
-                        super::super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-                    assert!(matches!(
-                        summary.graph,
-                        super::super::emit::GraphOutcome::Written
-                    ));
-                    let actual = (
-                        std::fs::read(&trace.write_to).unwrap(),
-                        std::fs::read(&graph.write_to).unwrap(),
-                        summary.capture,
-                    );
-                    if let Some(expected) = &expected {
-                        assert_eq!(
-                            &actual, expected,
-                            "{path:?}, workers={workers}, phases={phases}"
-                        );
-                    } else {
-                        expected = Some(actual);
-                    }
+                    let actual = testlog::emitted(scan, &dir, phases);
+                    assert!(actual.1.is_some(), "a graph is written");
+                    let which = format!("{path:?}, workers={workers}, phases={phases}");
+                    testlog::assert_same(&mut expected, actual, &which);
                 }
             }
         }
@@ -3633,18 +3790,11 @@ mod tests {
 
     #[test]
     fn batch_consumer_emits_identical_demo_artifacts_for_both_phase_modes() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-batch-consumer-artifacts-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             let mut expected = None;
             for interface in 0..9 {
@@ -3652,38 +3802,18 @@ mod tests {
                     .block_on(fixture_interface_scan(&log, phases, interface))
                     .unwrap();
                 assert!(scan.command_result_seen && scan.incomplete.is_none());
-                let trace = crate::ingest::Staged::beside(
-                    dir.join(format!("trace-{phases}-{interface}.json")),
-                );
-                let graph = crate::ingest::Staged::beside(
-                    dir.join(format!("graph-{phases}-{interface}.json")),
-                );
-                super::super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-                let actual = (
-                    std::fs::read(&trace.write_to).unwrap(),
-                    std::fs::read(&graph.write_to).unwrap(),
-                );
-                if let Some(expected) = &expected {
-                    assert_eq!(&actual, expected, "phases={phases}, interface={interface}");
-                } else {
-                    expected = Some(actual);
-                }
+                let actual = testlog::emitted(scan, &dir, phases);
+                assert!(actual.1.is_some(), "a graph is written");
+                let which = format!("phases={phases}, interface={interface}");
+                testlog::assert_same(&mut expected, actual, &which);
             }
         }
     }
 
     #[test]
     fn normalization_preserves_cache_retry_wait_and_missing_metadata_artifacts() {
-        use crate::ingest::testlog;
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-normalized-artifacts-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
+        let runtime = testlog::runtime();
         let compare = |path: std::path::PathBuf| {
             let log = crate::ingest::infer(&path).unwrap();
             let mut expected = None;
@@ -3691,30 +3821,11 @@ mod tests {
                 let scan = runtime
                     .block_on(fixture_interface_scan(&log, false, interface))
                     .unwrap();
-                let trace =
-                    crate::ingest::Staged::beside(dir.join(format!("norm-{interface}-trace.json")));
-                let graph =
-                    crate::ingest::Staged::beside(dir.join(format!("norm-{interface}-graph.json")));
                 let state = scan.capture_state().to_json();
                 let host = scan.run_host.clone();
-                let summary = super::super::emit::emit(scan, &trace, Some(&graph), false).unwrap();
-                let graph_bytes = match summary.graph {
-                    super::super::emit::GraphOutcome::Written => {
-                        Some(std::fs::read(&graph.write_to).unwrap())
-                    }
-                    super::super::emit::GraphOutcome::NotWritten => None,
-                };
-                let actual = (
-                    std::fs::read(&trace.write_to).unwrap(),
-                    graph_bytes,
-                    state,
-                    host,
-                );
-                if let Some(expected) = &expected {
-                    assert_eq!(&actual, expected, "interface={interface}, log={path:?}");
-                } else {
-                    expected = Some(actual);
-                }
+                let actual = (testlog::emitted(scan, &dir, false), state, host);
+                let which = format!("interface={interface}, log={path:?}");
+                testlog::assert_same(&mut expected, actual, &which);
             }
         };
         compare(testlog::cache_hit_log(&dir));
@@ -3738,6 +3849,16 @@ mod tests {
             testlog::WaitStateCase::RemoteRetry,
         ] {
             compare(testlog::wait_state_log(&dir, case));
+        }
+        // What was uploaded to the caches, with values that buck2 does not know.
+        for (cache, dep_file) in [(0, 0), (6, 1), (i32::MAX, -1)] {
+            let path = testlog::demo_log(&dir, Some(1), true, true);
+            testlog::rewrite_action_ends(&path, |_, action| {
+                action.cache_upload_result = cache;
+                action.dep_file_cache_upload_result = dep_file;
+                action.allows_cache_upload = false;
+            });
+            compare(path);
         }
     }
 
@@ -3769,31 +3890,25 @@ mod tests {
                     }),
                     name: Some(buck2_data::ActionName {
                         category: cfg.to_owned(),
-                        identifier: String::new(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 })),
             })
         }
         fn end(host: Option<&str>, deps: Vec<u64>) -> Data {
-            Data::SpanEnd(buck2_data::SpanEndEvent {
-                duration: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: 2_000,
-                }),
-                data: Some(End::ActionExecution(Box::new(
-                    buck2_data::ActionExecutionEnd {
-                        execution_kind: buck2_data::ActionExecutionKind::Local as i32,
-                        hostname: host.map(str::to_owned),
-                        graph_producers: Some(buck2_data::ActionGraphProducers {
-                            span_ids: deps,
-                            ..Default::default()
-                        }),
+            testlog::span_end(
+                2,
+                End::ActionExecution(Box::new(buck2_data::ActionExecutionEnd {
+                    execution_kind: buck2_data::ActionExecutionKind::Local as i32,
+                    hostname: host.map(str::to_owned),
+                    graph_producers: Some(buck2_data::ActionGraphProducers {
+                        span_ids: deps,
                         ..Default::default()
-                    },
-                ))),
-                ..Default::default()
-            })
+                    }),
+                    ..Default::default()
+                })),
+            )
         }
         let event = |sid, parent_id, data, timestamp: bool| {
             Progress::Event(Box::new(buck2_data::BuckEvent {
@@ -3818,23 +3933,14 @@ mod tests {
             event(
                 21,
                 10,
-                Data::SpanStart(buck2_data::SpanStartEvent {
-                    data: Some(Start::ExecutorStage(Default::default())),
-                }),
+                testlog::span_start(Start::ExecutorStage(Default::default())),
                 true,
             ),
             event(10, 0, end(None, Vec::new()), true),
             event(
                 21,
                 10,
-                Data::SpanEnd(buck2_data::SpanEndEvent {
-                    duration: Some(prost_types::Duration {
-                        seconds: 0,
-                        nanos: 1_000,
-                    }),
-                    data: Some(End::ExecutorStage(Default::default())),
-                    ..Default::default()
-                }),
+                testlog::span_end(1, End::ExecutorStage(Default::default())),
                 true,
             ),
             event(10, 0, end(None, Vec::new()), true),
@@ -3846,24 +3952,13 @@ mod tests {
         }
         .encode_length_delimited_to_vec();
         for progress in values {
-            buck2_cli_proto::CommandProgress {
-                progress: Some(progress),
-            }
-            .encode_length_delimited(&mut bytes)
-            .unwrap();
+            bytes.extend(testlog::frame(progress));
         }
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-normalized-lifecycle-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = dir.join("events.pb");
         std::fs::write(&path, bytes).unwrap();
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected = None;
         for interface in 0..9 {
             let scan = runtime
@@ -3880,24 +3975,15 @@ mod tests {
             assert!(scan.capture_started && scan.command_result_seen);
             assert!(scan.incomplete.is_none() && scan.stages.is_empty());
             let actual = (scan.capture_state().to_json(), scan.actions);
-            if let Some(expected) = &expected {
-                assert_eq!(&actual, expected);
-            } else {
-                expected = Some(actual);
-            }
+            testlog::assert_same(&mut expected, actual, &format!("interface={interface}"));
         }
     }
 
     #[test]
     fn command_profile_survives_native_interfaces_emission_and_first_trace_parse() {
-        let dir =
-            std::env::temp_dir().join(format!("retrace-command-profile-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log = crate::ingest::infer(&crate::ingest::testlog::command_profile_log(&dir)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected_profile = None;
         for phases in [false, true] {
             let mut expected_bytes = None;
@@ -3932,31 +4018,14 @@ mod tests {
                 assert_eq!(cp.entries.len(), 5);
                 assert_eq!(cp.command_start_offset_us, profile.command_start_offset_us);
                 assert!(cp.approximate_alignment);
-                if let Some(expected) = &expected_profile {
-                    assert_eq!(&profile, expected);
-                } else {
-                    expected_profile = Some(profile.clone());
-                }
-                let trace = crate::ingest::Staged::beside(
-                    dir.join(format!("{phases}-{interface}-trace.json")),
-                );
-                let graph = crate::ingest::Staged::beside(
-                    dir.join(format!("{phases}-{interface}-graph.json")),
-                );
-                let summary = super::super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-                let graph_bytes = match summary.graph {
-                    super::super::emit::GraphOutcome::Written => {
-                        Some(std::fs::read(&graph.write_to).unwrap())
-                    }
-                    super::super::emit::GraphOutcome::NotWritten => None,
-                };
-                let bytes = (std::fs::read(&trace.write_to).unwrap(), graph_bytes);
-                if let Some(expected) = &expected_bytes {
-                    assert_eq!(&bytes, expected, "interface={interface}, phases={phases}");
-                } else {
-                    expected_bytes = Some(bytes);
-                }
-                let parsed = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
+                let which = format!("interface={interface}, phases={phases}");
+                testlog::assert_same(&mut expected_profile, profile.clone(), &which);
+                let name = format!("{phases}-{interface}");
+                let (trace, graph, _) = testlog::emitted_files(scan, &dir, &name, phases);
+                let graph_bytes = graph.map(|graph| std::fs::read(graph).unwrap());
+                let bytes = (std::fs::read(&trace).unwrap(), graph_bytes);
+                testlog::assert_same(&mut expected_bytes, bytes, &which);
+                let parsed = crate::parse::parse(trace.to_str().unwrap()).unwrap();
                 assert_eq!(parsed.runs.len(), 1);
                 assert_eq!(parsed.runs[0].outcome, crate::types::Outcome::Success);
                 // Emission links the reported action step (span 10) to the trace's only action.
@@ -3974,16 +4043,9 @@ mod tests {
     #[test]
     fn batch_consumer_keeps_continues_local_and_first_error_exits_the_whole_scan() {
         use buck2_cli_proto::command_progress::Progress;
-        use prost::Message as _;
 
         fn frame(progress: Progress) -> buck2_error::Result<prost::bytes::BytesMut> {
-            Ok(prost::bytes::BytesMut::from(
-                buck2_cli_proto::CommandProgress {
-                    progress: Some(progress),
-                }
-                .encode_length_delimited_to_vec()
-                .as_slice(),
-            ))
+            Ok(testlog::frame(progress).as_slice().into())
         }
         fn instant(data: buck2_data::instant_event::Data, timestamp: bool) -> Progress {
             Progress::Event(Box::new(buck2_data::BuckEvent {
@@ -3991,16 +4053,11 @@ mod tests {
                     seconds: 123,
                     nanos: 0,
                 }),
-                data: Some(buck2_data::buck_event::Data::Instant(
-                    buck2_data::InstantEvent { data: Some(data) },
-                )),
+                data: Some(testlog::instant(data)),
                 ..Default::default()
             }))
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             for batches in [false, true] {
                 for normalized in [false, true] {
@@ -4087,15 +4144,8 @@ mod tests {
 
     #[test]
     fn batch_consumer_preserves_start_and_footer_schema_refusals() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-batch-consumer-schema-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
+        let runtime = testlog::runtime();
         for with_start_stamp in [false, true] {
             let log = crate::ingest::infer(&crate::ingest::testlog::demo_log_opts(
                 &dir,
@@ -4236,8 +4286,8 @@ mod tests {
             "CacheQuery",
             buck2_data::ExecutorStageEnd {
                 cache_query: Some(buck2_data::CacheQueryTimings {
-                    slot_wait_us: 0,
                     remote_lookup_us: 45,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -4342,26 +4392,12 @@ mod tests {
         use buck2_data::span_end_event::Data as End;
         use buck2_data::span_start_event::Data as Start;
         use prost::Message as _;
+        use testlog::span_start as start;
 
-        fn timestamp(us: i64) -> prost_types::Timestamp {
-            prost_types::Timestamp {
-                seconds: 1_700_000_000,
-                nanos: (us * 1_000) as i32,
-            }
-        }
-        fn duration(us: i64) -> prost_types::Duration {
-            prost_types::Duration {
-                seconds: 0,
-                nanos: (us * 1_000) as i32,
-            }
-        }
-        fn start(data: Start) -> Event {
-            Event::SpanStart(buck2_data::SpanStartEvent { data: Some(data) })
-        }
         fn end(data: End, us: Option<i64>) -> Event {
             Event::SpanEnd(buck2_data::SpanEndEvent {
                 data: Some(data),
-                duration: us.map(duration),
+                duration: us.map(testlog::dur),
                 ..Default::default()
             })
         }
@@ -4387,7 +4423,7 @@ mod tests {
 
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(crate::ingest::testlog::RUN_ID.to_owned()),
-            start_time: Some(timestamp(0)),
+            start_time: Some(testlog::ts(0)),
             ..Default::default()
         }
         .encode_length_delimited_to_vec();
@@ -4471,39 +4507,16 @@ mod tests {
             ),
         ];
         for (us, sid, parent, data) in events {
-            buck2_cli_proto::CommandProgress {
-                progress: Some(buck2_cli_proto::command_progress::Progress::Event(
-                    Box::new(buck2_data::BuckEvent {
-                        timestamp: Some(timestamp(us)),
-                        trace_id: crate::ingest::testlog::RUN_ID.to_owned(),
-                        span_id: sid,
-                        parent_id: parent,
-                        data: Some(data),
-                    }),
-                )),
-            }
-            .encode_length_delimited(&mut bytes)
-            .unwrap();
+            bytes.extend(testlog::event(us, sid, parent, data));
         }
-        buck2_cli_proto::CommandProgress {
-            progress: Some(buck2_cli_proto::command_progress::Progress::Result(
-                Box::default(),
-            )),
-        }
-        .encode_length_delimited(&mut bytes)
-        .unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-compact-stage-lifecycle-{}",
-            std::process::id()
+        bytes.extend(testlog::frame(
+            buck2_cli_proto::command_progress::Progress::Result(Box::default()),
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = dir.join("fixture.pb");
         std::fs::write(&path, bytes).unwrap();
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             for interface in [0, 4, 6, 7] {
                 let scan = runtime
@@ -4519,7 +4532,7 @@ mod tests {
                     .map(|s| {
                         (
                             s.name,
-                            s.ts - ts_us(&timestamp(0)),
+                            s.ts - ts_us(&testlog::ts(0)),
                             s.dur,
                             s.cancelled,
                             s.local_command().map(|c| c.argv.clone()),
@@ -4628,7 +4641,7 @@ mod tests {
     #[test]
     fn dense_parent_index_matches_hash_for_mixed_out_of_order_updates() {
         let mut dense = DenseParentIndex::new(128, 4);
-        let mut hash = HashMap::new();
+        let mut hash = FxHashMap::default();
         let mut seed = 0x938f_5072_13aa_29c1_u64;
         for step in 0..2_048_u64 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -4663,11 +4676,12 @@ mod tests {
                 .iter()
                 .map(|&id| (id, (0, buck2_data::ActionExecutionStart::default())))
                 .collect();
-            let mut stages = HashMap::new();
+            let mut stages = FxHashMap::default();
             attribute_stage(
                 &mut stages,
                 parent,
                 &actions,
+                &testrun::Collector::default(),
                 sid,
                 StageRec {
                     name: "Re.WorkerDownload",
@@ -4688,7 +4702,7 @@ mod tests {
         }
         // Independent reference retaining the original Option-valued hash
         // lookup and walk, rather than sharing the dense lookup implementation.
-        fn hash_owner(parent: &HashMap<u64, u64>, sid: u64, live: &[u64]) -> Option<u64> {
+        fn hash_owner(parent: &FxHashMap<u64, u64>, sid: u64, live: &[u64]) -> Option<u64> {
             let mut cur = sid;
             for _ in 0..PARENT_HOP_CAP {
                 let &p = parent.get(&cur)?;
@@ -4704,7 +4718,7 @@ mod tests {
         }
         fn check(
             dense: &DenseParentIndex,
-            hash: &HashMap<u64, u64>,
+            hash: &FxHashMap<u64, u64>,
             sid: u64,
             live: &[u64],
             expected: Option<u64>,
@@ -4713,7 +4727,7 @@ mod tests {
             assert_eq!(owner(dense, sid, live), expected);
         }
         let mut dense = DenseParentIndex::new(128, 4);
-        let mut hash = HashMap::new();
+        let mut hash = FxHashMap::default();
         // Deliberately insert descendants before their parents, then grow
         // across one sparse link and explicitly migrate another.
         for (sid, parent) in [
@@ -4837,6 +4851,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn names_and_owner_fallbacks_are_preserved_before_interning() {
+        use buck2_data::action_key::Owner;
+
+        let start = buck2_data::ActionExecutionStart {
+            key: Some(buck2_data::ActionKey {
+                owner: Some(Owner::TargetLabel(buck2_data::ConfiguredTargetLabel {
+                    label: Some(buck2_data::TargetLabel {
+                        package: "fbcode//démo".to_owned(),
+                        name: "target".to_owned(),
+                    }),
+                    configuration: Some(buck2_data::Configuration {
+                        full_name: "cfg:x".to_owned(),
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            name: Some(buck2_data::ActionName {
+                category: " rustc ".to_owned(),
+                identifier: " lib.rs ".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let (action, cfg, category) = reference_action(17, 10, 20, &start, &Default::default());
+        assert_eq!(action.full_target, "fbcode//démo:target (rustc   lib.rs)");
+        assert_eq!(action.short(), "target (rustc   lib.rs)");
+        assert_eq!(cfg, "cfg:x");
+        assert_eq!(category, " rustc ");
+        assert_eq!((action.cfg, action.category), (0, 0));
+        for (owner, label) in [
+            (Some(Owner::BxlKey(Default::default())), "BxlKey"),
+            (
+                Some(Owner::TestTargetLabel(Default::default())),
+                "TestTargetLabel",
+            ),
+            (Some(Owner::AnonTarget(Default::default())), "AnonTarget"),
+            (
+                Some(Owner::LocalResourceSetup(Default::default())),
+                "LocalResourceSetup",
+            ),
+            (None, "?"),
+        ] {
+            let start = buck2_data::ActionExecutionStart {
+                key: Some(buck2_data::ActionKey {
+                    owner,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (action, cfg, category) = reference_action(17, 10, 20, &start, &Default::default());
+            assert_eq!(action.full_target, format!("?:{label} ()"));
+            assert!(cfg.is_empty() && category.is_empty());
+        }
+    }
+
     fn label(package: &str, name: &str) -> buck2_data::TargetLabel {
         buck2_data::TargetLabel {
             package: package.to_owned(),
@@ -4847,16 +4917,15 @@ mod tests {
     fn configured(package: &str, name: &str) -> buck2_data::ConfiguredTargetLabel {
         buck2_data::ConfiguredTargetLabel {
             label: Some(label(package, name)),
-            configuration: None,
-            execution_configuration: None,
+            ..Default::default()
         }
     }
 
     fn anon(package: &str, name: &str) -> buck2_data::AnonTarget {
         buck2_data::AnonTarget {
             name: Some(label(package, name)),
-            execution_configuration: None,
             hash: "deadbeef".to_owned(),
+            ..Default::default()
         }
     }
 
@@ -4950,5 +5019,317 @@ mod tests {
 
         // and an old log whose CommandEnd carries no data at all
         assert!(command_end_patterns(&buck2_data::CommandEnd::default()).is_empty());
+    }
+    /// The span of each of a scan's tests with what it is, the stages under it with how long
+    /// each took, and its test cases with how each ended.
+    type TestRows = Vec<(
+        u64,
+        testrun::What,
+        Vec<(&'static str, i64)>,
+        Vec<(String, Option<String>)>,
+    )>;
+
+    fn test_rows(scan: &Scan) -> TestRows {
+        scan.tests
+            .rows
+            .iter()
+            .map(|row| {
+                let stages = row.stages.iter().map(|s| (s.name, s.dur)).collect();
+                let cases = row
+                    .cases
+                    .iter()
+                    .map(|case| {
+                        let status = case.result.map(|r| testrun::status_name(r.status));
+                        (case.name.clone(), status.map(|status| status.into_owned()))
+                    })
+                    .collect();
+                (row.rec.sid, row.what, stages, cases)
+            })
+            .collect()
+    }
+
+    /// The rows of [`testlog::test_command_log`], in the order that their spans end.
+    fn rows_of_the_test_command() -> TestRows {
+        use testrun::What;
+        const S: i64 = 1_000_000;
+        let said = |name: &str, status: Option<&str>| (name.to_owned(), status.map(str::to_owned));
+        vec![
+            (20, What::Listing, vec![("Local.Execute", 7 * S)], vec![]),
+            (
+                50,
+                What::Run,
+                vec![("Re.Queue", 4 * S), ("Re.Execute", 8 * S)],
+                vec![said("Beta.only", Some("pass"))],
+            ),
+            (
+                30,
+                What::Run,
+                vec![
+                    ("Local.Queued", 4 * S),
+                    ("Local.MaterializeInputs", S),
+                    ("Local.Execute", 10 * S),
+                ],
+                vec![said("Alpha.fails", Some("fail"))],
+            ),
+            (
+                40,
+                What::Run,
+                vec![("Local.Queued", 9 * S), ("Local.Execute", 20 * S)],
+                vec![
+                    said("Alpha.passes", Some("pass")),
+                    said("Alpha.skipped", Some("skip")),
+                    said("Alpha.silent", None),
+                ],
+            ),
+            (
+                60,
+                What::Run,
+                vec![("Local.Execute", 8 * S)],
+                vec![said("Alpha.fails", Some("pass"))],
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_tests_of_a_test_command_are_scanned_apart_from_its_actions() {
+        let (dir, _scratch) = crate::scratch_dir();
+        let case = testlog::TestCommand {
+            actions: true,
+            torn: true,
+        };
+        let log = crate::ingest::infer(&testlog::test_command_log(&dir, case)).unwrap();
+        let runtime = testlog::runtime();
+        for phases in [false, true] {
+            for interface in 0..9 {
+                let scan = runtime
+                    .block_on(fixture_interface_scan(&log, phases, interface))
+                    .unwrap();
+                // the actions are what they are in a log with no test
+                assert_eq!(scan.actions.len(), 2, "interface {interface}");
+                assert_eq!((scan.action_ends_seen, scan.actions_cancelled), (2, 0));
+                assert_eq!(scan.integrity.orphan_action_ends, 0);
+                assert!(
+                    scan.stages.is_empty(),
+                    "the stages under a test's span go with the test"
+                );
+                assert_eq!(
+                    test_rows(&scan),
+                    rows_of_the_test_command(),
+                    "interface {interface}"
+                );
+                let tests = &scan.tests;
+                // Dropped: a process with no end, an end with no start, a negative duration,
+                // a cancelled process, and a listing that ends as a process does.
+                assert_eq!(tests.torn, 5);
+                // `Beta.gone`, which no process ran, and the test case of the process with no end
+                assert_eq!(tests.unattributed, 2);
+                // what was said of the listing, and of the whole of the bundle's process
+                assert_eq!(tests.whole, 2);
+                assert_eq!(
+                    tests.session.as_deref(),
+                    Some("https://example.com/tests/7")
+                );
+                assert_eq!(tests.session_id.as_deref(), Some("7"));
+                assert_eq!(tests.exit_code, Some(32));
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_that_the_log_gives_no_time_is_counted_and_given_to_no_process() {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = testlog::test_command_log(&dir, testlog::TestCommand::default());
+        testlog::rewrite_events(&path, |event| {
+            if let Some(Data::Instant(instant)) = &event.data
+                && let Some(Instant::TestResult(result)) = &instant.data
+                && result.name.ends_with("Beta.only")
+            {
+                event.timestamp = None;
+            }
+        });
+        let log = crate::ingest::infer(&path).unwrap();
+        let runtime = testlog::runtime();
+        for workers in [0, 4] {
+            let scan = runtime
+                .block_on(scan_with_workers(&log, false, workers))
+                .unwrap();
+            let rows = test_rows(&scan);
+            let beta = rows.iter().find(|row| row.0 == 50).unwrap();
+            assert_eq!(beta.3, [("Beta.only".to_owned(), None)]);
+            // `Beta.gone`, which no process ran, and what was said of `Beta.only`
+            assert_eq!(scan.tests.unattributed, 2, "{workers} workers");
+            let by_status: Vec<(&str, u64)> = scan
+                .tests
+                .unattributed_statuses
+                .iter()
+                .map(|(status, n)| (&**status, *n))
+                .collect();
+            assert_eq!(by_status, [("omitted", 1), ("pass", 1)]);
+        }
+    }
+
+    /// What buck2's memory-pressure scheduler recorded is read however the log is read, and
+    /// each decision is given to the row of the command that it names: see
+    /// [`testlog::memory_pressure_log`] for what the log has.
+    #[test]
+    fn the_decisions_of_the_scheduler_are_read_and_given_to_the_rows_of_their_commands() {
+        use crate::ingest::guard;
+        use crate::ingest::guard::Decision;
+        use crate::ingest::guard::Held;
+        const S: i64 = 1_000_000;
+        const GIB: u64 = 1 << 30;
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = testlog::memory_pressure_log(&dir);
+        let log = crate::ingest::infer(&path).unwrap();
+        let runtime = testlog::runtime();
+        for workers in [0, 4] {
+            let scan = runtime
+                .block_on(scan_with_workers(&log, false, workers))
+                .unwrap();
+            let said = &scan.guard;
+            assert!(said.recorded());
+            assert_eq!(
+                (said.readings, said.other_command, said.unknown),
+                (3, 1, 1),
+                "{workers} workers"
+            );
+            // the most that the events of this command say: another command's 99 GiB is
+            // not read
+            assert_eq!(said.peak_memory, Some(48 * GIB));
+            // The first action starts a second into the log. A decision has the time that
+            // the scheduler gives it: the log took each in 70 ms later.
+            let t0 = scan.actions.iter().map(|a| a.ts).min().unwrap() - S;
+            let decided: Vec<(Decision, i64, &str)> = said
+                .decisions
+                .iter()
+                .map(|event| (event.decision, event.ts - t0, event.digest.as_str()))
+                .collect();
+            assert_eq!(
+                decided,
+                [
+                    (Decision::Freeze, 10 * S, testlog::FROZEN),
+                    (Decision::DelayedStart, 11 * S, testlog::HELD),
+                    (Decision::DelayedStart, 20 * S, "nothing:1"),
+                    (Decision::Unfreeze, 22 * S, testlog::FROZEN),
+                    (Decision::Kill, 50 * S - S / 5, testlog::STOPPED),
+                    (Decision::Kill, 55 * S, testlog::KILLED),
+                    (Decision::DelayedStart, 64 * S, "twin:1"),
+                    (Decision::Retry, 70 * S, testlog::STOPPED),
+                    (Decision::DelayedStart, 95 * S, testlog::HELD),
+                ]
+            );
+            let stopped = &said.decisions[4];
+            assert_eq!(
+                (stopped.memory, stopped.memory_peak, stopped.all_memory),
+                (Some(3 * GIB), Some(4 * GIB), 48 * GIB)
+            );
+            assert_eq!(
+                (stopped.pressure, stopped.running, stopped.suspended),
+                (72, 5, 2)
+            );
+
+            let held = guard::resolve(said, &scan.actions, &scan.stages, &scan.tests.rows);
+            // A decision about a command that the log does not have, one about a command
+            // that had ended long before, and one that two rows fit: each is given to no
+            // row.
+            assert_eq!(held.unmatched, 3);
+            let hold = |held: Held, start: i64, end: i64| guard::Hold {
+                held,
+                start: t0 + start,
+                end: t0 + end,
+            };
+            let of_action = |digest: &str| {
+                let place = scan
+                    .actions
+                    .iter()
+                    .position(|a| a.digest.as_deref() == Some(digest))
+                    .unwrap();
+                &held.actions[&place]
+            };
+            let of_test = |digest: &str| {
+                let place = scan
+                    .tests
+                    .rows
+                    .iter()
+                    .position(|test| test.rec.digest.as_deref() == Some(digest))
+                    .unwrap();
+                held.tests.get(&place)
+            };
+            assert_eq!(held.actions.len(), 2);
+            assert_eq!(
+                of_action(testlog::HELD).holds,
+                [hold(Held::DelayedStart, 3 * S, 11 * S)]
+            );
+            // the decision at 95 s names this command too, and is not in its row
+            assert_eq!(of_action(testlog::HELD).decisions.len(), 1);
+            assert_eq!(
+                of_action(testlog::FROZEN).holds,
+                [hold(Held::Frozen, 10 * S, 22 * S)]
+            );
+            assert_eq!(of_action(testlog::FROZEN).held_in_run_us, 12 * S);
+
+            assert_eq!(held.tests.len(), 2);
+            let stopped = of_test(testlog::STOPPED).unwrap();
+            assert_eq!(stopped.holds, [hold(Held::Stopped, 50 * S - S / 5, 70 * S)]);
+            assert_eq!(stopped.discarded, [(t0 + 42 * S, t0 + 50 * S)]);
+            assert_eq!(
+                (stopped.held_us, stopped.discarded_us, stopped.unpaired()),
+                (20 * S + S / 5, 8 * S, 0)
+            );
+            // stopped, and not started again: no hold, and the run is not discarded
+            let killed = of_test(testlog::KILLED).unwrap();
+            assert_eq!((killed.holds.len(), killed.unpaired()), (0, 1));
+            assert_eq!(killed.discarded, []);
+            assert_eq!(killed.decisions[0].run, Some((t0 + 43 * S, t0 + 55 * S)));
+            // the scheduler decided nothing about one, and one decision fits the two others
+            assert!(of_test("alone:1").is_none() && of_test("twin:1").is_none());
+            assert_eq!(held.rows().count(), 4);
+        }
+    }
+
+    #[test]
+    fn a_test_whose_start_or_end_has_no_timestamp_is_dropped() {
+        use buck2_data::buck_event::Data;
+        let runtime = testlog::runtime();
+        let whole = rows_of_the_test_command();
+        // Without the start of the process that runs `Alpha.fails` again: its end is then
+        // the end of nothing, and its result finds no process that has none yet. Without
+        // the end of the bundle: it never ends, so what was said of its two test cases
+        // goes with it.
+        for (span, start, kept, unattributed) in [
+            (60, true, &whole[..4], 2),
+            (
+                40,
+                false,
+                &[
+                    whole[0].clone(),
+                    whole[1].clone(),
+                    whole[2].clone(),
+                    whole[4].clone(),
+                ][..],
+                3,
+            ),
+        ] {
+            let (dir, _scratch) = crate::scratch_dir();
+            let path = testlog::test_command_log(&dir, testlog::TestCommand::default());
+            testlog::rewrite_events(&path, |event| {
+                let is_start = matches!(&event.data, Some(Data::SpanStart(_)));
+                let is_end = matches!(&event.data, Some(Data::SpanEnd(_)));
+                if event.span_id == span && (if start { is_start } else { is_end }) {
+                    event.timestamp = None;
+                }
+            });
+            let log = crate::ingest::infer(&path).unwrap();
+            for workers in [0, 4] {
+                let scan = runtime
+                    .block_on(scan_with_workers(&log, false, workers))
+                    .unwrap();
+                assert_eq!(test_rows(&scan), kept, "span {span}, {workers} workers");
+                assert_eq!(scan.tests.torn, 1);
+                assert_eq!(scan.tests.unattributed, unattributed);
+            }
+        }
     }
 }

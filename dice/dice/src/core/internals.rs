@@ -16,6 +16,7 @@ use crate::api::key::InvalidationSourcePriority;
 use crate::api::storage_type::StorageType;
 use crate::core::graph::BackedSnapshot;
 use crate::core::graph::ComputedValueUpdate;
+use crate::core::graph::ValuesToDrop;
 use crate::core::graph::VersionedGraph;
 use crate::core::graph::introspection::VersionedGraphIntrospectable;
 use crate::core::graph::revision::EpsilonToken;
@@ -26,13 +27,16 @@ use crate::core::versions::IdleStatus;
 use crate::core::versions::VersionTracker;
 use crate::core::versions::introspection::VersionIntrospectable;
 use crate::dice::PagableNodeCounts;
+use crate::dice::PageOutCancel;
 use crate::epoch::cache::SharedCache;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
-use crate::metrics::AllocWindow;
+use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
 use crate::metrics::PagingMemoryMetrics;
+use crate::storage::DropAccounting;
+use crate::storage::DropPermit;
 use crate::storage::EvictionPolicy;
 use crate::storage::PagingSetup;
 use crate::updater::ChangeType;
@@ -174,44 +178,55 @@ impl ActorState {
     /// Record the rows of values that still share the exact allocation serialized by page-out.
     /// A recomputation may replace the graph value while serialization runs; its
     /// stale `DataKey` must not evict or back that newer value.
+    ///
+    /// The graph's handle to a value it evicts is the last: dropping it is where the memory is
+    /// released, which `drop_permit` has done off this thread, and measured.
     pub(super) fn commit_page_out(
         &mut self,
         keys: Vec<(DiceKey, PageOutResult)>,
         eviction_policy: EvictionPolicy,
+        drop_permit: DropPermit,
     ) {
-        // The graph holds the last reference to each value — `page_out_value`
-        // consumed and dropped the worker's copy before this eviction was even
-        // queued — so the drops below are where the memory is actually released,
-        // and jemalloc charges a free to the thread performing it.
-        let window = AllocWindow::open();
-        let evicted = self.graph.commit_page_out(keys, eviction_policy);
+        let values = self.graph.commit_page_out(keys, eviction_policy);
         if let Some(metrics) = &self.paging_memory {
-            metrics.record_nodes_paged_out(evicted);
-            metrics.record_offloaded(window.net_freed());
+            metrics.record_nodes_paged_out(values.evicted.len() as u64);
         }
+        drop_permit.drop_values(values, DropAccounting::PagedOut);
     }
 
     pub(super) fn backed_snapshot(&self) -> BackedSnapshot {
         self.graph.backed_snapshot()
     }
 
+    pub(super) fn reallocate_dep_lists(&mut self, cancelled: PageOutCancel) -> u64 {
+        self.graph.reallocate_dep_lists(cancelled)
+    }
+
+    /// Evicts values as [`VersionedGraph::evict_backed_if_unused`] does and returns how many.
+    /// The values are counted here and dropped, and what that releases measured, off this
+    /// thread, by `drop_permit`.
     pub(super) fn evict_backed(
         &mut self,
         keys: &[DiceKey],
         residency_cutoff: u64,
         access_cutoff: Option<&AccessCutoff>,
-    ) -> u64 {
-        let window = AllocWindow::open();
-        let evicted_value_count =
+        drop_permit: DropPermit,
+    ) -> EvictedValues {
+        let (evicted, values) =
             self.graph
                 .evict_backed_if_unused(keys, residency_cutoff, access_cutoff);
-        let net_freed_bytes = window.net_freed();
         if let Some(metrics) = &self.paging_memory {
-            metrics.record_nodes_paged_out(evicted_value_count);
-            metrics.record_offloaded(net_freed_bytes);
-            metrics.record_evicted(evicted_value_count, net_freed_bytes);
+            metrics.record_nodes_paged_out(evicted.values);
+            metrics.record_evicted_values(evicted);
         }
-        evicted_value_count
+        drop_permit.drop_values(
+            ValuesToDrop {
+                evicted: values,
+                stale: Vec::new(),
+            },
+            DropAccounting::Evicted(evicted),
+        );
+        evicted
     }
 
     /// Mark values that page-out considered but could not serialize, so they are

@@ -63,6 +63,12 @@ mod inner {
         item: T::Item,
     }
 
+    #[derive(crate::Pagable, Eq, PartialEq, Debug)]
+    #[pagable(overlap_vec)]
+    struct OverlapVec {
+        arc: std::sync::Arc<String>,
+    }
+
     #[cfg(test)]
     mod tests {
         use std::collections::HashMap;
@@ -88,6 +94,124 @@ mod inner {
         use crate::traits::PagableDeserialize;
         use crate::traits::PagableSerialize;
 
+        /// Page-in of an `Arc` of a type that interns its values returns the
+        /// interned allocation.
+        #[cfg(rust_nightly)]
+        #[test]
+        fn pagable_intern_arc_returns_the_interned_value() -> crate::Result<()> {
+            use std::sync::Arc;
+            use std::sync::Mutex;
+
+            #[derive(Pagable, Debug, PartialEq, Eq)]
+            struct InternCanary(u32);
+
+            static INTERNED: Mutex<Vec<Arc<InternCanary>>> = Mutex::new(Vec::new());
+
+            fn intern(arc: Arc<InternCanary>) -> Arc<InternCanary> {
+                let mut interned = INTERNED.lock().unwrap();
+                match interned.iter().find(|i| **i == arc) {
+                    Some(i) => i.dupe(),
+                    None => {
+                        interned.push(arc.dupe());
+                        arc
+                    }
+                }
+            }
+
+            impl crate::PagableInternArc for InternCanary {
+                fn pagable_intern_arc(arc: Arc<Self>) -> Arc<Self> {
+                    intern(arc)
+                }
+            }
+
+            let interned = intern(Arc::new(InternCanary(7)));
+            let mut serializer = TestingSerializer::new();
+            interned.pagable_serialize(&mut serializer)?;
+            let bytes = serializer.finish();
+            let read =
+                Arc::<InternCanary>::pagable_deserialize(&mut TestingDeserializer::new(&bytes))?;
+            assert!(Arc::ptr_eq(&read, &interned));
+            Ok(())
+        }
+
+        /// Page-in of an `Arc<dyn Trait>` whose trait deserializes itself returns
+        /// what the trait object's `pagable_intern_arc` returns.
+        #[cfg(rust_nightly)]
+        #[test]
+        fn pagable_intern_arc_is_called_for_a_self_deserializing_dyn_trait() -> crate::Result<()> {
+            use std::sync::Arc;
+            use std::sync::Mutex;
+
+            use crate::traits::PagableBoxDeserialize;
+            use crate::traits::PagableDeserializer;
+            use crate::traits::PagableSerializer;
+
+            trait Canary: Send + Sync + 'static {
+                fn value(&self) -> u32;
+                fn intern(self: Arc<Self>) -> Arc<dyn Canary>;
+            }
+
+            struct CanaryImpl(u32);
+
+            impl Canary for CanaryImpl {
+                fn value(&self) -> u32 {
+                    self.0
+                }
+
+                fn intern(self: Arc<Self>) -> Arc<dyn Canary> {
+                    let mut interned = INTERNED.lock().unwrap();
+                    match interned.iter().find(|i| i.value() == self.0) {
+                        Some(i) => i.dupe(),
+                        None => {
+                            interned.push(self.dupe());
+                            self
+                        }
+                    }
+                }
+            }
+
+            impl PagableSerialize for dyn Canary {
+                fn pagable_serialize(
+                    &self,
+                    serializer: &mut dyn PagableSerializer,
+                ) -> crate::Result<()> {
+                    self.value().pagable_serialize(serializer)
+                }
+            }
+
+            impl<'de> PagableBoxDeserialize<'de> for dyn Canary {
+                fn deserialize_box<D: PagableDeserializer<'de> + ?Sized>(
+                    deserializer: &mut D,
+                ) -> crate::Result<Box<Self>> {
+                    Ok(Box::new(CanaryImpl(u32::pagable_deserialize(
+                        deserializer,
+                    )?)))
+                }
+            }
+
+            static INTERNED: Mutex<Vec<Arc<dyn Canary>>> = Mutex::new(Vec::new());
+
+            // Generic over the lifetime because an impl for `dyn Canary + 'static`
+            // would specialize on a lifetime.
+            impl<'a> crate::PagableInternArc for dyn Canary + 'a {
+                fn pagable_intern_arc(arc: Arc<Self>) -> Arc<Self> {
+                    arc.intern()
+                }
+            }
+
+            let interned = Arc::new(CanaryImpl(7)).intern();
+            let mut serializer = TestingSerializer::new();
+            interned.pagable_serialize(&mut serializer)?;
+            let bytes = serializer.finish();
+            let read =
+                Arc::<dyn Canary>::pagable_deserialize(&mut TestingDeserializer::new(&bytes))?;
+            assert!(std::ptr::addr_eq(
+                Arc::as_ptr(&read),
+                Arc::as_ptr(&interned)
+            ));
+            Ok(())
+        }
+
         #[test]
         fn test_roundtrip() -> crate::Result<()> {
             let t1 = Test {
@@ -101,6 +225,23 @@ mod inner {
             let mut deserializer = TestingDeserializer::new(&bytes);
             let t2 = Test::pagable_deserialize(&mut deserializer)?;
             assert_eq!(t1, t2);
+            Ok(())
+        }
+
+        #[test]
+        fn test_overlap_vec_reads_what_was_written() -> crate::Result<()> {
+            let written: Vec<OverlapVec> = ["a", "b", "c"]
+                .into_iter()
+                .map(|s| OverlapVec {
+                    arc: std::sync::Arc::new(s.to_owned()),
+                })
+                .collect();
+            let mut serializer = TestingSerializer::new();
+            written.pagable_serialize(&mut serializer)?;
+            let bytes = serializer.finish();
+            let mut deserializer = TestingDeserializer::new(&bytes);
+            let read = Vec::<OverlapVec>::pagable_deserialize(&mut deserializer)?;
+            assert_eq!(written, read);
             Ok(())
         }
 

@@ -62,6 +62,17 @@ def benchmark_call_def_1pos():
     return y
 
 
+def op9(x) -> int:
+    return x
+
+
+def benchmark_call_def_return_type():
+    y = 0
+    for x in range(REPEAT_100M):
+        y = op9(x)
+    return y
+
+
 def op5(_a, _b, _c, _d, _e, _f, _g, _h):
     pass
 
@@ -134,6 +145,96 @@ def benchmark_create_def_2default():
 
         f = op8
     return f()
+
+
+def benchmark_unpack_tuple2():
+    t = (1, 2)
+    y = 0
+    for _x in range(REPEAT_100M):
+        a, b = t
+        y = a + b
+    return y
+
+
+def benchmark_unpack_tuple4():
+    t = (1, 2, 3, 4)
+    y = 0
+    for _x in range(REPEAT_100M):
+        a, b, c, d = t
+        y = a + b + c + d
+    return y
+
+
+def benchmark_unpack_list2():
+    t = [1, 2]
+    y = 0
+    for _x in range(REPEAT_100M):
+        a, b = t
+        y = a + b
+    return y
+
+
+def benchmark_unpack_nested():
+    t = (1, (2, 3))
+    y = 0
+    for _x in range(REPEAT_100M):
+        a, (b, c) = t
+        y = a + b + c
+    return y
+
+
+def benchmark_unpack_index_target():
+    t = (1, 2)
+    xs = [0]
+    y = 0
+    for _x in range(REPEAT_100M):
+        a, xs[0] = t
+        y = a
+    return y + xs[0]
+
+
+def benchmark_for_unpack_tuple2():
+    pairs = [(x, x) for x in range(1000)]
+    y = 0
+    for _x in range(REPEAT_100M // 1000):
+        for a, b in pairs:
+            y = a + b
+    return y
+
+
+def benchmark_for_unpack_nested():
+    items = [(x, (x, x)) for x in range(1000)]
+    y = 0
+    for _x in range(REPEAT_100M // 1000):
+        for a, (b, c) in items:
+            y = a + b + c
+    return y
+
+
+def benchmark_for_dict_items():
+    d = {x: x for x in range(1000)}
+    y = 0
+    for _x in range(REPEAT_100M // 1000):
+        for k, v in d.items():
+            y = k + v
+    return y
+
+
+def benchmark_assign_tuple_literal_swap():
+    a = 1
+    b = 2
+    for _x in range(REPEAT_100M):
+        a, b = b, a
+    return a + b
+
+
+def benchmark_assign_tuple_literal_calls():
+    xs = [1]
+    a = 0
+    b = 0
+    for _x in range(REPEAT_100M):
+        a, b = len(xs), len(xs)
+    return a + b
 
 
 print(benchmark_call_def_1name())

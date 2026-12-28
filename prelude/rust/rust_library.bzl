@@ -91,6 +91,7 @@ load(
     "generate_rustdoc",
     "generate_rustdoc_coverage",
     "generate_rustdoc_test",
+    "global_allocator_scan",
     "rust_compile",
     "rust_link_shared",
 )
@@ -148,6 +149,24 @@ transition_alias = rule(
     },
     supports_incoming_transition = True,
 )
+
+rust_proc_macro_arch_variant = rule(
+    impl = lambda ctx: ctx.attrs.actual.providers,
+    attrs = {
+        "actual": attrs.transition_dep(),
+    },
+)
+
+# A proc macro reached through an incoming transition, as a plugin dep. Built directly it builds
+# nothing, as `actual` is only set when it isn't built directly.
+rust_proc_macro_route = rule(
+    impl = lambda ctx: ctx.attrs.actual.providers if ctx.attrs.actual else [DefaultInfo()],
+    attrs = {
+        "actual": attrs.option(attrs.dep(), default = None),
+    },
+    supports_incoming_transition = True,
+)
+
 _DEFAULT_ROOTS = ["lib.rs"]
 
 # Add provider for default output, and for each lib output style...
@@ -279,6 +298,15 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
         param_artifact = param_output,
     )
 
+    # A proc macro links into no program.
+    allocator_scan = None
+    if toolchain_info.advanced_unstable_linking and not ctx.attrs.proc_macro:
+        allocator_scan = global_allocator_scan(
+            ctx,
+            compile_ctx,
+            param_metadata_outputs[meta_params][MetadataKind("full")].product.output,
+        )
+
     if (
         toolchain_info.advanced_unstable_linking
         and (LibOutputStyle("shared_lib") in get_output_styles_for_linkage(Linkage(ctx.attrs.preferred_linkage)))
@@ -300,6 +328,7 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 # always use the shared link strategy.
                 dep_link_style = LinkStrategy("shared"),
                 static_lib = link_infos[LibOutputStyle("pic_archive")].default,
+                allocator_scan = allocator_scan,
             )
             link_infos[LibOutputStyle("shared_lib")] = _make_shared_lib_link_infos(
                 ctx,
@@ -550,6 +579,7 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 rust_artifacts = rust_artifacts,
                 link_infos = link_infos,
                 linked_object = linked_object,
+                global_allocator_scan = allocator_scan,
             )
         else:
             providers += _stable_link_providers(
@@ -901,6 +931,7 @@ def _proc_macro_link_providers(ctx: AnalysisContext, link: RustcOutput) -> list[
         RustProcMacroInfo(
             crate = attr_crate(ctx),
             dylib = link.product.output,
+            label = ctx.label.raw_target(),
         ),
     ]
 
@@ -917,6 +948,7 @@ def _advanced_unstable_link_providers(
     rust_artifacts: dict[LinkStrategy, RustLinkStrategyInfo],
     link_infos: dict[LibOutputStyle, LinkInfos],
     linked_object: LinkedObject | None,
+    global_allocator_scan: Artifact | None,
 ) -> list[Provider]:
     crate = attr_crate(ctx)
     pic_behavior = compile_ctx.cxx_toolchain_info.pic_behavior
@@ -1021,7 +1053,7 @@ def _advanced_unstable_link_providers(
         RustLinkInfo(
             crate = crate,
             strategies = rust_artifacts,
-            graph = crate_graph(ctx, compile_ctx.crate_deps, rust_artifacts, compile_ctx.symlinked_srcs, merged_link_info, linkable_graph),
+            graph = crate_graph(ctx, compile_ctx.crate_deps, rust_artifacts, compile_ctx.symlinked_srcs, merged_link_info, linkable_graph, global_allocator_scan),
             shared_libs = shared_library_info,
             third_party_build_info = third_party_build_info,
         )
@@ -1200,8 +1232,30 @@ def _dual_arch_eligible_for_package() -> bool:
     base_path = get_base_path()
     return base_path.startswith("fbcode/") or base_path.startswith("third-party/")
 
+def _route_proc_macro_plugin(name: str, actual: str, transitions: dict[str, str] | None, top_level_modifiers: typing.Any):
+    if not transitions:
+        return actual
+    routes = {}
+    for constraint_value, transition in transitions.items():
+        route_name = "_{}-{}".format(name, constraint_value.rsplit(":", 1)[1].replace("[", "-").rstrip("]"))
+        rust_proc_macro_route(
+            name = route_name,
+            actual = select({
+                "prelude//rust/constraints:proc_macro_alias_top_level[false]": actual,
+                "prelude//rust/constraints:proc_macro_alias_top_level[true]": None,
+            }),
+            incoming_transition = transition,
+            modifiers = top_level_modifiers,
+            visibility = [],
+        )
+        routes[constraint_value] = ":" + route_name
+    return select(routes)
+
 def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable:
-    def wrapper(proc_macro_alias_actual = None, **kwargs):
+    # `proc_macro_plugin_transitions` maps each value of a constraint of the crate that uses a proc
+    # macro, such as its toolchain version, to an incoming transition for the proc macro, which is
+    # otherwise built in an execution configuration that the constraint doesn't reach.
+    def wrapper(proc_macro_alias_actual = None, proc_macro_plugin_transitions = None, **kwargs):
         if kwargs.get("proc_macro") == True:
             name = kwargs["name"]
             explicit_variants = kwargs.pop("_create_dual_arch_proc_macro_variants", None)
@@ -1210,18 +1264,20 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                 kwargs["crate"] = name.replace("-", "_")
 
             raw_target = ":_" + name
+            top_level_modifiers = (kwargs.get("modifiers") or []) + ["prelude//rust/constraints:proc_macro_alias_top_level[true]"]
             if proc_macro_alias_actual != None:
                 # Reindeer-generated toolchain rules already select stage,
                 # workspace, and arch routing; honor the caller's value.
                 actual = proc_macro_alias_actual
+                plugin = actual
             elif create_arch_variants:
                 arch_variants = {}
                 for arch in ["x86_64", "arm64"]:
                     arch_name = "_{}-dual-arch-{}".format(name, arch)
-                    transition_alias(
+                    rust_proc_macro_arch_variant(
                         name = arch_name,
-                        actual = raw_target,
-                        incoming_transition = "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch),
+                        actual = (raw_target, "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch)),
+                        target_compatible_with = ["ovr_config//os:linux"],
                         visibility = [],
                     )
                     arch_variants[arch] = ":" + arch_name
@@ -1229,13 +1285,19 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                 rust_proc_macro_arch_aggregate(
                     name = aggregate_name,
                     arch_variants = arch_variants,
+                    target_compatible_with = ["ovr_config//os:linux"],
                 )
                 actual = select({
                     "DEFAULT": raw_target,
                     "fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification[enabled]": ":" + aggregate_name,
                 })
+                plugin = select({
+                    "DEFAULT": _route_proc_macro_plugin(name, raw_target, proc_macro_plugin_transitions, top_level_modifiers),
+                    "fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification[enabled]": ":" + aggregate_name,
+                })
             else:
                 actual = raw_target
+                plugin = _route_proc_macro_plugin(name, raw_target, proc_macro_plugin_transitions, top_level_modifiers)
 
             rust_proc_macro_alias(
                 name = name,
@@ -1243,9 +1305,9 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                     "prelude//rust/constraints:proc_macro_alias_top_level[false]": None,
                     "prelude//rust/constraints:proc_macro_alias_top_level[true]": actual,
                 }),
-                actual_plugin = actual,
+                actual_plugin = plugin,
                 default_target_platform = kwargs.get("default_target_platform", None),
-                modifiers = (kwargs.get("modifiers") or []) + ["prelude//rust/constraints:proc_macro_alias_top_level[true]"],
+                modifiers = top_level_modifiers,
                 visibility = kwargs.pop("visibility", []),
             )
             kwargs["name"] = "_" + name
@@ -1304,6 +1366,7 @@ rust_library = prelude_rule(
         rust_common.linker_flags_arg()
         | rust_common.exported_linker_flags_arg()
         | rust_common.env_arg()
+        | rust_common.compile_env_arg(is_test = False)
         | rust_common.crate(
             crate_type = attrs.option(
                 attrs.string(),
@@ -1345,7 +1408,7 @@ rust_library = prelude_rule(
                 target.
             """,
             ),
-            "doc_env": rust_common.env_arg()["env"],
+            "doc_env": rust_common.doc_env_arg()["doc_env"],
             "doctests": attrs.option(
                 attrs.bool(),
                 default = None,

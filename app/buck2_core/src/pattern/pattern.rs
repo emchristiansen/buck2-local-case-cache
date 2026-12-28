@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use allocative::Allocative;
 use buck2_error::BuckErrorContext;
 use buck2_error::buck2_error;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::relative_path::Component;
 use buck2_fs::paths::relative_path::RelativePath;
@@ -146,7 +147,7 @@ pub(crate) fn split_providers_name(s: &str) -> buck2_error::Result<(&str, Provid
         Ok((
             t,
             ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-                buck2_util::arc_str::ArcSlice::from_iter(names),
+                names.into_iter().collect(),
             ))),
         ))
     } else {
@@ -1141,7 +1142,9 @@ where
         let cell = cell_alias_resolver.resolve(cell_alias)?;
         CellPath::new(
             cell,
-            CellRelativePath::new(<&ForwardRelativePath>::try_from(pattern.package_path())?),
+            CellRelativePath::new(
+                <&ForwardRelativePath>::try_from(pattern.package_path()).categorize_input()?,
+            ),
         )
     } else {
         let package_path = pattern.package_path();
@@ -1269,6 +1272,7 @@ mod tests {
     use std::marker::PhantomData;
 
     use assert_matches::assert_matches;
+    use buck2_error::Tier;
     use buck2_hash::IntentionallyStdHashMap;
     use dupe::Dupe;
     use test_case::test_case;
@@ -1334,11 +1338,9 @@ mod tests {
             ProvidersPatternExtra {
                 providers: providers.map_or(ProvidersName::Default, |n| {
                     ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-                        buck2_util::arc_str::ArcSlice::from_iter(
-                            n.iter()
-                                .map(|s| ProviderName::new((*s).to_owned()).unwrap())
-                                .collect::<Vec<_>>(),
-                        ),
+                        n.iter()
+                            .map(|s| ProviderName::new((*s).to_owned()).unwrap())
+                            .collect(),
                     )))
                 }),
             },
@@ -2088,6 +2090,22 @@ mod tests {
                 "You may be trying to use a macro instead of a target pattern. Macro usage is invalid here",
             ],
         );
+    }
+
+    #[test_case("//package/../path:target"; "parent component")]
+    #[test_case("//package//path:target"; "empty component")]
+    #[test_case("//package/./path:target"; "current dir component")]
+    #[test_case("cell1///package/path:target"; "leading slash")]
+    fn unnormalized_package_is_input_error(pattern: &str) {
+        let err = ParsedPattern::<TargetPatternExtra>::parse_precise(
+            pattern,
+            CellName::testing_new("root"),
+            &resolver(),
+            &alias_resolver(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.get_tier(), Some(Tier::Input), "{err:#}");
     }
 
     #[test]

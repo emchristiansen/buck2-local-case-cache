@@ -50,7 +50,7 @@ pub struct Hydration {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     enable_paging: Option<bool>,
     /// Allow paging on devservers whose Fog template indicates that their root disk is a
@@ -58,23 +58,58 @@ pub struct Hydration {
     #[setting(
         internal_default = false,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_on_remote_volume: Option<bool>,
+    /// Whether the daemon is replaced when a command pages values in slowly while memory is
+    /// under pressure: when `page_in_restart_deser_secs`, `page_in_restart_mb_per_sec` and
+    /// `page_in_restart_pressure_percent` are all reached. Only where
+    /// `resource_control.restart_max_actions_memory_percent` allows it.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    restart_on_page_in: Option<bool>,
+    /// The least time, in seconds, spent deserializing the values paged in during the
+    /// command, summed over the values.
+    #[setting(
+        internal_default = 30,
+        oss_default = 30,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    page_in_restart_deser_secs: Option<u64>,
+    /// The memory, in MiB, that the values paged in took up once rebuilt, per second of
+    /// deserializing. The daemon is replaced only when page-in stays under it.
+    #[setting(
+        internal_default = 2,
+        oss_default = 2,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    page_in_restart_mb_per_sec: Option<u64>,
+    /// The least memory pressure: the percentage of the last 60 seconds in which every task
+    /// of buck's processes was stalled waiting for memory. 0 replaces the daemon whatever
+    /// the pressure.
+    #[setting(
+        internal_default = 20,
+        oss_default = 20,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    page_in_restart_pressure_percent: Option<u64>,
     /// Whether values read back from disk (registered actions, analysis
     /// results and, in Meta-internal builds, Starlark fields) are decoded
     /// when they are first used, instead of all at once.
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     defer_field_reads: Option<bool>,
     /// Whether the daemon pages DICE out when it goes idle.
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_on_idle: Option<bool>,
     /// Which daemons page out when idle: `all`, or `non_default` to leave the
@@ -82,14 +117,14 @@ pub struct Hydration {
     #[setting(
         internal_default = PageOutOnIdleIsolationDirScope::All,
         oss_default = PageOutOnIdleIsolationDirScope::All,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_on_idle_isolation_dir_scope: Option<PageOutOnIdleIsolationDirScope>,
     /// Idle page-out runs only when at least this many GiB of disk are free.
     #[setting(
         internal_default = 100,
         oss_default = 100,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_min_free_disk_gb: Option<u64>,
     /// Which values a page-out writes. `once_per_value` writes each value
@@ -100,7 +135,7 @@ pub struct Hydration {
     #[setting(
         internal_default = PageOutPolicy::OncePerValue,
         oss_default = PageOutPolicy::OncePerValue,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_policy: Option<PageOutPolicy>,
     /// When the values a page-out writes leave memory. `on_idle` evicts them
@@ -112,7 +147,7 @@ pub struct Hydration {
     #[setting(
         internal_default = EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
         oss_default = EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     eviction_policy: Option<EvictionPolicy>,
     /// The on-disk backend for pagable DICE storage: `sqlite`, `sled`, or
@@ -120,7 +155,7 @@ pub struct Hydration {
     #[setting(
         internal_default = PagableStorageBackend::Sqlite,
         oss_default = PagableStorageBackend::Sqlite,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     pagable_storage_backend: Option<PagableStorageBackend>,
     /// Whether the SQLite backend reads a shard's key file into the page cache
@@ -128,9 +163,52 @@ pub struct Hydration {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     key_read_ahead: Option<bool>,
+    /// Whether a shard of the SQLite backend keeps the rows too long for a page of
+    /// its value file in a second value file.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    long_row_files: Option<bool>,
+    /// Whether a page-out stores a fingerprint with the values of a transitive
+    /// set projection, so that values read back are compared by fingerprint
+    /// and not by reading their sets.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    projection_fingerprints: Option<bool>,
+    /// Whether a page-out and an eviction also move what stays in memory out
+    /// of the way of what the eviction frees, so that the allocator can return
+    /// the freed memory.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    compact_retained_memory: Option<bool>,
+    /// Whether a page-in loads what is left of a slow list of nested values on
+    /// several threads at once, for the types that ask for it
+    /// (`#[pagable(overlap_vec)]`).
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    overlap_list_loads: Option<bool>,
+    /// Whether the daemon times what a page-in builds, by type. `buck2 debug hydration
+    /// status` prints the totals.
+    #[setting(
+        internal_default = false,
+        oss_default = false,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    time_page_in_by_type: Option<bool>,
 }
 
 impl Hydration {
@@ -152,6 +230,25 @@ mod tests {
     use crate::parser::table;
 
     #[test]
+    fn test_page_in_restart_settings() -> buck2_error::Result<()> {
+        let hydration = BuckSettings::empty().daemon.hydration;
+        assert!(hydration.restart_on_page_in());
+        assert_eq!(hydration.page_in_restart_deser_secs(), 30);
+        assert_eq!(hydration.page_in_restart_mb_per_sec(), 2);
+        assert_eq!(hydration.page_in_restart_pressure_percent(), 20);
+
+        let settings = resolve_setting_flags(vec![table(
+            "[hydration]\nrestart_on_page_in = false\npage_in_restart_deser_secs = 5\npage_in_restart_mb_per_sec = 7\npage_in_restart_pressure_percent = 40",
+        )])?;
+        let hydration = &settings.daemon.hydration;
+        assert!(!hydration.restart_on_page_in());
+        assert_eq!(hydration.page_in_restart_deser_secs(), 5);
+        assert_eq!(hydration.page_in_restart_mb_per_sec(), 7);
+        assert_eq!(hydration.page_in_restart_pressure_percent(), 40);
+        Ok(())
+    }
+
+    #[test]
     fn test_default_hydration_settings() {
         let hydration = BuckSettings::empty().daemon.hydration;
         assert!(!hydration.enable_paging());
@@ -169,6 +266,11 @@ mod tests {
             EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default)
         );
         assert!(hydration.key_read_ahead());
+        assert!(hydration.long_row_files());
+        assert!(hydration.projection_fingerprints());
+        assert!(hydration.compact_retained_memory());
+        assert!(hydration.overlap_list_loads());
+        assert!(!hydration.time_page_in_by_type());
         assert!(
             hydration.page_out_on_idle_applies_to_isolation_dir(
                 FileName::new(DEFAULT_ISOLATION_DIR)
@@ -183,7 +285,7 @@ mod tests {
     #[test]
     fn test_hydration_settings() -> buck2_error::Result<()> {
         let settings = resolve_setting_flags(vec![table(
-            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false",
+            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false\nlong_row_files = false\nprojection_fingerprints = false\noverlap_list_loads = false\ntime_page_in_by_type = true",
         )])?;
         let hydration = &settings.daemon.hydration;
         assert!(hydration.enable_paging());
@@ -201,6 +303,10 @@ mod tests {
             EvictionPolicy::OnIdle(EvictionStrategy::Default)
         );
         assert!(!hydration.key_read_ahead());
+        assert!(!hydration.long_row_files());
+        assert!(!hydration.projection_fingerprints());
+        assert!(!hydration.overlap_list_loads());
+        assert!(hydration.time_page_in_by_type());
         assert!(
             !hydration.page_out_on_idle_applies_to_isolation_dir(
                 FileName::new(DEFAULT_ISOLATION_DIR)

@@ -35,14 +35,17 @@ use buck2_error::buck2_error;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_server::daemon::daemon_tcp::create_listener;
 use buck2_server::daemon::proxies::proxy_close_liveness_gate;
+use buck2_server::daemon::proxies::proxy_exit_at_startup_gate;
+use buck2_server::daemon::proxies::proxy_hold_exit_gate;
 use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::kill;
 
 use crate::server::ProxyService;
 use crate::server::ProxyState;
 use crate::slot::live_slot_owner;
-use crate::slot::lock_legacy_slot;
+use crate::slot::lock_legacy_slot_blocking;
 use crate::slot::proxy_dir;
+use crate::slot::slot_lock_timeout;
 
 /// Whether the shared daemon's process is gone, counting a zombie as gone: the daemon's parent
 /// may not have reaped it yet, and its outputs are released either way.
@@ -79,12 +82,15 @@ fn append_log(path: AbsNormPathBuf) -> buck2_error::Result<File> {
         .open(path)?)
 }
 
-/// How long a proxy waits for its tenant directory's lifecycle lock before giving up. A client
-/// holds it across a kill of the previous owner, which may take the legacy four-second grace.
-const SLOT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-
 pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
     let spec: TenantProxySpec = serde_json::from_reader(File::open(path)?)?;
+    if proxy_exit_at_startup_gate()? == Some(spec.tenant.isolation.as_str()) {
+        return Err(buck2_error!(
+            ErrorTag::Input,
+            "Exiting at startup, as `BUCK2_TEST_PROXY_EXIT_AT_STARTUP` names `{}`",
+            spec.tenant.isolation
+        ));
+    }
     let descriptor = descriptor
         .ok_or_else(|| buck2_error!(ErrorTag::Input, "Missing proxy liveness descriptor"))?;
     // SAFETY: `descriptor` is the proxy's end of the `AF_UNIX` stream socketpair the launcher
@@ -125,12 +131,13 @@ pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
         version: spec.daemon.version.clone(),
         auth_token: format!("{:032x}", rand::random::<u128>()),
         pid_start_time: kill::process_start_time(None).unwrap_or(0),
+        daemon_id: spec.reference.daemon_id.clone(),
     };
     {
         // Clients of every release change this directory's owner only under its lifecycle
         // lock, so publishing under it too means none of them finds a half-written slot or
         // has its own daemon's record overwritten.
-        let _lifecycle = lock_legacy_slot(&directory, SLOT_LOCK_TIMEOUT)?;
+        let _lifecycle = lock_legacy_slot_blocking(&directory, slot_lock_timeout()?)?;
         if let Some(owner) = live_slot_owner(&directory, info.pid)? {
             return Err(buck2_error!(
                 ErrorTag::Input,
@@ -229,6 +236,13 @@ pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
         }
         Ok::<_, buck2_error::Error>(())
     })?;
+    if let Some((isolation, hold)) = proxy_hold_exit_gate()?.and_then(|gate| gate.split_once(','))
+        && isolation == state.spec.tenant.isolation
+    {
+        while Path::new(hold).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     state.cleanup();
     Ok(())
 }

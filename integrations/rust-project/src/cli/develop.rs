@@ -29,8 +29,10 @@ use crate::project_json::ProjectJson;
 use crate::project_json::Sysroot;
 use crate::sysroot::RequestedWorkspaceTargets;
 use crate::sysroot::SysrootConfig;
+use crate::sysroot::SysrootSource;
 use crate::sysroot::resolve_buckconfig_sysroot;
 use crate::sysroot::resolve_rustup_sysroot;
+use crate::sysroot::standard_library_sysroot;
 use crate::target::AliasedTargetInfo;
 use crate::target::Target;
 
@@ -254,7 +256,12 @@ impl Develop {
                 let project = self.run_inner(targets)?;
 
                 // we have to log before we write the output, because rust-analyzer will kill us after the write
-                crate::scuba::log_develop(start.elapsed(), input.clone(), self.invoked_by_ra);
+                crate::scuba::log_develop(
+                    start.elapsed(),
+                    input.clone(),
+                    self.invoked_by_ra,
+                    project.crates.len(),
+                );
 
                 let out = DiscoverProjectFinished {
                     buildfile,
@@ -270,7 +277,12 @@ impl Develop {
             targets.dedup();
 
             let project = self.run_inner(targets)?;
-            crate::scuba::log_develop(start.elapsed(), input, self.invoked_by_ra);
+            crate::scuba::log_develop(
+                start.elapsed(),
+                input,
+                self.invoked_by_ra,
+                project.crates.len(),
+            );
 
             if cfg.pretty {
                 serde_json::to_writer_pretty(&mut writer, &project)?;
@@ -305,7 +317,7 @@ impl Develop {
                     sysroot_src: None,
                     sysroot_project: None,
                 };
-                (sysroot, targets)
+                (SysrootSource::Configured(sysroot), targets)
             }
             SysrootConfig::BuckConfig => {
                 let project_root = buck.resolve_project_root()?;
@@ -313,9 +325,16 @@ impl Develop {
                 let requested = RequestedWorkspaceTargets::new(targets, sysroot_src.as_deref());
                 let sysroot =
                     resolve_buckconfig_sysroot(buck, &project_root, sysroot_src, &requested)?;
+                let sysroot = match sysroot.sysroot_src {
+                    Some(_) => SysrootSource::BuckConfig(sysroot),
+                    None => SysrootSource::Deps(sysroot.sysroot),
+                };
                 (sysroot, requested.project)
             }
-            SysrootConfig::Rustup => (resolve_rustup_sysroot()?, targets),
+            SysrootConfig::Rustup => (
+                SysrootSource::Configured(resolve_rustup_sysroot()?),
+                targets,
+            ),
         };
 
         let exclude_workspaces =
@@ -376,7 +395,7 @@ fn expand_tilde(path: &Path) -> Result<PathBuf, anyhow::Error> {
 pub(crate) fn develop_with_sysroot(
     buck: &Buck,
     targets: Vec<Target>,
-    sysroot: Sysroot,
+    sysroot: SysrootSource,
     exclude_workspaces: bool,
     check_cycles: bool,
     include_all_buildfiles: bool,
@@ -401,6 +420,21 @@ pub(crate) fn develop_with_sysroot(
             })
             .collect(),
         None => buck.query_aliased_libraries(&expanded_and_resolved.expanded_targets, &targets)?,
+    };
+
+    let toolchain_root = expanded_and_resolved.sysroot.root.clone();
+    let sysroot = match sysroot {
+        SysrootSource::Configured(sysroot) => sysroot,
+        SysrootSource::BuckConfig(sysroot) => Sysroot {
+            sysroot: toolchain_root.unwrap_or(sysroot.sysroot),
+            ..sysroot
+        },
+        SysrootSource::Deps(sysroot) => standard_library_sysroot(
+            buck,
+            toolchain_root.unwrap_or(sysroot),
+            &expanded_and_resolved,
+            &aliased_libraries,
+        )?,
     };
 
     info!(kind = "progress", "generating rust-project.json");

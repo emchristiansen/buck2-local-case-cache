@@ -67,12 +67,21 @@ class KStub(val pkg: String?, val name: String) {
 
   var abstract: Boolean = false
 
+  // An ANNOTATION that `@OptIn` or `@SubclassOptInRequired` names: it renders with
+  // `@RequiresOptIn`, as the marker it stands for is declared.
+  var requiresOptIn: Boolean = false
+
   // A final CLASS renders without `open` on the class and on its non-override members.
   var isFinal: Boolean = false
 
   // An internal CLASS renders with the `internal` modifier.
   var isInternal: Boolean = false
   var doNotRenderAsKotlinObject: Boolean = false
+
+  // True when a lowercase inner stub was proven to be a nested class (explicitly imported and
+  // used in type position — packages cannot be explicitly imported without `.*`), so stubs nested
+  // beneath it render with `$` rather than starting a package path with `/`.
+  var isProvenNestedClass: Boolean = false
 
   // TODO: We might want to optimise [innerStubs] for find operation
   val innerStubs: MutableSet<KStub> = mutableSetOf()

@@ -122,9 +122,9 @@ pub(crate) enum StmtCompiled<'f> {
 }
 
 #[derive(Debug, Default, StarlarkPagable)]
-pub(crate) struct StmtCompileContext {
-    /// Current function has return type.
-    pub(crate) has_return_type: bool,
+pub(crate) struct StmtCompileContext<'f> {
+    /// Return type of the current function.
+    pub(crate) return_type: Option<TypeCompiled<'f>>,
 }
 
 /// The optimizer's context when a def's body is re-optimized against its frozen module, see
@@ -656,13 +656,7 @@ pub(crate) fn add_assign<'v>(
         match rhs.get_ref().radd(lhs, heap) {
             Some(v) => v,
             _ => {
-                let list = ListData::from_value_mut(lhs)?;
-                if lhs.ptr_eq(rhs) {
-                    list.double(heap);
-                } else {
-                    // TODO: if RHS is list, consider calling `List::extend_from_slice`.
-                    list.extend(rhs.iterate(heap)?, heap);
-                }
+                ListData::from_value_mut(lhs)?.extend_from_value(lhs, rhs, heap)?;
                 Ok(lhs)
             }
         }
@@ -672,8 +666,11 @@ pub(crate) fn add_assign<'v>(
 }
 
 impl<'fm> Compiler<'_, '_, '_, '_, 'fm> {
-    pub(crate) fn compile_context(&self, has_return_type: bool) -> StmtCompileContext {
-        StmtCompileContext { has_return_type }
+    pub(crate) fn compile_context(
+        &self,
+        return_type: Option<TypeCompiled<'fm>>,
+    ) -> StmtCompileContext<'fm> {
+        StmtCompileContext { return_type }
     }
 
     pub(crate) fn stmt(
