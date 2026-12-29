@@ -95,6 +95,7 @@ use buck2_execute::materialize::materializer::ReadLease;
 use buck2_file_watcher::dep_files::CREATE_DEP_FILE_CACHE;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -845,18 +846,6 @@ impl CommandDigests {
 }
 
 impl DepFileState {
-    pub(crate) fn has_signatures(&self) -> bool {
-        match &self.declared {
-            DepFileDeclaration::Live {
-                input_signatures, ..
-            } => matches!(
-                *input_signatures.lock(),
-                DepFileStateInputSignatures::Computed(..)
-            ),
-            _ => false,
-        }
-    }
-
     pub(crate) fn declared_dep_files(&self) -> Option<&DeclaredDepFiles> {
         match &self.declared {
             DepFileDeclaration::Live {
@@ -888,8 +877,8 @@ impl LoadedEntry {
             .map(|i| {
                 buck2_error::Ok(DeclaredDepFileIdentity {
                     label: Arc::from(i.label.as_str()),
-                    path: ForwardRelativePathBuf::new(i.path)?,
-                    projected: ForwardRelativePathBuf::new(i.projected)?,
+                    path: ForwardRelativePathBuf::new(i.path).categorize_internal()?,
+                    projected: ForwardRelativePathBuf::new(i.projected).categorize_internal()?,
                     is_content_based: i.is_content_based,
                 })
             })
@@ -1372,7 +1361,6 @@ impl DepFileBundle {
         // 2. Filter our inputs so that only the inputs mentioned in the dep files are retained
         // 3. Compare that against the one we retrieved from the remote dep file cache: RemoteDepFile.dep_file_inputs
         let dep_files = read_dep_files(
-            false,
             // The declared dep files of this and the found action are the same
             &self.declared_dep_files,
             &action_outputs,
@@ -1588,7 +1576,9 @@ pub(crate) async fn match_if_identical_action(
     // Promotion does not write to the store, so a row's `last_write_time` tracks when the action
     // last *executed*, not when it was last served. An action that keeps hitting this path without
     // re-executing is therefore pruned once it passes `sqlite_dep_file_state_ttl_days`.
-    if let Some(store) = ctx.dep_file_store() {
+    if let Some(store) = ctx.dep_file_store()
+        && store.may_have_entries()
+    {
         let logical_key = logical.to_store_key();
         // Two phases: reject on the scalar row alone, and only fetch a candidate's outputs and
         // declared dep files once its digests match. `probe_cross_config_candidate` honors nothing
@@ -1846,23 +1836,11 @@ async fn resolve_loaded_outputs(
             StoredOutputValue::Leaf(v) => Plan::Ready((*v).dupe()),
             StoredOutputValue::Directory(fingerprint) => {
                 // The path the run left the directory at, where the materializer is asked for
-                // its tree. The disk-state core leaves a content-based output where the run
-                // wrote it, at the placeholder path; the deferred core publishes it to its
-                // content path, which embeds the fingerprint. Deriving the hash from the
-                // fingerprint reproduces that path only because an action's own output values
-                // always carry an inferred hash: an explicit one is set solely on projected
-                // artifacts, which are views onto a base artifact rather than outputs an action
-                // declares. The same assumption lets `StoredOutputValue::Leaf` round-trip without
-                // persisting the hash.
-                let content_hash = if !path.is_content_based_path() {
-                    None
-                } else if ctx.materializer().is_disk_state() {
-                    Some(ContentBasedPathHash::for_output_artifact())
-                } else {
-                    Some(ContentBasedPathHash::new(
-                        fingerprint.raw_digest().as_bytes(),
-                    )?)
-                };
+                // its tree: a content-based output stays where the run wrote it, at the
+                // placeholder path.
+                let content_hash = path
+                    .is_content_based_path()
+                    .then(ContentBasedPathHash::for_output_artifact);
                 let project_path = fs
                     .buck_out_path_resolver()
                     .resolve_gen(path, content_hash.as_ref())?;
@@ -2052,21 +2030,16 @@ enum DepFileFilteredMatch {
     CannotEvaluate,
 }
 
-/// Whether a hit's outputs can still be served. Under the deferred core they have to be
-/// declared at their paths, which is what a consumer's materialization copies from, so the
-/// match re-declares them and says. The disk-state core needs nothing for an entry produced
-/// this session: its values hold `TrackedFileDigest`s, which keep a local output's blobs in the
-/// store and its CAS expirations refreshed. A reloaded entry's values hold nothing, so each
-/// file is found anew through the store: in the store, in the CAS, or out of a tracked path
-/// still holding it; a file in none of those is a miss.
+/// Whether a hit's outputs can still be served. An entry produced this session needs nothing:
+/// its values hold `TrackedFileDigest`s, which keep a local output's blobs in the store and its
+/// CAS expirations refreshed. A reloaded entry's values hold nothing, so each file is found
+/// anew through the store: in the store, in the CAS, or out of a tracked path still holding
+/// it; a file in none of those is a miss.
 async fn outputs_are_still_available(
     ctx: &dyn ActionExecutionCtx,
     result: &ActionOutputs,
     reloaded: bool,
 ) -> buck2_error::Result<bool> {
-    if !ctx.materializer().is_disk_state() {
-        return outputs_are_still_present_in_materializer(ctx, result).await;
-    }
     if !reloaded {
         return Ok(true);
     }
@@ -2092,32 +2065,6 @@ async fn outputs_are_still_available(
     )
     .await?;
     Ok(found.iter().all(|found| found.is_some()))
-}
-
-/// The deferred core's check: the outputs declared at their paths, re-declared by the match,
-/// in case a different action wrote to those paths under another cache key.
-async fn outputs_are_still_present_in_materializer(
-    ctx: &dyn ActionExecutionCtx,
-    result: &ActionOutputs,
-) -> buck2_error::Result<bool> {
-    let fs = ctx.fs();
-    let output_matches = result
-        .iter()
-        .map(|(path, value)| {
-            Ok((
-                fs.buck_out_path_resolver()
-                    .resolve_gen(path, Some(&value.content_based_path_hash()))?,
-                value.dupe(),
-            ))
-        })
-        .collect::<buck2_error::Result<Vec<(ProjectRelativePathBuf, ArtifactValue)>>>()?;
-
-    let materializer_accepts = ctx
-        .materializer()
-        .declare_match(output_matches)
-        .await?
-        .is_match();
-    Ok(materializer_accepts)
 }
 
 /// Check whether a cached entry matches the current action. `evict_key`, when `Some`, is the key to
@@ -2225,7 +2172,6 @@ async fn dep_files_match(
     let previous_result = previous_state.result();
 
     let dep_files = read_dep_files(
-        previous_state.has_signatures(),
         previous_declared_dep_files,
         previous_result,
         ctx.fs(),
@@ -2301,29 +2247,19 @@ fn outputs_are_reusable(
 /// Read the dep files for this DepFileState. This will return None if the dep files cannot be
 /// materialized (because they e.g. expired).
 pub(crate) async fn read_dep_files(
-    has_signatures: bool,
     declared_dep_files: &DeclaredDepFiles,
     result: &ActionOutputs,
     fs: &ArtifactFs,
     materializer: &dyn Materializer,
     re_use_case: RemoteExecutorUseCase,
 ) -> buck2_error::Result<Option<ConcreteDepFiles>> {
-    // Without computed signatures the dep files have never been read, so they may not be on disk
-    // yet. With them they have been, and the deferred materializer is left alone: contention on it
-    // makes the request slower than the read it would cover. The disk-state materializer keeps
-    // nothing on disk for a reader without a lease, and a lease is cheap there, so it is always
-    // asked.
-    let _lease = if !has_signatures || materializer.is_disk_state() {
-        match declared_dep_files
-            .materialize(fs, materializer, result, re_use_case)
-            .await
-        {
-            Ok(lease) => Some(lease),
-            Err(MaterializeDepFilesError::NotFound) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        None
+    let _lease = match declared_dep_files
+        .materialize(fs, materializer, result, re_use_case)
+        .await
+    {
+        Ok(lease) => lease,
+        Err(MaterializeDepFilesError::NotFound) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
 
     let dep_files = declared_dep_files.read(fs, result).buck_error_context(
@@ -2362,7 +2298,6 @@ async fn eagerly_compute_fingerprints(
     result: &ActionOutputs,
 ) -> buck2_error::Result<StoredFingerprints> {
     let dep_files = read_dep_files(
-        false,
         declared_dep_files,
         result,
         artifact_fs,
@@ -2745,7 +2680,7 @@ impl DeclaredDepFiles {
         }
 
         if artifacts.is_empty() {
-            return Ok(ReadLease::noop());
+            return Ok(ReadLease::empty());
         }
 
         let response = materializer
@@ -2897,6 +2832,7 @@ impl ConcreteDepFiles {
             }
 
             let path = ForwardRelativePathNormalizer::normalize_path(line)
+                .categorize_input()
                 .buck_error_context("Invalid line encountered in dep file")?;
 
             if let Err(e) = Self::add_path_to_selector(path, &mut selector, fs, builder) {
@@ -3491,7 +3427,6 @@ mod tests {
             )),
         });
         let read_back = written_and_read_back(&computed).await;
-        assert!(read_back.has_signatures());
         match &read_back.declared {
             DepFileDeclaration::Live {
                 input_signatures, ..

@@ -25,9 +25,9 @@ use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
 use jiff::Timestamp;
 
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
-use crate::materializers::v2::symlink_targets::LinkTypes;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::entry::ArtifactMetadata;
+use crate::materializer::symlink_targets::LinkTypes;
 use crate::sqlite::tables::materializer_state_table::MaterializerStateSqliteTable;
 
 /// Hand-maintained schema version for the materializer state sqlite db.
@@ -217,6 +217,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::materializer::entry::DiskEntry;
 
     fn artifact_metadata_eq(a: &ArtifactMetadata, b: &ArtifactMetadata) -> bool {
         match (a, b) {
@@ -343,9 +344,10 @@ mod tests {
 
         for (path, entry) in artifacts.iter() {
             table
-                .insert(
+                .insert_disk_entry(
                     path,
-                    &entry.metadata,
+                    &DiskEntry::from_action(&entry.metadata),
+                    &entry.links,
                     entry.last_access_time,
                     entry.classification,
                 )
@@ -437,9 +439,10 @@ mod tests {
             assert_metadata_matches(db.tables.created_by_table.read_all()?, &metadatas[0]);
 
             db.materializer_state_table()
-                .insert(
+                .insert_disk_entry(
                     &path,
-                    &artifact_metadata,
+                    &DiskEntry::from_action(&artifact_metadata),
+                    &LinkTypes::Untyped,
                     timestamp,
                     ArtifactClassification::FinalOutput,
                 )
@@ -474,9 +477,10 @@ mod tests {
             assert_metadata_matches(db.tables.created_by_table.read_all()?, &metadatas[2]);
 
             db.materializer_state_table()
-                .insert(
+                .insert_disk_entry(
                     &path,
-                    &artifact_metadata,
+                    &DiskEntry::from_action(&artifact_metadata),
+                    &LinkTypes::Untyped,
                     timestamp,
                     ArtifactClassification::IntermediateOnly,
                 )

@@ -323,18 +323,12 @@ pub struct BuildReportOpts {
 pub struct BuildReportCollector<'a> {
     artifact_fs: &'a ArtifactFs,
     cell_resolver: &'a CellResolver,
+    opts: &'a BuildReportOpts,
     overall_success: bool,
-    include_unconfigured_section: bool,
     error_cause_cache: BuckMutMap<buck2_error::UniqueRootId, usize>,
     next_cause_index: usize,
     strings: BTreeMap<String, String>,
     failures: BTreeMap<EntryLabel, String>,
-    include_failures: bool,
-    include_package_project_relative_paths: bool,
-    include_artifact_hash_information: bool,
-    exclude_action_error_diagnostics: bool,
-    truncate_error_content: bool,
-    graph_properties_opts: GraphPropertiesOptions,
     total_configured_graph_sketch: Option<VersionedSketcher<ConfiguredTargetLabel>>,
     /// Set on every streaming line, never on the final report. Entries not in it read
     /// `IN_PROGRESS` rather than `SUCCESS`.
@@ -362,30 +356,21 @@ impl<'a> BuildReportCollector<'a> {
     fn new(
         artifact_fs: &'a ArtifactFs,
         cell_resolver: &'a CellResolver,
-        include_unconfigured_section: bool,
-        include_failures: bool,
-        include_package_project_relative_paths: bool,
-        include_artifact_hash_information: bool,
-        exclude_action_error_diagnostics: bool,
-        truncate_error_content: bool,
-        graph_properties_opts: GraphPropertiesOptions,
+        opts: &'a BuildReportOpts,
     ) -> Self {
         Self {
             artifact_fs,
             cell_resolver,
+            opts,
             overall_success: true,
-            include_unconfigured_section,
             error_cause_cache: BuckMutMap::default(),
             next_cause_index: 0,
             strings: BTreeMap::default(),
             failures: BTreeMap::default(),
-            include_failures,
-            include_package_project_relative_paths,
-            include_artifact_hash_information,
-            exclude_action_error_diagnostics,
-            truncate_error_content,
-            graph_properties_opts,
-            total_configured_graph_sketch: if graph_properties_opts.total_configured_graph_sketch {
+            total_configured_graph_sketch: if opts
+                .graph_properties_opts
+                .total_configured_graph_sketch
+            {
                 Some(VersionedSketcher::new())
             } else {
                 None
@@ -401,12 +386,7 @@ impl<'a> BuildReportCollector<'a> {
         artifact_fs: &'a ArtifactFs,
         cell_resolver: &'a CellResolver,
         project_root: &ProjectRoot,
-        include_unconfigured_section: bool,
-        include_failures: bool,
-        include_package_project_relative_paths: bool,
-        include_artifact_hash_information: bool,
-        exclude_action_error_diagnostics: bool,
-        truncate_error_content: bool,
+        opts: &'a BuildReportOpts,
         configured: &BTreeMap<ConfiguredProvidersLabel, Option<ConfiguredBuildTargetResult>>,
         configured_to_pattern_modifiers: &BuckMutMap<ConfiguredProvidersLabel, BTreeSet<Modifiers>>,
         other_errors: &BTreeMap<Option<ProvidersLabel>, Vec<buck2_error::Error>>,
@@ -414,19 +394,8 @@ impl<'a> BuildReportCollector<'a> {
         detailed_metrics: Option<DetailedAggregatedMetrics>,
         action_graph_sketch_result: Option<ActionGraphSketchResult>,
         artifact_path_sketch_result: Option<ArtifactPathSketchResult>,
-        graph_properties_opts: GraphPropertiesOptions,
     ) -> Result<BuildReport, BuildReportGenerationError> {
-        let mut this = Self::new(
-            artifact_fs,
-            cell_resolver,
-            include_unconfigured_section,
-            include_failures,
-            include_package_project_relative_paths,
-            include_artifact_hash_information,
-            exclude_action_error_diagnostics,
-            truncate_error_content,
-            graph_properties_opts,
-        );
+        let mut this = Self::new(artifact_fs, cell_resolver, opts);
         this.finished_builds = finished_builds;
         let mut entries = BTreeMap::new();
 
@@ -474,7 +443,7 @@ impl<'a> BuildReportCollector<'a> {
                 }
             }
         }
-        let log_sketch_cardinalities = graph_properties_opts.log_sketch_cardinalities;
+        let log_sketch_cardinalities = opts.graph_properties_opts.log_sketch_cardinalities;
         if let Some(sketch_result) = artifact_path_sketch_result.as_ref() {
             for (label, sketches) in &sketch_result.per_target_sketches {
                 if let Some(count_sketch) = sketches.count.as_ref() {
@@ -600,30 +569,12 @@ impl<'a> BuildReportCollector<'a> {
         artifact_fs: &'a ArtifactFs,
         cell_resolver: &'a CellResolver,
         project_root: &ProjectRoot,
-        include_unconfigured_section: bool,
-        include_failures: bool,
-        include_package_project_relative_paths: bool,
-        include_artifact_hash_information: bool,
-        exclude_action_error_diagnostics: bool,
-        truncate_error_content: bool,
+        opts: &'a BuildReportOpts,
         bxl_label: &BxlFunctionLabel,
         errors: &[buck2_error::Error],
         detailed_metrics: Option<DetailedAggregatedMetrics>,
-        _action_graph_sketch_result: Option<ActionGraphSketchResult>,
-        _artifact_path_sketch_result: Option<ArtifactPathSketchResult>,
-        graph_properties_opts: GraphPropertiesOptions,
     ) -> Result<BuildReport, BuildReportGenerationError> {
-        let mut this = Self::new(
-            artifact_fs,
-            cell_resolver,
-            include_unconfigured_section,
-            include_failures,
-            include_package_project_relative_paths,
-            include_artifact_hash_information,
-            exclude_action_error_diagnostics,
-            truncate_error_content,
-            graph_properties_opts,
-        );
+        let mut this = Self::new(artifact_fs, cell_resolver, opts);
         let mut entries = BTreeMap::new();
         let all_error_reports: Vec<ErrorReport> = errors.iter().map(ErrorReport::from).collect();
 
@@ -768,15 +719,16 @@ impl<'a> BuildReportCollector<'a> {
     ) -> buck2_error::Result<BuildReportEntry> {
         // NOTE: if we're actually building a thing, then the package path must exist, but be
         // conservative and don't crash the overall processing if that happens.
-        let package_project_relative_path = if self.include_package_project_relative_paths {
-            self.cell_resolver
-                .resolve_path(target_with_modifiers.target_label.pkg().as_cell_path())
-                .ok()
-        } else {
-            None
-        };
+        let package_project_relative_path =
+            if self.opts.unstable_include_package_project_relative_paths {
+                self.cell_resolver
+                    .resolve_path(target_with_modifiers.target_label.pkg().as_cell_path())
+                    .ok()
+            } else {
+                None
+            };
 
-        let mut unconfigured_report = if self.include_unconfigured_section {
+        let mut unconfigured_report = if self.opts.print_unconfigured_section {
             Some(MaybeConfiguredBuildReportEntry::default())
         } else {
             None
@@ -885,7 +837,7 @@ impl<'a> BuildReportCollector<'a> {
                 Ok(artifacts) => {
                     if artifacts.provider_type == BuildProviderType::Default {
                         for (artifact, value) in artifacts.values.iter() {
-                            if self.include_artifact_hash_information {
+                            if self.opts.unstable_include_artifact_hash_information {
                                 update_artifact_info(
                                     &mut configured_report.artifact_info,
                                     provider_name.dupe(),
@@ -925,7 +877,7 @@ impl<'a> BuildReportCollector<'a> {
                 if let Some(configured_graph_sketch) =
                     graph_properties.configured.configured_graph_sketch.as_ref()
                 {
-                    if self.graph_properties_opts.configured_graph_sketch {
+                    if self.opts.graph_properties_opts.configured_graph_sketch {
                         configured_report.configured_graph_sketch =
                             Some(configured_graph_sketch.serialize());
                     }
@@ -937,7 +889,10 @@ impl<'a> BuildReportCollector<'a> {
 
                 if let Some(retained_analysis_memory_sketch) =
                     graph_properties.retained_analysis_memory_sketch.as_ref()
-                    && self.graph_properties_opts.retained_analysis_memory_sketch
+                    && self
+                        .opts
+                        .graph_properties_opts
+                        .retained_analysis_memory_sketch
                 {
                     configured_report.retained_analysis_memory_sketch =
                         Some(retained_analysis_memory_sketch.serialize());
@@ -945,7 +900,7 @@ impl<'a> BuildReportCollector<'a> {
 
                 if let Some(peak_analysis_memory_sketch) =
                     graph_properties.peak_analysis_memory_sketch.as_ref()
-                    && self.graph_properties_opts.peak_analysis_memory_sketch
+                    && self.opts.graph_properties_opts.peak_analysis_memory_sketch
                 {
                     configured_report.peak_analysis_memory_sketch =
                         Some(peak_analysis_memory_sketch.serialize());
@@ -953,7 +908,7 @@ impl<'a> BuildReportCollector<'a> {
 
                 if let Some(peak_load_memory_sketch) =
                     graph_properties.peak_load_memory_sketch.as_ref()
-                    && self.graph_properties_opts.peak_load_memory_sketch
+                    && self.opts.graph_properties_opts.peak_load_memory_sketch
                 {
                     configured_report.peak_load_memory_sketch =
                         Some(peak_load_memory_sketch.serialize());
@@ -1018,7 +973,7 @@ impl<'a> BuildReportCollector<'a> {
                 error_report.message
             };
             // Apply truncation if enabled
-            let message = if self.truncate_error_content {
+            let message = if self.opts.unstable_truncate_error_content {
                 buck2_util::truncate::truncate(&message, MAX_ERROR_CONTENT_BYTES)
             } else {
                 message
@@ -1039,8 +994,10 @@ impl<'a> BuildReportCollector<'a> {
                         e,
                         self,
                         ActionErrorBuildOptions {
-                            exclude_action_error_diagnostics: self.exclude_action_error_diagnostics,
-                            truncate_error_content: self.truncate_error_content,
+                            exclude_action_error_diagnostics: self
+                                .opts
+                                .unstable_exclude_action_error_diagnostics,
+                            truncate_error_content: self.opts.unstable_truncate_error_content,
                         },
                     )
                 }),
@@ -1099,7 +1056,7 @@ impl<'a> BuildReportCollector<'a> {
             });
         }
 
-        if self.include_failures {
+        if self.opts.unstable_include_failures_build_report {
             // Order is deterministic now, so picking the last one is fine. Also, we checked that
             // there was at least one error above.
             //
@@ -1250,12 +1207,7 @@ pub fn write_build_report(
         artifact_fs,
         cell_resolver,
         project_root,
-        opts.print_unconfigured_section,
-        opts.unstable_include_failures_build_report,
-        opts.unstable_include_package_project_relative_paths,
-        opts.unstable_include_artifact_hash_information,
-        opts.unstable_exclude_action_error_diagnostics,
-        opts.unstable_truncate_error_content,
+        &opts,
         configured,
         configured_to_pattern_modifiers,
         other_errors,
@@ -1263,7 +1215,6 @@ pub fn write_build_report(
         detailed_metrics,
         action_graph_sketch_result,
         artifact_path_sketch_result,
-        opts.graph_properties_opts,
     )?;
     build_report.test_exit_code = test_exit_code;
 
@@ -1285,26 +1236,16 @@ pub fn write_bxl_build_report(
     bxl_label: &BxlFunctionLabel,
     errors: &[buck2_error::Error],
     detailed_metrics: Option<DetailedAggregatedMetrics>,
-    action_graph_sketch_result: Option<ActionGraphSketchResult>,
-    artifact_path_sketch_result: Option<ArtifactPathSketchResult>,
 ) -> Result<Option<String>, buck2_error::Error> {
     let build_report = BuildReportCollector::convert_bxl(
         trace_id,
         artifact_fs,
         cell_resolver,
         project_root,
-        opts.print_unconfigured_section,
-        opts.unstable_include_failures_build_report,
-        opts.unstable_include_package_project_relative_paths,
-        opts.unstable_include_artifact_hash_information,
-        opts.unstable_exclude_action_error_diagnostics,
-        opts.unstable_truncate_error_content,
+        &opts,
         bxl_label,
         errors,
         detailed_metrics,
-        action_graph_sketch_result,
-        artifact_path_sketch_result,
-        opts.graph_properties_opts,
     )?;
 
     write_or_serialize_build_report(
@@ -1335,12 +1276,7 @@ pub fn stream_build_report(
         artifact_fs,
         cell_resolver,
         project_root,
-        opts.print_unconfigured_section,
-        opts.unstable_include_failures_build_report,
-        opts.unstable_include_package_project_relative_paths,
-        opts.unstable_include_artifact_hash_information,
-        opts.unstable_exclude_action_error_diagnostics,
-        opts.unstable_truncate_error_content,
+        &opts,
         configured,
         configured_to_pattern_modifiers,
         other_errors,
@@ -1348,7 +1284,6 @@ pub fn stream_build_report(
         detailed_metrics,
         action_graph_sketch_result,
         artifact_path_sketch_result,
-        opts.graph_properties_opts,
     )?;
 
     let serialized_build_report = Some(serde_json::to_string(&build_report)?);
@@ -1524,5 +1459,102 @@ pub async fn maybe_stream_build_reports<T>(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn re_error_info_in_action_event_and_report() {
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+    use buck2_core::target::label::label::TargetLabel;
+    use buck2_error::source_location::SourceLocation;
+    use serde_json::json;
+
+    let cells = CellResolver::testing_with_name_and_path(
+        CellName::testing_new("root"),
+        CellRootPathBuf::testing_new(""),
+    );
+    let root = ProjectRootTemp::new().unwrap();
+    let fs = ArtifactFs::new(
+        cells.clone(),
+        BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new(
+            "buck-out/v2".to_owned(),
+        )),
+        root.path().clone(),
+    );
+    let opts = BuildReportOpts {
+        print_unconfigured_section: false,
+        unstable_include_failures_build_report: false,
+        unstable_include_package_project_relative_paths: false,
+        unstable_include_artifact_hash_information: false,
+        unstable_build_report_filename: String::new(),
+        graph_properties_opts: GraphPropertiesOptions::default(),
+        unstable_streaming_build_report_filename: String::new(),
+        unstable_exclude_action_error_diagnostics: true,
+        unstable_truncate_error_content: true,
+    };
+    let mut collector = BuildReportCollector::new(&fs, &cells, &opts);
+    for info in [
+        None,
+        Some(buck2_data::ReErrorInfo {
+            domain: "nativelink.com".to_owned(),
+            reason: "ACTION_OOM_KILLED".to_owned(),
+        }),
+    ] {
+        let tag = buck2_error::ErrorTag::ReResourceExhausted;
+        let status = buck2_data::command_execution::Error {
+            stage: "remote_call_error".to_owned(),
+            error: "ACTION_OOM_KILLED".to_owned(),
+            tags: vec![tag as i32],
+            re_error_info: info.clone(),
+        };
+        let command = buck2_data::CommandExecution {
+            details: Some(Default::default()),
+            status: Some(status.into()),
+            ..Default::default()
+        };
+        let event = buck2_data::ActionError {
+            error: Some(buck2_data::CommandExecutionError {}.into()),
+            last_command: Some(command.clone()),
+            ..Default::default()
+        };
+        let span = buck2_data::ActionExecutionEnd {
+            commands: vec![command],
+            ..Default::default()
+        };
+        for status in [
+            &json!(event)["last_command"]["status"]["Error"],
+            &json!(span)["commands"][0]["status"]["Error"],
+        ] {
+            assert_eq!(status["tags"], json!([1308]));
+            assert_eq!(status["re_error_info"], json!(info));
+        }
+        let error = buck2_error::Error::new(
+            "ACTION_OOM_KILLED".to_owned(),
+            tag,
+            SourceLocation::new(file!(), line!()),
+            Some(event),
+        );
+        let errors = collector.convert_error_list(
+            &[error],
+            EntryLabel::Target(TargetLabelWithModifiers {
+                target_label: TargetLabel::testing_parse("root//:probe"),
+                modifiers: Modifiers::new(None),
+            }),
+        );
+        let report = json!(errors);
+        let content = report[0]["action_error"]["error_content"].as_str().unwrap();
+        assert_eq!(
+            collector.strings[content],
+            "Internal error (stage: remote_call_error): ACTION_OOM_KILLED"
+        );
+        assert_eq!(report[0]["error_tags"], json!(["RE_RESOURCE_EXHAUSTED"]));
+        assert_eq!(
+            report[0]["action_error"].get("re_error_info"),
+            info.map(|i| json!(i)).as_ref()
+        );
     }
 }

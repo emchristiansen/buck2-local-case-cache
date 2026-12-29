@@ -445,14 +445,6 @@ where
                     buck2_data::instant_event::Data::TestResult(result) => {
                         self.handle_test_result(result, event).await
                     }
-                    buck2_data::instant_event::Data::TagEvent(tags) => {
-                        if tags.tags.contains(&"which-dice:Legacy".to_owned()) {
-                            self.handle_stderr("Note: using deprecated legacy dice.")
-                                .await?;
-                        }
-
-                        Ok(())
-                    }
                     buck2_data::instant_event::Data::ActionError(error) => {
                         self.handle_action_error(error).await
                     }
@@ -491,6 +483,9 @@ where
         _command: &buck2_data::CommandStart,
         event: &BuckEvent,
     ) -> buck2_error::Result<()> {
+        if !self.verbosity.print_status() {
+            return Ok(());
+        }
         if cfg!(fbcode_build) {
             echo!(
                 "Buck UI: https://www.internalfb.com/buck2/{}",
@@ -531,12 +526,14 @@ where
             }
         }
 
-        if let Some(re) = self
-            .observer()
-            .re_state()
-            .render_header(snapshots, DrawMode::Final)
-        {
-            echo!("{}", re)?;
+        if self.verbosity.print_status() {
+            if let Some(re) = self
+                .observer()
+                .re_state()
+                .render_header(snapshots, DrawMode::Final)
+            {
+                echo!("{}", re)?;
+            }
         }
 
         if let Some(test_session) = &self.observer().session_info().test_session {

@@ -45,6 +45,7 @@ use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::write_action_cache::WriteActionCache;
 use buck2_execute::knobs::ExecutorGlobalKnobs;
 use buck2_execute::materialize::materializer::Materializer;
+use buck2_execute::re::invocation_re_settings::resolve_unspecified_use_case;
 use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::manager::ReConnectionHandle;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
@@ -95,6 +96,8 @@ pub struct CommandExecutorFactory {
     cache_upload_permission_checker: Arc<ActionCacheUploadPermissionChecker>,
     fallback_tracker: Arc<FallbackTracker>,
     re_use_case_override: Option<RemoteExecutorUseCase>,
+    re_budget_entity_override: Option<Arc<str>>,
+    re_use_case_when_unspecified: RemoteExecutorUseCase,
     /// What every executor handed out attributes its materializer-side CAS traffic to, whatever
     /// use case its RE work runs under: reading happens for the command, on the machine running
     /// it, while the RE request and the uploads that feed it belong to the action's executor
@@ -105,6 +108,7 @@ pub struct CommandExecutorFactory {
     output_trees_download_config: OutputTreesDownloadConfig,
     daemon_id: DaemonId,
     user_version: Option<String>,
+    tenant_instance_id: String,
 }
 
 impl CommandExecutorFactory {
@@ -126,12 +130,15 @@ impl CommandExecutorFactory {
         materialize_failed_inputs: bool,
         materialize_failed_outputs: bool,
         re_use_case_override: Option<RemoteExecutorUseCase>,
+        re_budget_entity_override: Option<Arc<str>>,
+        re_use_case_when_unspecified: RemoteExecutorUseCase,
         invocation_re_use_case: RemoteExecutorUseCase,
         memory_tracker: Option<MemoryTrackerHandle>,
         incremental_db_state: Arc<IncrementalDbState>,
         output_trees_download_config: OutputTreesDownloadConfig,
         daemon_id: DaemonId,
         user_version: Option<String>,
+        tenant_instance_id: String,
     ) -> Self {
         let cache_upload_permission_checker = Arc::new(ActionCacheUploadPermissionChecker::new());
         let revision = Arc::new(LazyVcsRevision::new(project_root.root().to_owned()));
@@ -157,12 +164,15 @@ impl CommandExecutorFactory {
             cache_upload_permission_checker,
             fallback_tracker: Arc::new(FallbackTracker::new()),
             re_use_case_override,
+            re_budget_entity_override,
+            re_use_case_when_unspecified,
             invocation_re_use_case,
             memory_tracker,
             incremental_db_state,
             output_trees_download_config,
             daemon_id,
             user_version,
+            tenant_instance_id,
         }
     }
 
@@ -170,8 +180,14 @@ impl CommandExecutorFactory {
         &self,
         use_case: RemoteExecutorUseCase,
     ) -> ManagedRemoteExecutionClient {
-        let use_case = self.re_use_case_override.unwrap_or(use_case);
-        self.re_connection.get_client().with_use_case(use_case)
+        let use_case = resolve_unspecified_use_case(
+            self.re_use_case_override.unwrap_or(use_case),
+            self.re_use_case_when_unspecified,
+        );
+        self.re_connection
+            .get_client()
+            .with_use_case(use_case)
+            .with_budget_entity_override(self.re_budget_entity_override.dupe())
     }
 }
 
@@ -215,6 +231,7 @@ impl HasCommandExecutor for CommandExecutorFactory {
                 self.memory_tracker.dupe(),
                 self.daemon_id.dupe(),
                 self.user_version.clone(),
+                self.tenant_instance_id.clone(),
                 self.invocation_re_use_case,
             )
         };

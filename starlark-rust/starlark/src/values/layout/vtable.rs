@@ -60,10 +60,10 @@ use crate::values::layout::heap::repr::AValueHeader;
 use crate::values::layout::heap::repr::AValueRepr;
 use crate::values::layout::value_alloc_size::ValueAllocSize;
 use crate::values::starlark_type_id::StarlarkTypeId;
+use crate::values::traits::IterNextPair;
 use crate::values::traits::StarlarkValueVTable;
 use crate::values::traits::StarlarkValueVTableGet;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// Untyped raw pointer to `StarlarkValue` without vtable.
 ///
@@ -622,6 +622,11 @@ impl<'v> AValueDynFull<'v> {
     }
 
     #[inline]
+    pub(crate) fn iter_next_pair(self, index: usize, heap: Heap<'v>) -> IterNextPair<'v> {
+        (self.avalue.vtable.starlark_value.iter_next_pair)(self.value, index, heap)
+    }
+
+    #[inline]
     pub(crate) fn iter_size_hint(self, index: usize) -> (usize, Option<usize>) {
         (self.avalue.vtable.starlark_value.iter_size_hint)(self.value, index)
     }
@@ -748,24 +753,5 @@ impl<'v> AValueDynFull<'v> {
     #[inline]
     pub(crate) fn write_hash(self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
         (self.avalue.vtable.starlark_value.write_hash)(self.value, hasher)
-    }
-
-    #[inline]
-    pub(crate) fn type_matches_value(self, value: Value<'v>) -> bool {
-        (self.avalue.vtable.starlark_value.type_matches_value)(
-            self.avalue.value,
-            self.value,
-            value,
-            Private,
-        )
-    }
-
-    #[inline]
-    pub(crate) fn as_type_compiled_dyn(self) -> Option<&'v dyn TypeCompiledDyn> {
-        (self.avalue.vtable.starlark_value.as_type_compiled_dyn)(
-            self.avalue.value,
-            self.value,
-            Private,
-        )
     }
 }

@@ -62,6 +62,7 @@ pub struct RemoteExecutionError {
     pub code: TCode,
     #[allocative(skip)]
     pub group: TCodeReasonGroup,
+    pub re_error_info: Option<buck2_data::ReErrorInfo>,
 }
 
 impl TypedContext for RemoteExecutionError {
@@ -83,8 +84,10 @@ fn re_error(
     message: String,
     code: TCode,
     group: TCodeReasonGroup,
+    re_error_info: Option<buck2_data::ReErrorInfo>,
 ) -> buck2_error::Error {
     let re_error = RemoteExecutionError {
+        re_error_info,
         re_action: re_action.to_owned(),
         re_session_id: re_session_id.to_owned(),
         message,
@@ -117,10 +120,14 @@ pub(crate) fn with_error_handler<T>(
                 ));
             }
 
-            let (code, group) = e
-                .downcast_ref::<REClientError>()
-                .map_or((TCode::UNKNOWN, TCodeReasonGroup::UNKNOWN), |e| {
-                    (e.code, e.group)
+            let client_error = e.downcast_ref::<REClientError>();
+            let code = client_error.map_or(TCode::UNKNOWN, |e| e.code);
+            let group = client_error.map_or(TCodeReasonGroup::UNKNOWN, |e| e.group);
+            let re_error_info = client_error
+                .and_then(|e| e.re_error_info.as_ref())
+                .map(|info| buck2_data::ReErrorInfo {
+                    domain: info.domain.clone(),
+                    reason: info.reason.clone(),
                 });
 
             Err(re_error(
@@ -129,6 +136,7 @@ pub(crate) fn with_error_handler<T>(
                 format!("{e:#}"),
                 code,
                 group,
+                re_error_info,
             ))
         }
     }
@@ -143,12 +151,51 @@ pub(crate) fn test_re_error_with_group(
     code: TCode,
     group: TCodeReasonGroup,
 ) -> buck2_error::Error {
-    re_error("test", "test", message.to_owned(), code, group)
+    re_error("test", "test", message.to_owned(), code, group, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn re_error_info_in_command_status() {
+        let mut diagnostic = None;
+        for re_error_info in [
+            None,
+            Some(remote_execution::ReErrorInfo {
+                domain: "nativelink.com".to_owned(),
+                reason: "ACTION_OOM_KILLED".to_owned(),
+            }),
+        ] {
+            let client = REClientError {
+                message: "ACTION_OOM_KILLED".to_owned(),
+                code: TCode::RESOURCE_EXHAUSTED,
+                re_error_info: re_error_info.clone(),
+                ..Default::default()
+            };
+            let error = with_error_handler::<()>(
+                "Execute",
+                "session",
+                Err(anyhow::Error::new(client).context("stream")),
+            )
+            .unwrap_err();
+            let status =
+                crate::execute::result::command_execution_error_proto("remote_call_error", &error);
+            assert!(status.tags.contains(&1308));
+            assert_eq!(
+                &status.error,
+                diagnostic.get_or_insert_with(|| status.error.clone())
+            );
+            assert_eq!(
+                status.re_error_info,
+                re_error_info.map(|info| buck2_data::ReErrorInfo {
+                    domain: info.domain,
+                    reason: info.reason,
+                })
+            );
+        }
+    }
 
     #[test]
     fn test_extract_re_error() {
@@ -158,6 +205,7 @@ mod tests {
             "test".to_owned(),
             TCode::UNKNOWN,
             TCodeReasonGroup::UNKNOWN,
+            None,
         );
 
         let err = error.find_typed_context::<RemoteExecutionError>().unwrap();

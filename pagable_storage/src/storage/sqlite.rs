@@ -52,6 +52,11 @@ use crate::storage::key_filter::KeyFilter;
 
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
+/// The page size of the value files and of the key files.
+const PAGE_SIZE: usize = 8192;
+/// The longest row, as stored, that fits in a page of a value file. SQLite puts what does
+/// not fit of a longer row on pages of its own.
+const MAX_ROW_IN_PAGE: usize = PAGE_SIZE - 39;
 /// A stored row starts with the lengths of its data and of its list of references, and its
 /// check byte.
 const ROW_HEADER_LEN: usize = 17;
@@ -67,6 +72,27 @@ const _: () = assert!(NUM_SHARDS <= 1 << SHARD_BITS);
 /// 255 in 256 of the rows it could name.
 fn check_byte_of(content: ContentHash) -> u8 {
     (content.get() >> 120) as u8
+}
+
+/// Whether a row of `len` bytes as stored is a long one: too long for a page of a value file.
+///
+/// A store opened with [`SqliteOptions::long_row_files`] keeps a shard's long rows in a value
+/// file of their own. They are most of a store's bytes and few of its rows, and a command
+/// reads few of them. In one file with the short rows, they lie between the rows a command
+/// does read, and reading those brings pages of theirs into memory as well: the kernel reads
+/// ahead of the page it is asked for, and a file system that compresses reads a whole
+/// compressed extent for any page of it.
+#[inline]
+fn is_long_row(len: usize) -> bool {
+    len > MAX_ROW_IN_PAGE
+}
+
+/// Whether `id` is the id of a long row, in a store with long-row files. A shard of such a
+/// store gives its short rows odd ids and its long rows even ones, so that a row's id says
+/// which of the shard's value files the row is in.
+#[inline]
+fn is_long_row_id(id: u64) -> bool {
+    id.is_multiple_of(2)
 }
 
 /// Where a row is: its shard, and its row id in that shard's value file. With it goes the
@@ -270,8 +296,11 @@ fn retain_read_transactions() -> bool {
 const INSERT_KEY_SQL: &str =
     "INSERT OR IGNORE INTO keys.pagable_keys (key_lo, key_hi, id) VALUES (?1, ?2, ?3)";
 const INSERT_VALUE_SQL: &str = "INSERT INTO pagable_data (id, value) VALUES (?1, ?2)";
+const INSERT_LONG_VALUE_SQL: &str =
+    "INSERT INTO long_rows.pagable_data (id, value) VALUES (?1, ?2)";
 const FIND_ID_SQL: &str = "SELECT id FROM keys.pagable_keys WHERE key_lo = ?1 AND key_hi = ?2";
 const FETCH_VALUE_SQL: &str = "SELECT value FROM pagable_data WHERE id = ?1";
+const FETCH_LONG_VALUE_SQL: &str = "SELECT value FROM long_rows.pagable_data WHERE id = ?1";
 const CREATE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
         id INTEGER PRIMARY KEY,
         value BLOB NOT NULL
@@ -282,6 +311,20 @@ const CREATE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
         id INTEGER NOT NULL,
         PRIMARY KEY (key_hi, key_lo)
     ) WITHOUT ROWID;";
+const CREATE_LONG_ROW_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS long_rows.pagable_data (
+        id INTEGER PRIMARY KEY,
+        value BLOB NOT NULL
+    );";
+
+/// More than the header SQLite puts before a row's value to make the record it stores.
+const RECORD_HEADER_ALLOWANCE: usize = 16;
+
+/// The most bytes a row may be stored as for SQLite to take it on `conn`. SQLite fails the
+/// write of a longer one, and a shard takes no row after a write of its own has failed.
+fn max_row_bytes(conn: &Connection) -> anyhow::Result<usize> {
+    let record_bytes = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?;
+    Ok((record_bytes as usize).saturating_sub(RECORD_HEADER_ALLOWANCE))
+}
 
 /// A key lookup the page cache served takes a few microseconds; one that read the disk, the
 /// length of a read.
@@ -393,6 +436,16 @@ impl Drop for KeyReadAhead {
     }
 }
 
+/// What a store does only if it is opened to.
+#[derive(Clone, Copy, Default)]
+pub struct SqliteOptions {
+    /// A shard's key file is read into the page cache whole once key lookups in it have
+    /// started going to disk.
+    pub key_read_ahead: bool,
+    /// Each shard keeps its long rows ([`is_long_row`]) in a second value file.
+    pub long_row_files: bool,
+}
+
 /// SQLite-backed storage backend for pagable data.
 ///
 /// This storage implementation persists paged-out data to SQLite database files.
@@ -421,6 +474,12 @@ impl Drop for KeyReadAhead {
 /// the next unused one, or the id of the row with the same content if the shard
 /// was handed that before, also when that row was dropped before it was written.
 /// See [`ShardInner::enqueue`].
+///
+/// A row is not verified when it is read: its check byte tells it from another row, not from
+/// the same row with changed content. Nothing in the files records who wrote them either. The
+/// store relies on its directory instead: only the process that created the store writes
+/// there, and no later process is given the same files. buck2 gives each daemon a directory of
+/// its own under `buck-out`, which the user can write to.
 pub struct SqliteBackedPagableStorage {
     shards: Vec<Shard>,
     /// Shared with every shard; see [`ShardInner::next_seq`].
@@ -429,6 +488,8 @@ pub struct SqliteBackedPagableStorage {
     storage_context: StorageContext,
     /// Reads retried after waiting `BUSY_TIMEOUT` for a shard's lock.
     busy_read_retries: AtomicU64,
+    /// The most bytes a row may be stored as; see [`max_row_bytes`].
+    max_row_bytes: usize,
 }
 
 struct Shard {
@@ -450,6 +511,8 @@ struct ShardInner {
     write_state: Mutex<ShardWriteState>,
     /// The condition variable to signal the writer thread.
     write_state_changed: Condvar,
+    /// [`SqliteOptions::long_row_files`].
+    long_row_files: bool,
 }
 
 /// Content hashes are hashes already.
@@ -511,6 +574,9 @@ struct ShardWriteState {
     /// The id the next row takes whose key the shard was not handed before. An id is given
     /// to rows with one key only: to a row, and again to a row with its key if the first
     /// was dropped before it was written.
+    ///
+    /// In a store with long-row files this is odd, and a long row takes the even id above
+    /// it; see [`is_long_row_id`].
     next_id: u64,
     /// Says of a key that no row with it was ever handed to the shard, or that one may have
     /// been.
@@ -647,6 +713,11 @@ fn key_file_path(path: &Path) -> PathBuf {
     path.with_extension("keys.db")
 }
 
+/// Where the value file for long rows of the shard whose value file is `path` lives.
+fn long_row_file_path(path: &Path) -> PathBuf {
+    path.with_extension("long.db")
+}
+
 /// Creates a shard's key file, asking the file system not to compress it.
 ///
 /// A key file is hashes, which hardly compress, and a key lookup wants one page of it.
@@ -721,7 +792,7 @@ fn set_no_copy_on_write(_file: &File) -> io::Result<()> {
 }
 
 impl ConnectionPool {
-    fn open(path: &Path, num_readers: usize, key_read_ahead: bool) -> anyhow::Result<Self> {
+    fn open(path: &Path, num_readers: usize, options: SqliteOptions) -> anyhow::Result<Self> {
         let writer = Connection::open(path)?;
         Self::init_pragmas(&writer)?;
         Self::init_writer_pragmas(&writer)?;
@@ -729,6 +800,10 @@ impl ConnectionPool {
         Self::attach_key_file(&writer, path)?;
         Self::keep_key_pages_until_commit(&writer)?;
         writer.execute_batch(CREATE_TABLES_SQL)?;
+        if options.long_row_files {
+            Self::attach_long_row_file(&writer, path)?;
+            writer.execute_batch(CREATE_LONG_ROW_TABLE_SQL)?;
+        }
 
         // Readers load the schema with their first statement and keep it. One
         // that loaded it before the table existed, or that first loads it while
@@ -745,6 +820,10 @@ impl ConnectionPool {
             )?;
             Self::init_pragmas(&reader)?;
             reader.prepare_cached(FETCH_VALUE_SQL)?;
+            if options.long_row_files {
+                Self::attach_long_row_file(&reader, path)?;
+                reader.prepare_cached(FETCH_LONG_VALUE_SQL)?;
+            }
             readers.push(parking_lot::Mutex::new(reader));
         }
 
@@ -762,7 +841,8 @@ impl ConnectionPool {
             readers,
             next_reader: AtomicUsize::new(0),
             read_timeout_ms: AtomicU64::new(BUSY_TIMEOUT.as_millis() as u64),
-            key_read_ahead: key_read_ahead
+            key_read_ahead: options
+                .key_read_ahead
                 .then(|| File::open(key_file_path(path)).map(KeyReadAhead::new))
                 .transpose()?,
         })
@@ -776,11 +856,27 @@ impl ConnectionPool {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("key file path {key_file:?} is not UTF-8"))?;
         conn.execute("ATTACH DATABASE ?1 AS keys", [key_file])?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA keys.synchronous=OFF;
             PRAGMA keys.journal_mode=OFF;
-            PRAGMA keys.page_size=8192;",
-        )?;
+            PRAGMA keys.page_size={PAGE_SIZE};"
+        ))?;
+        Ok(())
+    }
+
+    /// Makes the shard's value file for long rows, which sits beside its value file as
+    /// `<shard>.long.db`, part of `conn` under the name `long_rows`.
+    fn attach_long_row_file(conn: &Connection, path: &Path) -> anyhow::Result<()> {
+        let file = long_row_file_path(path);
+        let file = file
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("value file path {file:?} is not UTF-8"))?;
+        conn.execute("ATTACH DATABASE ?1 AS long_rows", [file])?;
+        conn.execute_batch(&format!(
+            "PRAGMA long_rows.synchronous=OFF;
+            PRAGMA long_rows.journal_mode=OFF;
+            PRAGMA long_rows.page_size={PAGE_SIZE};"
+        ))?;
         Ok(())
     }
 
@@ -799,11 +895,11 @@ impl ConnectionPool {
     }
 
     fn init_pragmas(conn: &Connection) -> anyhow::Result<()> {
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA synchronous=OFF;
             PRAGMA journal_mode=OFF;
-            PRAGMA page_size=8192;",
-        )?;
+            PRAGMA page_size={PAGE_SIZE};"
+        ))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(())
     }
@@ -884,11 +980,19 @@ impl Shard {
         shard_id: usize,
         queue_depth: usize,
         next_seq: Arc<AtomicU64>,
-        key_read_ahead: bool,
+        options: SqliteOptions,
     ) -> anyhow::Result<Self> {
-        let conns = ConnectionPool::open(path, num_readers, key_read_ahead)?;
+        let conns = ConnectionPool::open(path, num_readers, options)?;
         let next_id: i64 = conns.get_readwrite().query_row(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM pagable_data",
+            if options.long_row_files {
+                // The first odd id above every id in the shard's two value files.
+                "SELECT (MAX(
+                    (SELECT COALESCE(MAX(id), 0) FROM pagable_data),
+                    (SELECT COALESCE(MAX(id), 0) FROM long_rows.pagable_data)
+                ) + 1) | 1"
+            } else {
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM pagable_data"
+            },
             [],
             |row| row.get(0),
         )?;
@@ -928,6 +1032,7 @@ impl Shard {
                 error: None,
             }),
             write_state_changed: Condvar::new(),
+            long_row_files: options.long_row_files,
         });
         let writer_inner = inner.clone();
         let writer = std::thread::Builder::new()
@@ -1087,8 +1192,15 @@ impl ShardInner {
             let id = match dropped_id {
                 Some(id) => id,
                 None => {
-                    let id = state.next_id;
-                    state.next_id += 1;
+                    let id = if self.long_row_files {
+                        let id = state.next_id + u64::from(is_long_row(bytes.len()));
+                        state.next_id += 2;
+                        id
+                    } else {
+                        let id = state.next_id;
+                        state.next_id += 1;
+                        id
+                    };
                     // The filter already answers "may hold" for the hash, as it does for a
                     // dropped row whose id is no longer remembered and that is handed over
                     // again. Adding it again would count towards the filter's next part.
@@ -1272,7 +1384,7 @@ impl ShardInner {
         // Declared before the transaction, so released after it has committed.
         let _readers = self.conns.pause_readers()?;
         let tx = conn.transaction()?;
-        insert_items(&tx, items, &self.stop_write)?;
+        insert_items(&tx, items, &self.stop_write, self.long_row_files)?;
         // A key lookup's read transaction holds the shared lock on the key file, which the
         // commit cannot be made under. Held until the commit is done.
         let lookup = self.conns.lookup.lock().expect("lock poisoned");
@@ -1303,12 +1415,11 @@ fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
 impl SqliteBackedPagableStorage {
     /// Creates a new SQLite-backed storage in the given directory.
     pub fn try_new(path: &Path) -> anyhow::Result<Self> {
-        Self::try_new_with_key_read_ahead(path, false)
+        Self::try_new_with(path, SqliteOptions::default())
     }
 
-    /// As [`Self::try_new`]. With `key_read_ahead`, a shard's key file is read into the page
-    /// cache whole once key lookups in it have started going to disk.
-    pub fn try_new_with_key_read_ahead(path: &Path, key_read_ahead: bool) -> anyhow::Result<Self> {
+    /// As [`Self::try_new`], doing what `options` says as well.
+    pub fn try_new_with(path: &Path, options: SqliteOptions) -> anyhow::Result<Self> {
         std::fs::create_dir_all(path)?;
 
         // Readers only serve page-in. Keep the total connection count bounded
@@ -1329,10 +1440,12 @@ impl SqliteBackedPagableStorage {
                     i,
                     queue_depth,
                     next_seq.clone(),
-                    key_read_ahead,
+                    options,
                 )
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Every shard's connections are opened alike.
+        let max_row_bytes = max_row_bytes(&shards[0].inner.conns.get_readwrite())?;
 
         Ok(Self {
             shards,
@@ -1340,6 +1453,7 @@ impl SqliteBackedPagableStorage {
             arcs: DeserializedArcCache::new(),
             storage_context: StorageContext::new(),
             busy_read_retries: AtomicU64::new(0),
+            max_row_bytes,
         })
     }
 
@@ -1386,8 +1500,13 @@ impl SqliteBackedPagableStorage {
                 conn.execute_batch("BEGIN")
                     .map_err(|e| ("begin read transaction", e))?;
             }
+            let long = shard.inner.long_row_files && is_long_row_id(location.id.get());
             let mut fetch_value = conn
-                .prepare_cached(FETCH_VALUE_SQL)
+                .prepare_cached(if long {
+                    FETCH_LONG_VALUE_SQL
+                } else {
+                    FETCH_VALUE_SQL
+                })
                 .map_err(|e| ("prepare", e))?;
             fetch_value
                 .query_row([id], |row| row.get(0))
@@ -1553,6 +1672,15 @@ impl PagableStorage for SqliteBackedPagableStorage {
         let content = data.content_hash();
         let check = check_byte_of(content);
         let bytes = Self::encode_pagable_data(&data, check)?;
+        if bytes.len() > self.max_row_bytes {
+            return Err(anyhow::anyhow!(
+                "A row of {} ({} bytes) is over the {} ({} bytes) that a row of the SQLite paging store can hold",
+                ByteSize::b(bytes.len() as u64).display().iec(),
+                bytes.len(),
+                ByteSize::b(self.max_row_bytes as u64).display().iec(),
+                self.max_row_bytes,
+            ));
+        }
         let shard = self.shard_of_content(content);
         let (id, seq) = self.shards[shard].enqueue((content, bytes))?;
         let id = NonZeroU64::new(id).ok_or_else(|| anyhow::anyhow!("a row was given id 0"))?;
@@ -1633,10 +1761,13 @@ fn hash_from_parts(key_lo: i64, key_hi: i64) -> anyhow::Result<ContentHash> {
 /// key that the shard did not already hold.
 ///
 /// Once `stop` is set no further row is taken. The transaction stays committable either way.
+///
+/// `long_row_files` is [`SqliteOptions::long_row_files`].
 fn insert_items(
     tx: &rusqlite::Transaction<'_>,
     items: &[QueuedRow],
     stop: &AtomicBool,
+    long_row_files: bool,
 ) -> anyhow::Result<()> {
     // Keys are content hashes. Recording them in key order writes each page of the key file
     // once, whatever order their values are in.
@@ -1662,38 +1793,19 @@ fn insert_items(
     // only to a row handed over while a write that a discard cut short was still committing
     // a row equal to it.
     let mut insert_value = tx.prepare_cached(INSERT_VALUE_SQL)?;
+    let mut insert_long_value = long_row_files
+        .then(|| tx.prepare_cached(INSERT_LONG_VALUE_SQL))
+        .transpose()?;
     for (row, taken) in items.iter().zip(taken) {
         if taken {
-            insert_value
-                .execute(rusqlite::params![row.id as i64, row.bytes])
-                .map_err(|error| insert_error(tx, error, row.hash, row.bytes.len()))?;
+            let insert = match &mut insert_long_value {
+                Some(insert_long_value) if is_long_row_id(row.id) => insert_long_value,
+                _ => &mut insert_value,
+            };
+            insert.execute(rusqlite::params![row.id as i64, row.bytes])?;
         }
     }
     Ok(())
-}
-
-#[cold]
-fn insert_error(
-    conn: &Connection,
-    error: rusqlite::Error,
-    hash: ContentHash,
-    value_bytes: usize,
-) -> anyhow::Error {
-    if matches!(
-        &error,
-        rusqlite::Error::SqliteFailure(sqlite_error, _)
-            if sqlite_error.code == rusqlite::ErrorCode::TooBig
-    ) && let Ok(limit) = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
-    {
-        return anyhow::Error::new(error).context(format!(
-            "SQLite rejected the page-out insert of the row with content hash {hash:?}: its serialized value is {} ({} bytes); SQLITE_LIMIT_LENGTH is {} ({} bytes)",
-            ByteSize::b(value_bytes as u64).display().iec(),
-            value_bytes,
-            ByteSize::b(limit as u64).display().iec(),
-            limit,
-        ));
-    }
-    error.into()
 }
 
 #[cfg(test)]
@@ -1889,6 +2001,48 @@ mod tests {
             .err()
             .expect("pending row must report the writer failure");
         assert!(format!("{error:#}").contains("injected write failure"));
+        Ok(())
+    }
+
+    /// Has SQLite take records of at most `record_bytes` in every shard of `storage`, and
+    /// `storage` know it.
+    fn limit_record_bytes(
+        storage: &mut SqliteBackedPagableStorage,
+        record_bytes: i32,
+    ) -> anyhow::Result<()> {
+        for shard in &storage.shards {
+            shard
+                .inner
+                .conns
+                .get_readwrite()
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, record_bytes)?;
+        }
+        storage.max_row_bytes = max_row_bytes(&storage.shards[0].inner.conns.get_readwrite())?;
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_refuses_a_row_over_the_length_limit_and_goes_on_writing() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("row_over_length_limit")?;
+        let mut storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        limit_record_bytes(&mut storage, 100_000)?;
+        let data_stored_as = |bytes: usize| vec![7; bytes - ROW_HEADER_LEN];
+
+        let before = storage.store_data(pagable_data(b"before", Vec::new()))?;
+        let over = data_stored_as(storage.max_row_bytes + 1);
+        let error = storage
+            .store_data(pagable_data(&over, Vec::new()))
+            .expect_err("SQLite does not take the row");
+        assert!(
+            format!("{error:#}").contains("(99985 bytes) is over the 97.6 KiB (99984 bytes)"),
+            "{error:#}"
+        );
+
+        let longest = data_stored_as(storage.max_row_bytes);
+        let longest_key = storage.store_data(pagable_data(&longest, Vec::new()))?;
+        storage.flush()?;
+        assert_eq!(storage.fetch_data_blocking(&before)?.data, b"before");
+        assert_eq!(storage.fetch_data_blocking(&longest_key)?.data, longest);
         Ok(())
     }
 
@@ -2637,48 +2791,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_oversized_insert_reports_value_size_and_limit() -> anyhow::Result<()> {
-        const SQLITE_LENGTH_LIMIT: i32 = 256;
-        const VALUE_BYTES: usize = 512;
-
-        let mut conn = Connection::open_in_memory()?;
-        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
-        conn.execute_batch(CREATE_TABLES_SQL)?;
-        conn.set_limit(
-            rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
-            SQLITE_LENGTH_LIMIT,
-        )?;
-        let tx = conn.transaction()?;
-        let hash = ContentHash::testing_new(1);
-        let items = [QueuedRow {
-            hash,
-            id: 1,
-            bytes: vec![0; VALUE_BYTES],
-        }];
-        let error = insert_items(&tx, &items, &AtomicBool::new(false))
-            .expect_err("SQLite should reject a BLOB larger than SQLITE_LIMIT_LENGTH");
-        let message = format!("{error:#}");
-
-        assert!(
-            message.contains("its serialized value is 512 B (512 bytes)"),
-            "missing value size in error: {message}",
-        );
-        assert!(
-            message.contains(&format!("{hash:?}")),
-            "missing data key in error: {message}",
-        );
-        assert!(
-            message.contains("SQLITE_LIMIT_LENGTH is 256 B (256 bytes)"),
-            "missing SQLite limit in error: {message}",
-        );
-        assert!(
-            message.contains("string or blob too big"),
-            "missing SQLite source error: {message}",
-        );
-        Ok(())
-    }
-
-    #[test]
     fn sqlite_sharded_storage_ignores_duplicate_keys() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("duplicate_keys")?;
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
@@ -2857,8 +2969,8 @@ mod tests {
             }]
         };
         let tx = conn.transaction()?;
-        insert_items(&tx, &row_with_id(1), &AtomicBool::new(false))?;
-        insert_items(&tx, &row_with_id(2), &AtomicBool::new(false))?;
+        insert_items(&tx, &row_with_id(1), &AtomicBool::new(false), false)?;
+        insert_items(&tx, &row_with_id(2), &AtomicBool::new(false), false)?;
         tx.commit()?;
 
         let ids = |table: &str| -> anyhow::Result<Vec<i64>> {
@@ -2878,11 +2990,11 @@ mod tests {
     fn sqlite_reads_key_files_ahead_only_when_asked() -> anyhow::Result<()> {
         for key_read_ahead in [false, true] {
             let dir = TempStorageDir::new("key_read_ahead_setting")?;
-            let storage = if key_read_ahead {
-                SqliteBackedPagableStorage::try_new_with_key_read_ahead(&dir.path, true)?
-            } else {
-                SqliteBackedPagableStorage::try_new(&dir.path)?
+            let options = SqliteOptions {
+                key_read_ahead,
+                ..Default::default()
             };
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
             for shard in &storage.shards {
                 assert_eq!(shard.inner.conns.key_read_ahead.is_some(), key_read_ahead);
             }
@@ -2921,7 +3033,11 @@ mod tests {
         }
 
         let dir = TempStorageDir::new("key_read_ahead_locks")?;
-        let storage = SqliteBackedPagableStorage::try_new_with_key_read_ahead(&dir.path, true)?;
+        let options = SqliteOptions {
+            key_read_ahead: true,
+            ..Default::default()
+        };
+        let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
         let conns = &storage.shards[0].inner.conns;
         let read_ahead = conns
             .key_read_ahead
@@ -3006,6 +3122,93 @@ mod tests {
         Ok(())
     }
 
+    /// The options of a store that keeps long rows in value files of their own.
+    fn long_row_files() -> SqliteOptions {
+        SqliteOptions {
+            long_row_files: true,
+            ..Default::default()
+        }
+    }
+
+    /// In a store opened with `long_row_files`, a row is a long one, with an even id and in
+    /// its shard's value file for long rows, from the length at which SQLite puts part of it
+    /// on a page of its own.
+    #[test]
+    fn sqlite_keeps_rows_too_long_for_a_page_in_a_file_of_their_own() -> anyhow::Result<()> {
+        // The id of a row of `len` bytes as stored, and how many pages its shard's two value
+        // files have with only that row in them.
+        let stored_alone = |len: usize| -> anyhow::Result<(i64, i64, i64)> {
+            let dir = TempStorageDir::new("long_rows")?;
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, long_row_files())?;
+            let data = || pagable_data(&vec![7; len - ROW_HEADER_LEN], Vec::new());
+            let key = storage.store_data(data())?;
+            assert_eq!(storage.store_data(data())?, key, "stored once");
+            storage.flush()?;
+            assert_eq!(storage.fetch_data_blocking(&key)?.data, data().data);
+            let value_file = dir.path.join(format!("pagable.{}.db", shard_id_of(key)));
+            let page_count = |file: &Path| -> anyhow::Result<i64> {
+                Ok(Connection::open(file)?.query_row("PRAGMA page_count", [], |row| row.get(0))?)
+            };
+            Ok((
+                row_id_of(key),
+                page_count(&value_file)?,
+                page_count(&long_row_file_path(&value_file))?,
+            ))
+        };
+
+        // A file's first page is its schema's and its second the table's, with or without
+        // a row that fits there.
+        assert_eq!(stored_alone(MAX_ROW_IN_PAGE)?, (1, 2, 2));
+        // A byte more, and the row has a page of its own for what does not fit.
+        assert_eq!(stored_alone(MAX_ROW_IN_PAGE + 1)?, (2, 2, 3));
+        Ok(())
+    }
+
+    /// A store opened without `long_row_files` keeps a row of any length in its shard's one
+    /// value file.
+    #[test]
+    fn sqlite_keeps_long_rows_with_the_others_unless_asked() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("no_long_row_files")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let data = || pagable_data(&vec![7; MAX_ROW_IN_PAGE + 1], Vec::new());
+        let key = storage.store_data(data())?;
+        storage.flush()?;
+
+        assert_eq!(row_id_of(key), 1);
+        assert_eq!(storage.fetch_data_blocking(&key)?.data, data().data);
+        let value_file = dir.path.join(format!("pagable.{}.db", shard_id_of(key)));
+        assert!(!long_row_file_path(&value_file).exists());
+        Ok(())
+    }
+
+    /// A store that is opened again gives no row the id of a row in either of a shard's value
+    /// files, and reads back the rows of both.
+    #[test]
+    fn sqlite_reopened_store_gives_no_row_the_id_of_a_long_row() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("long_row_ids")?;
+        let long_data = || pagable_data(&vec![7; MAX_ROW_IN_PAGE], Vec::new());
+        let long_row = {
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, long_row_files())?;
+            let key = storage.store_data(long_data())?;
+            storage.flush()?;
+            key
+        };
+
+        let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, long_row_files())?;
+        let next = storage.store_data(data_in_shard(shard_id_of(long_row), "next"))?;
+        assert_eq!(row_id_of(next), row_id_of(long_row) + 1);
+        storage.flush()?;
+        assert_eq!(
+            storage.fetch_data_blocking(&long_row)?.data,
+            long_data().data
+        );
+        assert_eq!(
+            storage.fetch_data_blocking(&next)?.data,
+            data_in_shard(shard_id_of(long_row), "next").data
+        );
+        Ok(())
+    }
+
     /// A shard's values take row ids in the order they were handed to it.
     #[test]
     fn sqlite_values_keep_the_order_they_arrive_in() -> anyhow::Result<()> {
@@ -3052,7 +3255,7 @@ mod tests {
             bytes: vec![id as u8],
         });
         let tx = conn.transaction()?;
-        insert_items(&tx, &items, &AtomicBool::new(true))?;
+        insert_items(&tx, &items, &AtomicBool::new(true), false)?;
         tx.commit()?;
 
         for table in ["keys.pagable_keys", "pagable_data"] {
@@ -3061,6 +3264,37 @@ mod tests {
                     row.get(0)
                 })?;
             assert_eq!(rows, 0, "{table}");
+        }
+        Ok(())
+    }
+
+    /// In a store opened with `long_row_files`, each shard has a second value file beside its
+    /// first, with the same table in it. In any other store, no shard has one.
+    #[test]
+    fn sqlite_shard_has_a_second_value_file_only_when_asked() -> anyhow::Result<()> {
+        for long_row_files in [false, true] {
+            let dir = TempStorageDir::new("second_value_file")?;
+            let options = SqliteOptions {
+                long_row_files,
+                ..Default::default()
+            };
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
+            let key = storage.store_data(pagable_data(b"value", Vec::new()))?;
+            storage.flush()?;
+
+            for shard_id in 0..NUM_SHARDS {
+                let second = long_row_file_path(&dir.path.join(format!("pagable.{shard_id}.db")));
+                assert_eq!(second.exists(), long_row_files, "shard {shard_id}");
+                if long_row_files {
+                    let rows: usize = Connection::open(&second)?.query_row(
+                        "SELECT COUNT(*) FROM pagable_data",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(rows, 0, "shard {shard_id}");
+                }
+            }
+            assert_eq!(storage.fetch_data_blocking(&key)?.data, b"value");
         }
         Ok(())
     }

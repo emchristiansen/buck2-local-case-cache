@@ -130,11 +130,24 @@ fn check_status(status: Status) -> Result<(), REClientError> {
         return Ok(());
     }
 
-    Err(REClientError {
+    Err(status_error(status))
+}
+
+fn status_error(status: Status) -> REClientError {
+    let re_error_info = status.details.iter().find_map(|detail| {
+        let (_, name) = detail.type_url.rsplit_once('/')?;
+        if name != "google.rpc.ErrorInfo" {
+            return None;
+        }
+        let info = ReErrorInfo::decode(detail.value.as_slice()).ok()?;
+        (info.domain == "nativelink.com" && !info.reason.is_empty()).then_some(info)
+    });
+    REClientError {
         code: TCode(status.code),
         message: status.message,
         group: TCodeReasonGroup::UNKNOWN,
-    })
+        re_error_info,
+    }
 }
 
 fn ttimestamp_to(ts: &TTimestamp) -> ::prost_types::Timestamp {
@@ -714,6 +727,7 @@ fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
     let re_error = REClientError {
         code: TCode(status.code() as i32),
         message: status.message().to_owned(),
+        re_error_info: None,
         group: TCodeReasonGroup::UNKNOWN,
     };
     err.context(re_error)
@@ -819,12 +833,7 @@ fn decode_execute_operation(
         .result
         .context("Missing `result` when message was `done`")?
     {
-        OpResult::Error(rpc_status) => Err(REClientError {
-            code: TCode(rpc_status.code),
-            message: rpc_status.message,
-            group: TCodeReasonGroup::UNKNOWN,
-        }
-        .into()),
+        OpResult::Error(rpc_status) => Err(status_error(rpc_status).into()),
         OpResult::Response(any) => {
             let execute_response_grpc: GExecuteResponse = GExecuteResponse::decode(&any.value[..])?;
 
@@ -869,6 +878,96 @@ fn is_transient_execution_status(code: TCode) -> bool {
         code,
         TCode::UNAVAILABLE | TCode::ABORTED | TCode::UNKNOWN | TCode::INTERNAL
     )
+}
+
+/// How long a finished action's stream is read for after its done Operation, before it is
+/// reset anyway. BuildBuddy sends the trailers right after the done Operation, and a stream held
+/// open longer keeps one of the server's concurrent streams.
+const DRAIN_AFTER_DONE: Duration = Duration::from_secs(2);
+
+/// An Execute stream that ends at the action's done Operation.
+///
+/// Whoever reads the stream drops it once the done Operation is in, and h2 resets a dropped stream
+/// with CANCEL while the server's trailers are still on the way. h2 keeps only a bounded set of
+/// recently reset streams; a frame for one it has forgotten is answered with a reset that counts
+/// against the connection for its whole life, and the 1025th becomes GOAWAY ENHANCE_YOUR_CALM
+/// "too_many_internal_resets", failing every stream on the connection (h2 0.4 proto/streams). So
+/// the stream ends here at the done Operation, which `retrying_stream` then never reads past, and
+/// when it is dropped a task reads what is left to the server's END_STREAM, for at most
+/// `DRAIN_AFTER_DONE`. A stream dropped before its done Operation is still reset, which is what
+/// tells the server to stop.
+struct EndAtDone<S>
+where
+    S: Stream<Item = Result<Operation, tonic::Status>> + Unpin + Send + 'static,
+{
+    inner: Option<S>,
+    done: bool,
+}
+
+impl<S> EndAtDone<S>
+where
+    S: Stream<Item = Result<Operation, tonic::Status>> + Unpin + Send + 'static,
+{
+    fn new(inner: S) -> Self {
+        Self {
+            inner: Some(inner),
+            done: false,
+        }
+    }
+}
+
+impl<S> Stream for EndAtDone<S>
+where
+    S: Stream<Item = Result<Operation, tonic::Status>> + Unpin + Send + 'static,
+{
+    type Item = Result<Operation, tonic::Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.done {
+            return std::task::Poll::Ready(None);
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match std::pin::Pin::new(inner).poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(operation))) => {
+                if operation.done {
+                    self.done = true;
+                }
+                std::task::Poll::Ready(Some(Ok(operation)))
+            }
+            std::task::Poll::Ready(None) => {
+                self.inner = None;
+                std::task::Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S> Drop for EndAtDone<S>
+where
+    S: Stream<Item = Result<Operation, tonic::Status>> + Unpin + Send + 'static,
+{
+    fn drop(&mut self) {
+        if !self.done {
+            return;
+        }
+        let (Some(mut inner), Ok(handle)) =
+            (self.inner.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(DRAIN_AFTER_DONE, async {
+                while inner.next().await.is_some() {}
+            })
+            .await;
+        });
+    }
 }
 
 struct ExecutionStreamState<F> {
@@ -1223,7 +1322,7 @@ impl REClient {
                         .into_inner(),
                 };
 
-                anyhow::Ok(stream)
+                anyhow::Ok(EndAtDone::new(stream))
             }
         };
 
@@ -2384,6 +2483,68 @@ mod tests {
         }
     }
 
+    fn operation(name: &str, done: bool) -> Operation {
+        Operation {
+            name: name.to_owned(),
+            done,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_stream_ends_at_its_done_operation() {
+        let inner = futures::stream::iter(vec![
+            Ok(operation("op", false)),
+            Ok(operation("op", true)),
+            Err(tonic::Status::cancelled("reset after done")),
+        ]);
+        let items: Vec<_> = EndAtDone::new(inner).collect().await;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.is_ok()));
+    }
+
+    /// `inner` followed by an end that records, in `drained`, that it was read to.
+    fn recording_end(
+        items: Vec<Result<Operation, tonic::Status>>,
+        drained: Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl Stream<Item = Result<Operation, tonic::Status>> + Unpin + Send + 'static {
+        futures::stream::iter(items).chain(futures::stream::poll_fn(move |_| {
+            drained.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::Ready(None)
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_finished_execute_stream_is_read_to_its_end_when_dropped() {
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = EndAtDone::new(recording_end(
+            vec![Ok(operation("op", true)), Ok(operation("trailer", false))],
+            drained.dupe(),
+        ));
+        assert!(stream.next().await.unwrap().unwrap().done);
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !drained.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the finished stream should be read to its end");
+    }
+
+    #[tokio::test]
+    async fn test_unfinished_execute_stream_is_not_read_when_dropped() {
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = EndAtDone::new(recording_end(
+            vec![Ok(operation("op", false)), Ok(operation("op", true))],
+            drained.dupe(),
+        ));
+        assert!(!stream.next().await.unwrap().unwrap().done);
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!drained.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     fn done_op() -> Operation {
         response_op(GExecuteResponse {
             result: Some(ActionResult {
@@ -2739,6 +2900,71 @@ mod tests {
         assert!(format!("{err:#}").contains("operation rejected"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn re_error_info_without_action_result() {
+        let info = ReErrorInfo {
+            domain: "nativelink.com".to_owned(),
+            reason: "ACTION_OOM_KILLED".to_owned(),
+        };
+        let detail = prost_types::Any {
+            type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+            value: info.encode_to_vec(),
+        };
+        let unrelated = prost_types::Any {
+            type_url: "type.googleapis.com/other.ErrorInfo".to_owned(),
+            ..detail.clone()
+        };
+        let malformed = prost_types::Any {
+            value: vec![0xff],
+            ..detail.clone()
+        };
+        let foreign = prost_types::Any {
+            value: ReErrorInfo {
+                domain: "other.example".to_owned(),
+                ..info.clone()
+            }
+            .encode_to_vec(),
+            ..detail.clone()
+        };
+        let mut diagnostic = None;
+        for (details, expected) in [
+            (vec![], None),
+            (vec![unrelated.clone()], None),
+            (vec![malformed.clone()], None),
+            (vec![foreign.clone()], None),
+            (vec![detail.clone()], Some(&info)),
+            (vec![unrelated, malformed, foreign, detail], Some(&info)),
+        ] {
+            let status = Status {
+                code: 8,
+                message: "ACTION_OOM_KILLED".to_owned(),
+                details,
+            };
+            let response = response_op(GExecuteResponse {
+                status: Some(status.clone()),
+                result: None,
+                ..Default::default()
+            });
+            let operation_error = Operation {
+                result: Some(OpResult::Error(status)),
+                ..response.clone()
+            };
+            for op in [response, operation_error] {
+                let (events, calls) = run_scripted(vec![Ok(vec![Ok(op)])]).await;
+                assert_eq!(calls, vec![None]);
+                let Err(err) = &events[0] else {
+                    panic!("expected a status error")
+                };
+                let client = err.downcast_ref::<REClientError>().unwrap();
+                assert_eq!(client.code, TCode::RESOURCE_EXHAUSTED);
+                assert_eq!(client.re_error_info.as_ref(), expected);
+                assert_eq!(client.message, "ACTION_OOM_KILLED");
+                let text = format!("{err:#}");
+                assert_eq!(&text, diagnostic.get_or_insert_with(|| text.clone()));
+            }
+        }
+    }
+
     /// It can be the action asking for more than any worker offers, where running
     /// it again only adds load.
     #[tokio::test(start_paused = true)]
@@ -2977,6 +3203,7 @@ mod tests {
                 message: "denied".to_owned(),
                 code: TCode::PERMISSION_DENIED,
                 group: TCodeReasonGroup::USER_BAD_CERTS,
+                re_error_info: None,
             })
             .context("upload failed")
             .context("remote action failed");

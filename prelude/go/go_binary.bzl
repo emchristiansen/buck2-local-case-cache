@@ -28,11 +28,10 @@ load(":coverage.bzl", "GoCoverageMode")
 load(":link.bzl", "GoBuildMode", "link")
 load(":package_builder.bzl", "GoBuildConfig", "GoSourceInputs", "declare_package_build")
 load(":packages.bzl", "go_attr_pkg_name")
-load(":toolchain.bzl", "evaluate_cgo_enabled")
 
 def go_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     pkg_import_path = go_attr_pkg_name(ctx)
-    cgo_enabled = evaluate_cgo_enabled(ctx.attrs._cgo_enabled)
+    cgo_enabled = ctx.attrs._cgo_enabled
     coverage_mode = GoCoverageMode(ctx.attrs._coverage_mode) if ctx.attrs._coverage_mode else None
     cgo_build_context = get_cgo_build_context(ctx)
 
@@ -102,7 +101,7 @@ def go_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     if resources:
         resource_db = create_resource_db(
             ctx = ctx,
-            name = ctx.label.name + ".resources.json",
+            name = bin.basename + ".resources.json",
             binary = bin,
             resources = resources,
         )

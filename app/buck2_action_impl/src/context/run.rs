@@ -37,6 +37,7 @@ use buck2_core::execution_types::executor_config::ReGangWorker;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
@@ -454,20 +455,19 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         }
 
         // TODO(nga): we should not accept output artifacts in worker.
-        let (starlark_exe, starlark_worker, starlark_remote_worker) = match exe.into_option() {
+        let (starlark_exe, starlark_worker) = match exe.into_option() {
             Some(Either::Left(worker_run)) => {
                 let worker = worker_run.worker();
-                let remote_worker = worker_run.remote_worker();
                 let starlark_exe = StarlarkCmdArgs::try_from_value(worker_run.exe().to_value())?;
                 starlark_exe.visit_artifacts(&mut artifact_visitor)?;
-                (starlark_exe, worker, remote_worker)
+                (starlark_exe, worker)
             }
             Some(Either::Right(exe)) => {
                 let starlark_exe = StarlarkCmdArgs::try_from_value(exe.to_value())?;
                 starlark_exe.visit_artifacts(&mut artifact_visitor)?;
-                (starlark_exe, None, None)
+                (starlark_exe, None)
             }
-            None => (StarlarkCmdArgs::default(), None, None),
+            None => (StarlarkCmdArgs::default(), None),
         };
 
         let weight = match (weight.into_option(), weight_percentage.into_option()) {
@@ -556,7 +556,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
 
         let metadata_param = match (metadata_env_var.into_option(), metadata_path.into_option()) {
             (Some(env_var), Some(path)) => {
-                let path: ForwardRelativePathBuf = path.to_owned().try_into()?;
+                let path: ForwardRelativePathBuf = path.to_owned().try_into().categorize_input()?;
                 this.state()?.claim_output_path(eval, &path)?;
                 buck2_error::Ok(Some(Box::new(MetadataParameter {
                     env_var: env_var.to_owned(),
@@ -606,7 +606,6 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             dep_file_fingerprints: MiniBoxSlice::from(dep_file_fingerprints),
             env,
             worker: starlark_worker,
-            remote_worker: starlark_remote_worker,
             identifier: identifier.into_option(),
             outputs_for_error_handler: MiniBoxSlice::from(outputs_for_error_handler),
         });

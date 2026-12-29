@@ -21,21 +21,18 @@ load(
 )
 load(":go_list_stdlib.bzl", "go_list_stdlib", "parse_go_list_stdlib_out")
 load(":package_builder.bzl", "BuildPackageGoList", "BuildPackageParams", "build_package", "go_list_for_build")
-load(":packages.bzl", "GoPkg", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports")
-load(":toolchain.bzl", "GoToolchainInfo", "evaluate_cgo_enabled")
+load(":packages.bzl", "GoPkg", "GoPkgDynamicValue", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports")
+load(":toolchain.bzl", "GoToolchainInfo", "GoVersion")
 
 def go_stdlib_impl(ctx: AnalysisContext) -> list[Provider]:
     go_toolchain = ctx.attrs._go_toolchain[GoToolchainInfo]
 
-    cgo_enabled = evaluate_cgo_enabled(ctx.attrs._cgo_enabled)
-
-    go_list_stdlib_out = go_list_stdlib(ctx.actions, go_toolchain, cgo_enabled)
+    go_list_stdlib_out = go_list_stdlib(ctx.actions, go_toolchain, ctx.attrs._build_tags, ctx.attrs._cgo_enabled)
 
     pkgdir = ctx.actions.declare_output("pkgdir", dir = True, has_content_based_path = True)
 
     go_stdlib_value = ctx.actions.dynamic_output_new(
         _build_stdlib(
-            goroot = go_toolchain.env_go_root,
             go_list_stdlib_out = go_list_stdlib_out,
             target_label = ctx.label,
             go_toolchain = go_toolchain,
@@ -55,9 +52,10 @@ def _build_stdlib_impl(
     go_toolchain: GoToolchainInfo,
     cgo_build_context: None | CGoBuildContext,
     go_list_stdlib_out: ArtifactValue,
-    goroot: Artifact,
     pkgdir: OutputArtifact,
 ) -> list[Provider]:
+    goroot = go_toolchain.env_go_root
+
     # First pass: parse all packages and collect their imports
     parsed_libs = {}  # import_path -> StdGoListOut
     for lib in go_list_stdlib_out.read_json():
@@ -124,7 +122,7 @@ def _build_stdlib_impl(
     )
 
     return [
-        GoStdlibDynamicValue(pkgs = pkgs),
+        GoStdlibDynamicValue(dep_graph = dep_graph, pkgs = pkgs),
     ]
 
 _build_stdlib = dynamic_actions(
@@ -133,7 +131,6 @@ _build_stdlib = dynamic_actions(
         "cgo_build_context": dynattrs.value(None | CGoBuildContext),
         "go_list_stdlib_out": dynattrs.artifact_value(),
         "go_toolchain": dynattrs.value(GoToolchainInfo),
-        "goroot": dynattrs.value(Artifact),
         "pkgdir": dynattrs.output(),
         "target_label": dynattrs.value(Label),
     },
@@ -153,10 +150,11 @@ def _declare_stdlib_package_build(
     out_a_shared = actions.declare_output(params.pkg_import_path + "_shared.a", has_content_based_path = True)
     out_x_shared = actions.declare_output(params.pkg_import_path + "_shared.x", has_content_based_path = True)
 
-    actions.dynamic_output_new(
+    go_pkg_value = actions.dynamic_output_new(
         _build_stdlib_package(
             target_label = target_label,
             go_toolchain = go_toolchain,
+            go_version_value = go_toolchain.version,
             cgo_build_context = cgo_build_context,
             go_list = go_list,
             params = params,
@@ -173,12 +171,14 @@ def _declare_stdlib_package_build(
         export_file = out_x,
         export_file_shared = out_x_shared,
         coverage_instrumented = params.coverage_enabled and params.coverage_mode != None,
+        dynamic_value = go_pkg_value,
     )
 
 def _build_stdlib_package_impl(
     actions: AnalysisActions,
     target_label: Label,
     go_toolchain: GoToolchainInfo,
+    go_version_value: ResolvedDynamicValue,
     cgo_build_context: None | CGoBuildContext,
     go_list: BuildPackageGoList,
     params: BuildPackageParams,
@@ -192,6 +192,7 @@ def _build_stdlib_package_impl(
         cgo_gen_dir = actions.declare_output("cgo_gen", dir = True, has_content_based_path = True).as_output(),
         target_label = target_label,
         go_toolchain = go_toolchain,
+        go_version = go_version_value.providers[GoVersion],
         cgo_build_context = cgo_build_context,
         go_list = go_list,
         params = params,
@@ -200,7 +201,7 @@ def _build_stdlib_package_impl(
     actions.copy_file(out_x, result.x_file)
     actions.copy_file(out_a_shared, result.a_file_shared)
     actions.copy_file(out_x_shared, result.x_file_shared)
-    return []
+    return [GoPkgDynamicValue(imports = result.imports)]
 
 _build_stdlib_package = dynamic_actions(
     impl = _build_stdlib_package_impl,
@@ -209,6 +210,7 @@ _build_stdlib_package = dynamic_actions(
         # Inputs
         "target_label": dynattrs.value(Label),
         "go_toolchain": dynattrs.value(GoToolchainInfo),
+        "go_version_value": dynattrs.dynamic_value(),
         "cgo_build_context": dynattrs.value(None | CGoBuildContext),
         "go_list": dynattrs.value(BuildPackageGoList),
         "params": dynattrs.value(BuildPackageParams),
@@ -234,7 +236,6 @@ def get_cgo_build_context(ctx: AnalysisContext) -> CGoBuildContext | None:
         cxx_compiler_flags = [],
         cxx_preprocessor_flags = [],
         inherited_preprocessor_infos = [],
-        _cxx_toolchain = ctx.attrs._cxx_toolchain,
     )
 
 go_stdlib = prelude_rule(
@@ -245,15 +246,12 @@ go_stdlib = prelude_rule(
         target configuration. It has no user-facing attributes and is
         consumed implicitly by other Go rules.
     """,
-    attrs = (
-        {}
-        | {
-            "_build_tags": build_tags_attr,
-            "_cgo_enabled": cgo_enabled_attr,
-            "_cxx_toolchain": toolchains_common.cxx(),
-            "_exec_os_type": buck.exec_os_type_arg(),
-            "_go_toolchain": toolchains_common.go(),
-        }
-    ),
+    attrs = {
+        "_build_tags": build_tags_attr,
+        "_cgo_enabled": cgo_enabled_attr,
+        "_cxx_toolchain": toolchains_common.cxx(),
+        "_exec_os_type": buck.exec_os_type_arg(),
+        "_go_toolchain": toolchains_common.go(),
+    },
     cfg = go_stdlib_transition,
 )

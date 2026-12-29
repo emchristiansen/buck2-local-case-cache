@@ -44,6 +44,17 @@ impl ConfigOverride {
     }
 }
 
+impl CommandOrigin {
+    pub fn is_user(self) -> bool {
+        matches!(
+            self,
+            CommandOrigin::UserCorp
+                | CommandOrigin::UserCertificate
+                | CommandOrigin::UserSandboxCertificate
+        )
+    }
+}
+
 pub trait HasClientContext {
     fn client_context(&self) -> buck2_error::Result<&ClientContext>;
 }

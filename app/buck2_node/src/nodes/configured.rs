@@ -47,10 +47,6 @@ use either::Either;
 use mini_vec::MiniBoxSlice;
 use pagable::DeferredValue;
 use pagable::Pagable;
-use pagable::PagableDeserialize;
-use pagable::PagableDeserializer;
-use pagable::PagableSerialize;
-use starlark::pagable::DeferredFieldReadsEnabled;
 use starlark_map::Hashed;
 use starlark_map::StarlarkHashValue;
 use strong_hash::StrongHash;
@@ -81,6 +77,7 @@ use crate::configuration::resolved::MatchedConfigurationSettingKeysWithCfg;
 use crate::nodes::attributes::DEPS;
 use crate::nodes::attributes::EXECUTION_GROUP_PLATFORMS;
 use crate::nodes::attributes::EXECUTION_PLATFORM;
+use crate::nodes::attributes::INPUTS;
 use crate::nodes::attributes::ONCALL;
 use crate::nodes::attributes::PACKAGE;
 use crate::nodes::attributes::PLUGINS;
@@ -106,6 +103,7 @@ use crate::rule_type::StarlarkRuleType;
 /// resolving the attributes. This saves memory, but users should try avoid repeatedly
 /// requesting the same information.
 #[derive(Debug, Clone, Allocative, Pagable)]
+#[pagable(overlap_vec)]
 pub struct ConfiguredTargetNode(triomphe::Arc<ConfiguredTargetNodeData>);
 
 // SAFETY: `_assert_send_sync` requires the only field to be `Send + Sync`, so these
@@ -167,20 +165,8 @@ struct ConfiguredTargetNodeData {
 
 /// A node's body: resident in a node that was built, and read from storage on first use in a
 /// node that was paged back in.
-#[derive(Allocative, PagableSerialize)]
+#[derive(Allocative, Pagable)]
 struct DeferredConfiguredTargetNodeBody(DeferredValue<triomphe::Arc<ConfiguredTargetNodeBody>>);
-
-impl<'de> PagableDeserialize<'de> for DeferredConfiguredTargetNodeBody {
-    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        let enabled = deserializer
-            .storage_context()
-            .get::<DeferredFieldReadsEnabled>()
-            .is_some();
-        Ok(Self(DeferredValue::deserialize_arc(deserializer, enabled)?))
-    }
-}
 
 /// The part of a node that walking the graph does not need.
 #[derive(Eq, PartialEq, Hash, Allocative, Pagable)]
@@ -852,6 +838,11 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
                     })
                     .collect(),
             )),
+            INPUTS => Some(ConfiguredAttr::List(
+                self.inputs()
+                    .map(|p| ConfiguredAttr::String(StringLiteral(ArcStr::from(p.to_string()))))
+                    .collect(),
+            )),
             PACKAGE => Some(ConfiguredAttr::String(StringLiteral(ArcStr::from(
                 self.buildfile_path().to_string(),
             )))),
@@ -911,6 +902,7 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
         [
             TYPE,
             DEPS,
+            INPUTS,
             PACKAGE,
             ONCALL,
             TARGET_CONFIGURATION,

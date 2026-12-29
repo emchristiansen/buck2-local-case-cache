@@ -18,6 +18,10 @@
 //! Round-trip serialize/deserialize tests for Starlark values.
 
 mod cycle_readiness;
+// Lists get helper threads in this build only. The helpers park, and `parking_lot_core`'s
+// wait queue casts integers to pointers, which Miri rejects.
+#[cfg(all(fbcode_build, not(miri)))]
+mod listed_arcs;
 
 use std::sync::Arc;
 
@@ -2767,131 +2771,38 @@ fn test_starlark_any_complex_round_trip() -> crate::Result<()> {
 
     Ok(())
 }
+/// A compiled type is written out with its matcher and read back as one that says the same.
 #[test]
-fn test_type_compiled_impl_as_starlark_value_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::DummyTypeMatcher;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
+fn test_compiled_type_round_trip() -> crate::Result<()> {
+    use crate::values::Heap;
+    use crate::values::dict::AllocDict;
+    use crate::values::typing::type_compiled::compiled::CompiledType;
 
     let heap = ErasingHeap::new();
-    let original_ty = Ty::any();
-    let root = heap.alloc_simple(
-        TypeCompiledImplAsStarlarkValue::<DummyTypeMatcher>::new_for_test(
-            DummyTypeMatcher,
-            original_ty.clone(),
-        ),
-    );
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name(
-        "test_type_compiled_impl_round_trip",
-    ));
+    let ty = Ty::union2(Ty::none(), Ty::dict(Ty::string(), Ty::list(Ty::int())));
+    let root = heap.alloc_simple(CompiledType::of(&ty));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_compiled_type"));
 
     let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<DummyTypeMatcher> = restored
+    let got: &CompiledType = restored
         .as_ref()
         .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<DummyTypeMatcher>>()
+        .downcast_ref::<CompiledType>()
         .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    let _: &DummyTypeMatcher = got.impl_for_test();
-
-    Ok(())
-}
-
-#[test]
-fn test_type_compiled_impl_with_is_str_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matchers::IsStr;
-
-    let heap = ErasingHeap::new();
-    let original_ty = Ty::string();
-    let root = heap.alloc_simple(TypeCompiledImplAsStarlarkValue::<IsStr>::new_for_test(
-        IsStr,
-        original_ty.clone(),
-    ));
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_type_compiled_is_str"));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<IsStr> = restored
-        .as_ref()
-        .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<IsStr>>()
-        .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    assert!(
-        got.impl_for_test()
-            .matches(const_frozen_string!("hi").at().to_value())
-    );
-    assert!(!got.impl_for_test().matches(Value::new_bool(true)));
-
-    Ok(())
-}
-
-#[test]
-fn test_type_compiled_impl_with_is_int_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matchers::IsInt;
-
-    let heap = ErasingHeap::new();
-    let original_ty = Ty::int();
-    let root = heap.alloc_simple(TypeCompiledImplAsStarlarkValue::<IsInt>::new_for_test(
-        IsInt,
-        original_ty.clone(),
-    ));
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_type_compiled_is_int"));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<IsInt> = restored
-        .as_ref()
-        .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<IsInt>>()
-        .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    assert!(got.impl_for_test().matches(Value::testing_new_int(42)));
-    assert!(
-        !got.impl_for_test()
-            .matches(const_frozen_string!("x").at().to_value())
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_type_compiled_impl_with_is_any_of_round_trip() -> crate::Result<()> {
-    use crate::typing::Ty;
-    use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matchers::IsAnyOf;
-    use crate::values::typing::type_compiled::matchers::IsInt;
-    use crate::values::typing::type_compiled::matchers::IsStr;
-
-    let inners = vec![TypeMatcherBox::new(IsStr), TypeMatcherBox::new(IsInt)];
-    let heap = ErasingHeap::new();
-    let original_ty = Ty::union2(Ty::string(), Ty::int());
-    let root = heap.alloc_simple(TypeCompiledImplAsStarlarkValue::<IsAnyOf>::new_for_test(
-        IsAnyOf(inners),
-        original_ty.clone(),
-    ));
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_type_compiled_is_any_of"));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let got: &TypeCompiledImplAsStarlarkValue<IsAnyOf> = restored
-        .as_ref()
-        .value()
-        .downcast_ref::<TypeCompiledImplAsStarlarkValue<IsAnyOf>>()
-        .unwrap();
-    assert_eq!(got.ty_for_test(), &original_ty);
-    assert_eq!(got.impl_for_test().0.len(), 2);
-    assert!(
-        got.impl_for_test()
-            .matches(const_frozen_string!("s").at().to_value())
-    );
-    assert!(got.impl_for_test().matches(Value::testing_new_int(1)));
-    assert!(!got.impl_for_test().matches(Value::new_bool(true)));
+    assert_eq!(got.ty(), &ty);
+    Heap::temp(|heap| {
+        let ints = heap.alloc(AllocList([1i32]));
+        let strs = heap.alloc(AllocList(["b"]));
+        assert!(got.matcher().matches(Value::new_none()));
+        assert!(
+            got.matcher()
+                .matches(heap.alloc(AllocDict([("a", ints)])).to_value())
+        );
+        assert!(
+            !got.matcher()
+                .matches(heap.alloc(AllocDict([("a", strs)])).to_value())
+        );
+    });
 
     Ok(())
 }
@@ -3064,6 +2975,19 @@ fn page_in_heap_with_a_failed_slot() -> crate::Result<(
     assert!(
         failed.is_err(),
         "the second root's value fails to deserialize by construction"
+    );
+
+    // The value stays failed. A later read reports its type and the first error.
+    let mut de = handle.root_deserializer(key, &data);
+    OwnedFrozen::<Value>::pagable_deserialize(&mut de).map_err(crate::Error::new_other)?;
+    let again = OwnedFrozen::<Value>::pagable_deserialize(&mut de)
+        .err()
+        .map(|e| format!("{e:#}"))
+        .expect("a failed value is not read again");
+    assert!(
+        again.contains("type `DropFieldErrorTestData`")
+            && again.contains("intentional test failure"),
+        "got: {again}"
     );
     Ok((backing, good))
 }
@@ -3651,34 +3575,50 @@ fn round_trip_owned_pagable_ser_de_impl(
     <OwnedFrozen<Value>>::pagable_deserialize(&mut de).map_err(crate::Error::new_other)
 }
 
-/// A function's module contains a dictionary keyed by that same function.
+/// A function's module contains a dictionary keyed by that same function. While the module is
+/// paged in for the function, the function is a key that is not built yet: the dictionary takes
+/// the key's stored hash and does not read the key.
 #[test]
-fn test_unfinished_function_dict_key_is_rejected() -> crate::Result<()> {
+fn test_unfinished_function_dict_key_pages_in() -> crate::Result<()> {
     use crate::environment::Module;
     use crate::eval::Evaluator;
     use crate::syntax::AstModule;
     use crate::syntax::Dialect;
+    use crate::values::dict::Dict;
+    use crate::values::types::dict::value::DictGen;
 
-    let ast = AstModule::parse(
-        "key_cycle.star",
-        "def f():\n    return 0\nd = {f: 1}\n".to_owned(),
-        &Dialect::Extended,
-    )?;
     let globals = GlobalsBuilder::new().build_named(GlobalFrozenHeapName {
         name: TEST_EVAL_HEAP_NAME,
     });
-    let module = Module::with_temp_heap(|module| {
-        Evaluator::new(&module).eval_module(ast, &globals).unwrap();
-        module.freeze_named(TestHeapName::heap_name("unfinished_function_dict_key"))
-    })?;
-    let root = module.get("f")?;
-    drop(module);
-    let error = round_trip_owned_pagable_ser_de_impl(root)
-        .expect_err("hashing an unfinished dictionary key must fail closed");
-    assert!(
-        format!("{error:#}").contains("depends on its unfinished constructor"),
-        "{error:#}"
-    );
+    // Each round trip pages out of a fresh module: a page-out binds the rows it wrote to the
+    // live values, and a second page-out of the same values into another storage would reference
+    // rows that storage never wrote.
+    let root = |name: &str| -> crate::Result<OwnedFrozen<Value<'static>>> {
+        let ast = AstModule::parse(
+            "key_cycle.star",
+            "def f():\n    return 0\nd = {f: 1}\n".to_owned(),
+            &Dialect::Extended,
+        )?;
+        let module = Module::with_temp_heap(|module| {
+            Evaluator::new(&module).eval_module(ast, &globals).unwrap();
+            module.freeze_named(TestHeapName::heap_name("unfinished_function_dict_key"))
+        })?;
+        Ok(module.get(name)?)
+    };
+    round_trip_owned_pagable_ser_de_impl(root("f")?)
+        .expect("a dict keyed by an unfinished value pages in on its stored hash");
+
+    let restored = round_trip_owned_pagable_ser_de_impl(root("d")?)?;
+    let dict = restored
+        .as_ref()
+        .value()
+        .downcast_ref::<DictGen<Dict>>()
+        .unwrap();
+    assert_eq!(dict.0.content.len(), 1);
+    let (key, _) = dict.0.content.iter().next().unwrap();
+    assert_eq!(key.get_type(), "function");
+    // A lookup hashes the key again, and finds the entry only under the hash that was stored.
+    assert_eq!(dict.0.get(*key)?.map(|v| v.unpack_i32()), Some(Some(1)));
     Ok(())
 }
 
@@ -4445,6 +4385,22 @@ fn test_unreadable_dependency_heap_is_recorded_as_a_deferred_read_failure() -> c
     Ok(())
 }
 
+/// While a thread holds a claim, a list of arcs it reads gets no helper threads: it would
+/// wait for them where the wait graph does not see it.
+#[cfg(fbcode_build)]
+#[test]
+fn test_a_claim_is_held_as_waited_for() {
+    use crate::pagable::starlark_deserialize_context::DeserWaitKey;
+    use crate::pagable::starlark_deserialize_context::StarlarkDeserWaitGraph;
+
+    let graph = Arc::new(StarlarkDeserWaitGraph::default());
+    assert!(!pagable::storage::WaitedFor::is_held());
+    let claim = graph.claim(DeserWaitKey::Field(1), std::thread::current().id());
+    assert!(pagable::storage::WaitedFor::is_held());
+    drop(claim);
+    assert!(!pagable::storage::WaitedFor::is_held());
+}
+
 #[cfg(fbcode_build)]
 #[test]
 fn test_prefetch_many_resolves_fields_without_a_later_storage_read() -> crate::Result<()> {
@@ -4899,6 +4855,167 @@ fn deser_owned_frozen_value_with_scope_from_storage(
         .get::<StarlarkDeserScope>()
         .expect("OwnedFrozen page-in should initialize a Starlark scope");
     Ok((value, scope))
+}
+
+#[cfg(fbcode_build)]
+#[test]
+fn test_purged_heap_row_reload_is_retryable_and_preserves_identity() -> crate::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use pagable::DataKey;
+    use pagable::arc_erase::ArcEraseDyn;
+    use pagable::storage::data::PagableData;
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+    use pagable::storage::traits::DeserializedArcCache;
+    use pagable::storage::traits::PagableStorage;
+
+    struct ReloadStorage {
+        inner: Arc<dyn PagableStorage>,
+        reads: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+
+    // Written out by hand because `async_trait` is not a dependency of this crate.
+    impl PagableStorage for ReloadStorage {
+        fn arc_cache(&self) -> &DeserializedArcCache {
+            self.inner.arc_cache()
+        }
+
+        fn associate_arc_with_data_key(&self, arc: &dyn ArcEraseDyn, key: DataKey) {
+            self.inner.associate_arc_with_data_key(arc, key)
+        }
+
+        fn fetch_data_blocking(&self, key: &DataKey) -> pagable::Result<Arc<PagableData>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("injected row reload failure"));
+            }
+            self.inner.fetch_data_blocking(key)
+        }
+
+        fn fetch_data<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 DataKey,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = pagable::Result<Arc<PagableData>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.fetch_data_blocking(key) })
+        }
+
+        fn schedule_for_paging(&self, arc: Box<dyn ArcEraseDyn>) {
+            self.inner.schedule_for_paging(arc)
+        }
+
+        fn storage_context(&self) -> &StorageContext {
+            self.inner.storage_context()
+        }
+
+        fn store_data(&self, data: PagableData) -> pagable::Result<DataKey> {
+            self.inner.store_data(data)
+        }
+
+        fn store_data_ticketed(
+            &self,
+            data: PagableData,
+        ) -> anyhow::Result<(DataKey, pagable::storage::traits::WriteTicket)> {
+            self.inner.store_data_ticketed(data)
+        }
+
+        fn commit_frontier(&self) -> pagable::storage::traits::CommitFrontier {
+            self.inner.commit_frontier()
+        }
+
+        fn discard_unwritten(&self) {
+            self.inner.discard_unwritten()
+        }
+    }
+
+    let heap = ErasingHeap::new();
+    let first = heap.alloc_simple(SimpleData {
+        flag: true,
+        count: 1,
+    });
+    let second = heap.alloc_simple(SimpleData {
+        flag: false,
+        count: 2,
+    });
+    let owner = heap.into_ref_named(TestHeapName::heap_name("purged_row"));
+    // SAFETY: both values were allocated in `owner`, which each OFV retains.
+    let (first, second) = unsafe {
+        (
+            OwnedFrozen::from_erased(owner.clone(), first),
+            OwnedFrozen::from_erased(owner, second),
+        )
+    };
+    let backing = InMemoryPagableStorage::new();
+    let first_key = ser_owned_frozen_value_into_storage(&backing, &first)?;
+    let second_key = ser_owned_frozen_value_into_storage(&backing, &second)?;
+    drop((first, second));
+    backing.handle().arc_cache().clear();
+    let storage = Arc::new(ReloadStorage {
+        inner: backing.handle(),
+        reads: AtomicUsize::new(0),
+        fail_next: AtomicBool::new(false),
+    });
+    let handle = PagableStorageHandle::new(storage.clone());
+    let first = deser_owned_frozen_from_storage(&backing, &handle, &first_key)?;
+    assert_eq!(storage.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 1);
+
+    let again = deser_owned_frozen_from_storage(&backing, &handle, &first_key)?;
+    assert_eq!(first.owner(), again.owner());
+    assert_eq!(
+        first.as_ref().value().ptr_value(),
+        again.as_ref().value().ptr_value()
+    );
+    assert_eq!(
+        storage.reads.load(Ordering::SeqCst),
+        1,
+        "ready slots need no row"
+    );
+
+    storage.fail_next.store(true, Ordering::SeqCst);
+    let error = deser_owned_frozen_from_storage(&backing, &handle, &second_key).unwrap_err();
+    assert!(format!("{error:#}").contains("injected row reload failure"));
+    assert_eq!(
+        first
+            .owner()
+            .heap_arc()
+            .collect_undrop_headers_ordered()
+            .len(),
+        1
+    );
+    let second = deser_owned_frozen_from_storage(&backing, &handle, &second_key)?;
+    assert_eq!(first.owner(), second.owner());
+    assert_eq!(
+        second
+            .as_ref()
+            .value()
+            .downcast_ref::<SimpleData>()
+            .unwrap()
+            .count,
+        2
+    );
+    assert_eq!(
+        storage.reads.load(Ordering::SeqCst),
+        3,
+        "failed reload then successful retry"
+    );
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 1);
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 0);
+    Ok(())
 }
 
 /// Two heaps sealed under one name, read back in one page-in. Each pointer
@@ -5454,6 +5571,9 @@ fn test_multi_ofv_shared_heap_incremental_partial_deser() -> crate::Result<()> {
 
     let d1_ptr_after_1 = dep_undrop_after_1[0] as *const _ as usize;
 
+    #[cfg(fbcode_build)]
+    assert!(!handle.purge_decoded_rows().is_empty());
+
     // ---- 4. Step 2: deser OFV2 from the SAME storage. ----
     let restored_ofv2 = deser_owned_frozen_from_storage(&backing, &handle, &key2)?;
     let b_data: &RefData = restored_ofv2
@@ -5514,6 +5634,8 @@ fn test_multi_ofv_shared_heap_incremental_partial_deser() -> crate::Result<()> {
     assert_eq!(b_target.count, 2);
 
     // ---- 5. Step 3: deser OFV3 — strict subset of OFV1's materialization. ----
+    #[cfg(fbcode_build)]
+    assert!(!handle.purge_decoded_rows().is_empty());
     let restored_ofv3 = deser_owned_frozen_from_storage(&backing, &handle, &key3)?;
     // OFV3's value points directly at d1 in dep_heap.
     let d3_target: &SimpleData = restored_ofv3
@@ -6086,14 +6208,14 @@ fn bench_pagable_ser_deser_by_value_type() -> crate::Result<()> {
 }
 
 // ============================================================================
-// Regression: concurrent page-in must not hash a not-yet-deserialized value.
+// Regression: a concurrent page-in must wait for a value another thread is
+// still building.
 //
 // A `SmallMapFvData` is keyed by a `GateKey` whose deserialization blocks on a
 // global gate. Thread A claims the key and blocks mid-deserialization; thread B
-// then deserializes the map, which must hash that key. Before the fix, B got the
-// not-yet-materialized (sentinel) pointer and hashing it panicked with
-// "accessing a frozen value that has not been deserialized yet". With the fix B
-// blocks until the key is materialized, then hashes the real value.
+// then deserializes the map. B must not finish before the key is built: until
+// then the key is a (sentinel) pointer, and reading it panics with "accessing a
+// frozen value that has not been deserialized yet".
 //
 // The gate makes the cross-thread collision deterministic: B is only started
 // once A has signalled it is blocked inside the key's deser, so the key is
@@ -6113,8 +6235,8 @@ struct GateChannels {
 static GATE: std::sync::Mutex<Option<GateChannels>> = std::sync::Mutex::new(None);
 
 /// A unit field whose deserialization blocks on [`GATE`] (one-shot). Embedding it
-/// in `GateKey` keeps that key's slot in-progress while another thread races to
-/// hash it.
+/// in `GateKey` keeps that key's slot in-progress while another thread pages in
+/// a map keyed by it.
 #[derive(Debug, Allocative)]
 struct GateField;
 
@@ -6177,14 +6299,13 @@ impl<'v> StarlarkValue<'v> for GateKey {
 
 /// Cross-thread regression. Thread A claims a `GateKey` and blocks inside its
 /// deserialization (via the gate), so the key's slot stays in-progress. Thread B
-/// then deserializes a `SmallMapFvData` keyed by it, which must hash that key.
-/// Pre-fix B took the not-yet-materialized (sentinel) key and panicked hashing
-/// it; with the fix B waits for the slot, then hashes the real value. The
+/// then deserializes a `SmallMapFvData` keyed by it, and has to wait for the
+/// slot: a map handed back earlier has a key that is not built yet. The
 /// `started`/`release` channels make the collision deterministic: B starts only
 /// after A is confirmed blocked, and A is released only after B has reached the
 /// key.
 #[test]
-fn test_concurrent_page_in_does_not_hash_sentinel_key() {
+fn test_concurrent_page_in_waits_for_in_progress_key() {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -6272,19 +6393,22 @@ fn test_concurrent_page_in_does_not_hash_sentinel_key() {
         .recv_timeout(Duration::from_secs(10))
         .expect("key deser never started");
 
-    // Thread B: deserialize the map, which must hash the (in-progress) key.
+    // Thread B: deserialize the map, whose key is in progress on thread A.
     let h_b = deser_one(map_data, handle.clone(), storage.clone());
 
-    // Give B time to reach the key — pre-fix it hashes the sentinel and panics
-    // here; post-fix it blocks on the slot — then release A so the key
-    // materializes (waking a post-fix waiter).
+    // Give B time to reach the key, where it has to wait for the slot. Then
+    // release A so the key materializes, which wakes B.
     std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !h_b.is_finished(),
+        "the map was paged in while its key was still being built"
+    );
     release_tx.send(()).ok();
 
     h_a.join().expect("thread A panicked").unwrap();
     match h_b.join() {
         Ok(r) => r.unwrap_or_else(|e| panic!("map deser failed: {e:#}")),
-        // Pre-fix: B panicked hashing the sentinel key — re-raise so the test fails.
+        // B read the key before it was built: re-raise so the test fails.
         Err(panic) => std::panic::resume_unwind(panic),
     }
 

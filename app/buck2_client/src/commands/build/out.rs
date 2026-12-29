@@ -27,10 +27,12 @@ use buck2_error::buck2_error;
 use buck2_fs::async_fs_util;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+use buck2_fs::symlink::symlink_inferring_kind;
 use buck2_fs::working_dir::AbsWorkingDir;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -129,7 +131,7 @@ pub(super) async fn copy_to_out(
 
         let output_path = root_path
             .root()
-            .join(ForwardRelativePath::new(&single_default_output.path)?);
+            .join(ForwardRelativePath::new(&single_default_output.path).categorize_internal()?);
         let output_meta = tokio::fs::metadata(&output_path)
             .await
             .buck_error_context("Error inspecting file metadata")?;
@@ -226,7 +228,7 @@ fn copy_symlink<P: AsRef<AbsPath>, Q: AsRef<AbsPath>>(
             symlink_target_abs_path.into_path_buf()
         }
     };
-    fs_util::symlink(&symlink_target, &dst_path)
+    symlink_inferring_kind(&symlink_target, &dst_path)
         .categorize_tagged(ErrorTag::CopyOutputs)
         .buck_error_context(format!(
             "Creating symlink at {:?} pointing to {:?}",

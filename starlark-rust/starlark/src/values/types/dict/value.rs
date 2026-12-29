@@ -76,7 +76,7 @@ use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::string::str_type::hash_string_value;
 use crate::values::typing::StarlarkIter;
-use crate::values::typing::type_compiled::matchers::DictMatcherId;
+use crate::values::typing::type_compiled::matcher::DictMatcherId;
 
 #[derive(
     Clone,
@@ -379,6 +379,21 @@ impl<'v> Dict<'v> {
         Dict { content }
     }
 
+    /// The room a copy of a dict of `len` entries is made with. A copy is made to be changed,
+    /// and a copy made at its exact size doubles on the first entry added.
+    fn room_of_copy(len: usize) -> usize {
+        len + len.div_ceil(8)
+    }
+
+    /// A copy with the room of [`room_of_copy`](Self::room_of_copy) and for `additional` more
+    /// entries.
+    fn copy_to_add_to(&self, additional: usize) -> Dict<'v> {
+        let room = Dict::room_of_copy(self.content.len()) + additional;
+        Dict {
+            content: self.content.clone_with_capacity(room),
+        }
+    }
+
     /// Reserve capacity to insert `additional` elements without reallocating.
     pub fn reserve(&mut self, additional: usize) {
         self.content.reserve(additional);
@@ -444,6 +459,8 @@ trait DictLike<'v>: Debug + Allocative {
         Self: 'a,
         'v: 'a;
     fn content<'a>(&'a self) -> Self::ContentRef<'a>;
+    /// The number of entries.
+    fn len(&self) -> usize;
     // These functions are unsafe for the same reason
     // `StarlarkValue` iterator functions are unsafe.
     unsafe fn iter_start(&self) -> crate::Result<()>;
@@ -461,6 +478,17 @@ impl<'v> DictLike<'v> for DictCell<'v> {
 
     fn content<'a>(&'a self) -> Ref<'a, SmallMap<Value<'v>, Value<'v>>> {
         Ref::map(self.dict.borrow(), |x| &x.content)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        // SAFETY: the reference is gone before this returns, so the dict is not borrowed
+        // mutably while it is alive.
+        match unsafe { self.dict.try_borrow_unguarded() } {
+            Ok(dict) => dict.content.len(),
+            // Mutably borrowed: panics as any borrow does.
+            Err(_) => self.dict.borrow().content.len(),
+        }
     }
 
     #[inline]
@@ -521,6 +549,11 @@ impl<'v> DictLike<'v> for Dict<'v> {
 
     fn content<'a>(&'a self) -> &'a SmallMap<Value<'v>, Value<'v>> {
         &self.content
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.content.len()
     }
 
     unsafe fn iter_start(&self) -> crate::Result<()> {
@@ -615,6 +648,12 @@ impl<'v> DictRepr<'v> {
         }
     }
 
+    /// The number of entries, read without counting a borrow of a mutable dict.
+    #[inline]
+    fn len(self) -> usize {
+        with_dict!(self, |d| d.len())
+    }
+
     #[inline]
     fn content(
         self,
@@ -695,11 +734,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
             None => Ok(kwargs),
             Some(pos) => {
                 let mut result: Dict = match DictRef::from_value(pos) {
-                    Some(pos) => {
-                        let mut result = (*pos).clone();
-                        result.reserve(kwargs.len());
-                        result
-                    }
+                    Some(pos) => pos.copy_to_add_to(kwargs.len()),
                     None => {
                         let it = pos.iterate(heap)?;
                         let mut result = SmallMap::with_capacity(it.size_hint().0 + kwargs.len());
@@ -738,7 +773,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     fn to_bool(this: Self) -> bool {
-        !this.repr().content().is_empty()
+        this.repr().len() != 0
     }
 
     // The operand is a plain value read with `from_value`, not a typed `Self`: read as a
@@ -777,7 +812,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     fn length(this: Self) -> i32 {
-        this.repr().content().len() as i32
+        this.repr().len() as i32
     }
 
     #[inline(always)]
@@ -796,7 +831,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
-        let len = this.repr().content().len();
+        let len = this.repr().len();
         debug_assert!(index <= len);
         let rem = len - index;
         (rem, Some(rem))
@@ -825,12 +860,10 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
         let rhs = rhs.borrowed();
         let content = this.repr().content();
         if content.is_empty() {
-            return (*rhs).clone();
+            return rhs.copy_to_add_to(0);
         }
-        // Might be faster if we preallocate the capacity, but then copying in the LHS
-        // is more expensive and might oversize given the behaviour on duplicates.
-        // If this becomes a bottleneck, benchmark.
-        let mut items = content.clone();
+        // Room for the entries of both, as if they shared no key.
+        let mut items = content.clone_with_capacity(Dict::room_of_copy(content.len() + rhs.len()));
         for (k, v) in rhs.iter_hashed() {
             items.insert_hashed(k, v);
         }
@@ -1217,15 +1250,16 @@ mod tests {
     use crate::assert;
     use crate::assert::Assert;
     use crate::collections::SmallMap;
+    use crate::typing::Ty;
     use crate::values::Heap;
     use crate::values::dict::Dict;
     use crate::values::dict::DictMut;
     use crate::values::dict::DictRef;
+    use crate::values::dict::value::DictCell;
+    use crate::values::dict::value::DictLike;
     use crate::values::dict::value::MutableDict;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matchers::DictMatcherId;
-    use crate::values::typing::type_compiled::matchers::IsDictOf;
-    use crate::values::typing::type_compiled::matchers::IsInt;
+    use crate::values::typing::type_compiled::matcher::DictMatcherId;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     #[test]
     fn test_mutate_dict() {
@@ -1330,7 +1364,7 @@ b1 and b2 and b3
                 d.set_at(heap.alloc(k).to_value(), heap.alloc(v).to_value())
                     .unwrap()
             };
-            let ints = IsDictOf::new(IsInt, IsInt);
+            let ints = Matcher::of(&Ty::dict(Ty::int(), Ty::int()));
 
             for i in 0..15 {
                 set(i, i);
@@ -1357,11 +1391,30 @@ b1 and b2 and b3
             assert_eq!(Some((id, 17)), cell.checked.get());
 
             // Another matcher of the same type is another matcher.
-            assert!(IsDictOf::new(IsInt, IsInt).matches(d));
+            assert!(Matcher::of(&Ty::dict(Ty::int(), Ty::int())).matches(d));
             let (other, checked) = cell.checked.get().unwrap();
             assert_eq!(17, checked);
             assert_ne!(id, other);
         })
+    }
+
+    #[test]
+    fn test_a_copy_keeps_the_order_and_is_separate() {
+        assert::pass(
+            r#"
+a = {"x": 1, "y": 2}
+b = dict(a, z = 3)
+b["w"] = 4
+assert_eq(list(b.items()), [("x", 1), ("y", 2), ("z", 3), ("w", 4)])
+c = a | {"y": 5, "v": 6}
+c["u"] = 7
+assert_eq(list(c.items()), [("x", 1), ("y", 5), ("v", 6), ("u", 7)])
+d = {} | a
+d["t"] = 8
+assert_eq(list(d.items()), [("x", 1), ("y", 2), ("t", 8)])
+assert_eq(list(a.items()), [("x", 1), ("y", 2)])
+"#,
+        );
     }
 
     #[test]
@@ -1444,5 +1497,21 @@ D.update(**D)
 "#,
             "Immutable",
         );
+    }
+
+    #[test]
+    fn test_len_of_a_mutable_dict_counts_no_borrow() {
+        let cell = DictCell::default();
+        assert_eq!(0, cell.len());
+        // Nothing is left borrowed.
+        drop(cell.dict.borrow_mut());
+    }
+
+    #[test]
+    #[should_panic(expected = "already mutably borrowed")]
+    fn test_len_of_a_mutably_borrowed_dict_panics() {
+        let cell = DictCell::default();
+        let _changing = cell.dict.borrow_mut();
+        cell.len();
     }
 }

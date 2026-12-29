@@ -220,6 +220,13 @@ impl<'v> Heap<'v> {
         ValueOf::new_unchecked(self.alloc_raw(list_avalue(array)).to_value())
     }
 
+    /// Allocate an empty list with room for `cap` items.
+    pub(crate) fn alloc_list_with_capacity(self, cap: usize) -> ValueOf<'v, StarlarkList<'v>> {
+        let array = self.alloc_array(cap);
+        // Every value is a `typing.Any`, so the list is a `list[typing.Any]`.
+        ValueOf::new_unchecked(self.alloc_raw(list_avalue(array)).to_value())
+    }
+
     /// Allocate a list of these items, typed by them.
     #[inline]
     pub(crate) fn alloc_list_iter<T: StarlarkTypeExpr<'v>>(
@@ -233,7 +240,8 @@ impl<'v> Heap<'v> {
     fn alloc_list_values(self, elems: impl Iterator<Item = Value<'v>>) -> Value<'v> {
         let array = self.alloc_array(0);
         let list = self.alloc_raw(list_avalue(array));
-        list.0.extend(elems, self);
+        // SAFETY: the list was made here, and nothing else has it yet.
+        unsafe { list.0.extend_unchecked(elems, self) };
         list.to_value()
     }
 

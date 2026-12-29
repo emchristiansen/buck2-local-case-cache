@@ -583,6 +583,10 @@ impl DeserializedArcCache {
                 break;
             }
         }
+        if stats.removed != 0 {
+            // Removing entries leaves the tables at the size the bindings once needed.
+            self.map.shrink_to_fit();
+        }
         stats.elapsed = started.elapsed();
         stats
     }
@@ -705,6 +709,13 @@ impl CommitFrontier {
 /// - Local paging: evicting and reloading data from disk when memory pressure occurs
 /// - Remote graph hydration: fetching pre-serialized graphs from remote storage with
 ///   optional caching of deserialized arcs to avoid repeated deserialization overhead
+///
+/// # What page-in requires
+///
+/// Page-in does not check what it reads; see
+/// [`PagableDeserialize`](crate::PagableDeserialize). A backend has to return the data it was
+/// given, unchanged, and to a reader built from the same code as the writer: stored hashes and
+/// orders only hold there.
 ///
 /// # Methods
 ///

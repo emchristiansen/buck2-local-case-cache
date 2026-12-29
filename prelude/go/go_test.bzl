@@ -6,7 +6,9 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:artifacts.bzl", "single_artifact")
 load("@prelude//:prelude_rule.bzl", "prelude_rule")
+load("@prelude//:resources.bzl", "create_resource_db")
 load("@prelude//cxx:attrs.bzl", "BUILD_INFO_ATTR", "cxx_common")
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:re_test_common.bzl", "re_test_common")
@@ -32,7 +34,7 @@ load(":coverage.bzl", "GoCoverageMode")
 load(":link.bzl", "GoBuildMode", "get_inherited_link_pkgs", "link")
 load(":package_builder.bzl", "GoBuildConfig", "GoSourceInputs", "declare_package_build")
 load(":packages.bzl", "go_attr_pkg_name")
-load(":toolchain.bzl", "GoToolchainInfo", "evaluate_cgo_enabled")
+load(":toolchain.bzl", "GoToolchainInfo")
 
 def _gen_test_main(
     ctx: AnalysisContext,
@@ -66,7 +68,7 @@ def is_subpackage_of(other_pkg_import_path: str, pkg_import_path: str) -> bool:
 
 def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
     pkg_import_path = go_attr_pkg_name(ctx)
-    cgo_enabled = evaluate_cgo_enabled(ctx.attrs._cgo_enabled)
+    cgo_enabled = ctx.attrs._cgo_enabled
 
     deps = ctx.attrs.deps
     srcs = ctx.attrs.srcs
@@ -146,6 +148,7 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
     )
 
     # Link the above into a Go binary.
+    build_mode = GoBuildMode(value_or(ctx.attrs.build_mode, "exe"))
     (bin, runtime_files, external_debug_info) = link(
         ctx = ctx,
         main = main,
@@ -153,7 +156,7 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
         pkgs = pkgs,
         deps = deps,
         link_style = value_or(map_val(LinkStyle, ctx.attrs.link_style), LinkStyle("static")),
-        build_mode = GoBuildMode(value_or(ctx.attrs.build_mode, "exe")),
+        build_mode = build_mode,
         linker_flags = ctx.attrs.linker_flags,
         external_linker_flags = ctx.attrs.external_linker_flags,
     )
@@ -161,9 +164,26 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
     # Copy resources next to the binary. Dict keys are the copy
     # destination; list entries are named by their short path.
     copied_resources = []
+    resources = {}
     for name, resource in from_named_set(ctx.attrs.resources).items():
-        copied_resources.append(ctx.actions.copy_file(name, resource, has_content_based_path = False))
+        copied = ctx.actions.copy_file(name, resource, has_content_based_path = False)
+        copied_resources.append(copied)
+        resources[name] = single_artifact(copied)
 
+    # The resource DB next to the executable (`<binary file>.resources.json`),
+    # so code under test resolves a resource by alias as a binary does.
+    if resources:
+        copied_resources.append(
+            create_resource_db(
+                ctx = ctx,
+                name = bin.basename + ".resources.json",
+                binary = bin,
+                resources = resources,
+            )
+        )
+
+    # We associate the archive solely to compile all Go and native sources even when build tags exclude every test file.
+    bin = bin.with_associated_artifacts([tests.archive_file if build_mode == GoBuildMode("exe") else tests.archive_file_shared])
     run_cmd = cmd_args(bin, hidden = [runtime_files, external_debug_info] + copied_resources)
 
     # Setup RE executors based on the `remote_execution` param.

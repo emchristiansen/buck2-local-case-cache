@@ -38,6 +38,8 @@ import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlincMode;
 import com.facebook.buck.step.StepExecutionResult;
 import com.facebook.buck.step.StepExecutionResults;
 import com.facebook.buck.util.Verbosity;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
@@ -49,6 +51,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -60,6 +63,7 @@ import java.util.concurrent.Future;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.junit.Rule;
@@ -74,7 +78,26 @@ import org.objectweb.asm.Opcodes;
 
 public class RokokoKosabiShadowRunnerTest {
 
+  private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
   @Rule public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+  private static JsonNode telemetry(RokokoKosabiShadowRunner.ShadowResult result)
+      throws IOException {
+    return decodeTelemetry(result.formatExtras());
+  }
+
+  private static JsonNode decodeTelemetry(String extras) throws IOException {
+    var match = Pattern.compile(";v2=([A-Za-z0-9+/=]+);").matcher(extras);
+    assertTrue(extras, match.find());
+    return OBJECT_MAPPER.readTree(Base64.getDecoder().decode(match.group(1)));
+  }
+
+  private static String legacyField(String extras, String pattern) {
+    var match = Pattern.compile(pattern).matcher(extras);
+    assertTrue(extras, match.find());
+    return match.group(1);
+  }
 
   private Path writeExecutableScript(String name, String body) throws IOException {
     Path script = temporaryFolder.getRoot().toPath().resolve(name);
@@ -187,6 +210,10 @@ public class RokokoKosabiShadowRunnerTest {
     assertEquals("", result.getDiff());
     assertTrue(result.formatExtras().startsWith("status=EXACT;nk_ms="));
     assertTrue(result.formatExtras().endsWith(";refusal=;diff="));
+    JsonNode typed = telemetry(result);
+    assertEquals("exact", typed.path("status").asText());
+    assertTrue(typed.path("class_usage").booleanValue());
+    assertTrue(typed.path("mismatch_kind").isNull());
 
     // Verify temp directory was cleaned up in finally.
     Path recordedTempDir = Paths.get(Files.readString(tempDirRecord).trim());
@@ -481,6 +508,9 @@ public class RokokoKosabiShadowRunnerTest {
         "Expected exact field diff in summary, got: " + result.getDiff(),
         result.getDiff().contains("changed=1(com/example/Foo.class:field:ANSWER:I(value))"));
     assertTrue(result.formatExtras().startsWith("status=MISMATCH;"));
+    assertEquals("mismatch", telemetry(result).path("status").asText());
+    assertEquals("abi", telemetry(result).path("mismatch_kind").asText());
+    assertEquals(result.getDiff(), legacyField(result.formatExtras(), "diff=(.*)"));
 
     Path corruptClass = baseDir.resolve("corrupt.class");
     Files.write(corruptClass, new byte[] {10, 20, 31, 40});
@@ -540,29 +570,36 @@ public class RokokoKosabiShadowRunnerTest {
                 + "' > \"$DEP_OUT\"");
 
     RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
-    RokokoKosabiShadowRunner.ShadowResult result =
-        runner.run(
-            new RokokoKosabiShadowRunner.ShadowRequest(
-                AbsPath.of(fakeBin),
-                root,
-                Paths.get("abi_out"),
-                ImmutableSortedSet.orderedBy(RelPath.comparator())
-                    .add(RelPath.get("src/Foo.kt"))
-                    .build(),
-                ImmutableList.of(AbsPath.of(depJar)),
-                ImmutableList.of("-module-name", "example", "-no-stdlib"),
-                new LanguageVersion("2.4"),
-                ImmutableList.of(),
-                false,
-                true,
-                Optional.of(root.resolve("dep-tracker.jar")),
-                reportDir));
+    var request =
+        new RokokoKosabiShadowRunner.ShadowRequest(
+            AbsPath.of(fakeBin),
+            root,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator())
+                .add(RelPath.get("src/Foo.kt"))
+                .build(),
+            ImmutableList.of(AbsPath.of(depJar)),
+            ImmutableList.of("-module-name", "example", "-no-stdlib"),
+            new LanguageVersion("2.5"),
+            ImmutableList.of(),
+            false,
+            true,
+            Optional.of(root.resolve("dep-tracker.jar")),
+            reportDir,
+            "2.5.0");
+    var result = runner.run(request);
 
     assertEquals(RokokoKosabiShadowRunner.Status.MISMATCH, result.getStatus());
     assertTrue(
         "Expected dropped class-usage URI mismatch, got: " + result.getDiff(),
         result.getDiff().contains("usage_missing=1(")
             && result.getDiff().contains("com/dep/B.class"));
+    assertEquals("class_usage", telemetry(result).path("mismatch_kind").asText());
+
+    Files.write(kotlincOut.resolve("com/example/Missing.class"), new byte[] {1});
+    var combined = runner.run(request);
+    assertEquals("abi_and_class_usage", telemetry(combined).path("mismatch_kind").asText());
+    assertLegacyDashboardParsing(combined, "MISMATCH");
   }
 
   @Test
@@ -596,8 +633,9 @@ public class RokokoKosabiShadowRunnerTest {
 
     assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, result.getStatus());
     assertEquals("unsupported 'feature', path=a/b", result.getRefusal());
-    assertFalse(result.formatExtras().contains("\""));
-    assertFalse(result.formatExtras().contains("\\"));
+    assertEquals(result.getRefusal(), legacyField(result.formatExtras(), "refusal=([^;]*)"));
+    assertEquals("error", telemetry(result).path("status").asText());
+    assertEquals(1, telemetry(result).path("exit_code").intValue());
   }
 
   @Test
@@ -634,6 +672,8 @@ public class RokokoKosabiShadowRunnerTest {
                 RelPath.get("reports")));
     assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, res3.getStatus());
     assertEquals("not supported by the native ABI yet: inline fun", res3.getRefusal());
+    assertEquals("refused", telemetry(res3).path("status").asText());
+    assertEquals("unsupported", telemetry(res3).path("refusal_code").asText());
 
     RokokoKosabiShadowRunner.ShadowResult res3Silent =
         runner.run(
@@ -766,6 +806,8 @@ public class RokokoKosabiShadowRunnerTest {
                 KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
                 rokokoKosabiBin),
             null,
+            ImmutableList.of(),
+            ImmutableList.of(),
             ImmutableList.of(),
             ImmutableList.of(),
             false,
@@ -1001,6 +1043,8 @@ public class RokokoKosabiShadowRunnerTest {
             null,
             ImmutableList.of(),
             ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of(),
             false,
             ImmutableList.of(),
             Optional.empty(),
@@ -1073,6 +1117,8 @@ public class RokokoKosabiShadowRunnerTest {
             null,
             ImmutableList.of(),
             ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of(),
             false,
             ImmutableList.of(),
             Optional.empty(),
@@ -1142,6 +1188,8 @@ public class RokokoKosabiShadowRunnerTest {
             null,
             ImmutableList.of(),
             ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of(),
             false,
             ImmutableList.of(),
             Optional.empty(),
@@ -1167,8 +1215,7 @@ public class RokokoKosabiShadowRunnerTest {
   }
 
   @Test
-  public void resolveKotlincVersionReadsJarMetadataAndFallsBackToFilenameOrDefault()
-      throws Exception {
+  public void resolveKotlincVersionReadsJarMetadataOrFilename() throws Exception {
     AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
 
     // 1. Unversioned JAR on disk with META-INF/compiler.version -> reads exact version.
@@ -1197,12 +1244,10 @@ public class RokokoKosabiShadowRunnerTest {
         RokokoKosabiShadowRunner.resolveKotlincVersion(
             ImmutableList.of(root.resolve("kotlin-compiler-2.3.21.jar"))));
 
-    // 3. Empty or non-compiler classpath -> falls back to default 2.4.21.
+    // 3. Empty or non-compiler classpath has no observed compiler release.
+    assertEquals("", RokokoKosabiShadowRunner.resolveKotlincVersion(ImmutableList.of()));
     assertEquals(
-        RokokoKosabiShadowRunner.DEFAULT_KOTLINC_VERSION,
-        RokokoKosabiShadowRunner.resolveKotlincVersion(ImmutableList.of()));
-    assertEquals(
-        RokokoKosabiShadowRunner.DEFAULT_KOTLINC_VERSION,
+        "",
         RokokoKosabiShadowRunner.resolveKotlincVersion(
             ImmutableList.of(root.resolve("kotlin-stdlib-2.5.0.jar"))));
   }
@@ -1272,6 +1317,8 @@ public class RokokoKosabiShadowRunnerTest {
                 KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
                 bin),
             null,
+            ImmutableList.of(),
+            ImmutableList.of(),
             ImmutableList.of(),
             ImmutableList.of(),
             false,
@@ -1540,8 +1587,15 @@ public class RokokoKosabiShadowRunnerTest {
                 false,
                 Optional.empty(),
                 RelPath.get("reports")));
-    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, pureJavaResult.getStatus());
+    assertEquals(RokokoKosabiShadowRunner.Status.NO_SHADOW, pureJavaResult.getStatus());
     assertTrue(pureJavaResult.getRefusal().contains("no non-stubgen Kotlin sources"));
+    assertTrue(pureJavaResult.formatExtras().startsWith("status=REFUSED;"));
+    JsonNode noShadow = telemetry(pureJavaResult);
+    assertEquals("no_shadow", noShadow.path("status").asText());
+    assertEquals(0L, noShadow.path("nk_ms").longValue());
+    assertEquals("none", noShadow.path("route").asText());
+    assertTrue(noShadow.path("rev").isNull());
+    assertTrue(noShadow.path("compiler").isNull());
 
     Path badZip = root.resolve("build-out/bad.src.zip").getPath();
     writeZip(
@@ -1565,6 +1619,8 @@ public class RokokoKosabiShadowRunnerTest {
                 RelPath.get("reports")));
     assertEquals(RokokoKosabiShadowRunner.Status.ERROR, zipSlipResult.getStatus());
     assertTrue(zipSlipResult.getRefusal().contains("escapes extraction dir"));
+    assertEquals("unknown", telemetry(zipSlipResult).path("status").asText());
+    assertEquals("none", telemetry(zipSlipResult).path("route").asText());
   }
 
   private Path writePythonWorkerScript(String name, String body) throws IOException {
@@ -1819,6 +1875,8 @@ public class RokokoKosabiShadowRunnerTest {
       RokokoKosabiShadowRunner.ShadowResult timedOut =
           runner.run(simpleShadowRequest(root, fakeWorker, "hang"));
       assertEquals(RokokoKosabiShadowRunner.Status.TIMEOUT, timedOut.getStatus());
+      assertEquals("timeout", telemetry(timedOut).path("status").asText());
+      assertEquals("worker", telemetry(timedOut).path("route").asText());
       assertEquals(0, pool.liveWorkerCount(fakeWorker));
 
       // 3. Subsequent request spawns PID2 and succeeds.
@@ -2098,11 +2156,12 @@ public class RokokoKosabiShadowRunnerTest {
     AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
     Path kotlincOut = prepareMinimalSampleOutputs(root);
     Path startedMarker = root.resolve("sat_started.marker").getPath();
+    Path releaseMarker = root.resolve("sat_release.marker").getPath();
 
     Path slowWorker =
         writePythonWorkerScript(
             "fake_kosabi_saturate.py",
-            "import json, shutil, sys, time\n"
+            "import json, os, shutil, sys, time\n"
                 + "src_out = "
                 + quotePy(kotlincOut.toString())
                 + "\n"
@@ -2115,7 +2174,11 @@ public class RokokoKosabiShadowRunnerTest {
                 + "  out_dir = args[args.index('-d') + 1]\n"
                 + "  with open(marker, 'w', encoding='utf-8') as f:\n"
                 + "    f.write('started')\n"
-                + "  time.sleep(0.5)\n"
+                + "  until = time.monotonic() + 8\n"
+                + "  while not os.path.exists("
+                + quotePy(releaseMarker.toString())
+                + ") and time.monotonic() < until:\n"
+                + "    time.sleep(0.005)\n"
                 + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
                 + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
                 + " '\\n"
@@ -2137,17 +2200,325 @@ public class RokokoKosabiShadowRunnerTest {
       }
       assertTrue("Holder worker should be active", Files.exists(startedMarker));
 
-      RokokoKosabiShadowRunner.ShadowResult saturated =
-          shortRunner.run(simpleShadowRequest(root, slowWorker, "waiter"));
-      assertEquals(RokokoKosabiShadowRunner.Status.ERROR, saturated.getStatus());
-      assertTrue(
-          "Expected pool saturation error, got: " + saturated.getRefusal(),
-          saturated.getRefusal().contains("worker pool saturated"));
+      try {
+        RokokoKosabiShadowRunner.ShadowResult saturated =
+            shortRunner.run(simpleShadowRequest(root, slowWorker, "waiter"));
+        assertEquals(RokokoKosabiShadowRunner.Status.ERROR, saturated.getStatus());
+        assertTrue(
+            "Expected pool saturation error, got: " + saturated.getRefusal(),
+            saturated.getRefusal().contains("worker pool saturated"));
 
+        JsonNode row = telemetry(saturated);
+        assertEquals("error", row.path("status").asText());
+        assertEquals("worker_pool_saturated", row.path("refusal_code").asText());
+        assertEquals("worker", row.path("route").asText());
+        assertEquals(0L, row.path("nk_ms").asLong());
+        assertTrue(row.path("exit_code").isNull());
+        assertTrue(saturated.formatExtras().startsWith("status=ERROR;nk_ms=0;"));
+      } finally {
+        Files.writeString(releaseMarker, "");
+      }
       assertEquals(RokokoKosabiShadowRunner.Status.EXACT, holder.get().getStatus());
     } finally {
       exec.shutdownNow();
     }
+  }
+
+  @Test
+  public void firstMeaningfulLineFromTextAppendsFirstDetailLineAfterColonHeader() {
+    assertEquals(
+        "frontend errors: src/Foo.kt:12:5: Unresolved reference 'bar'.",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "warning: unused flag\n"
+                + "error: frontend errors:\n"
+                + "\n"
+                + "warning: skipped note\n"
+                + "src/Foo.kt:12:5: Unresolved reference 'bar'.\n"
+                + "src/Foo.kt:19:1: Second error.\n"));
+    assertEquals(
+        "lowering errors: missing symbol Foo",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: lowering errors:\r\nmissing symbol Foo\r\n"));
+    assertEquals(
+        "frontend errors:",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: frontend errors:\n  \nwarning: only warning\n"));
+    assertEquals(
+        "not supported by the native ABI yet: inline fun",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: not supported by the native ABI yet: inline fun\nignored second line\n"));
+    assertEquals(
+        "frontend errors: src/Foo.kt:1:1: unresolved reference",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: frontend errors:\nerror: \nsrc/Foo.kt:1:1: unresolved reference\n"));
+    assertEquals(
+        "frontend errors: src/Bar.kt:2:3: nested error prefix",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: frontend errors:\nerror: src/Bar.kt:2:3: nested error prefix\n"));
+    String longDetail = "src/Long.kt:1:1: " + "x".repeat(RokokoKosabiShadowRunner.MAX_FIELD_LEN);
+    RokokoKosabiShadowRunner.ShadowResult truncated =
+        new RokokoKosabiShadowRunner.ShadowResult(
+            RokokoKosabiShadowRunner.Status.REFUSED,
+            1L,
+            RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+                "error: frontend errors:\n" + longDetail + "\n"),
+            "");
+    assertTrue(truncated.getRefusal().startsWith("frontend errors: src/Long.kt:1:1: "));
+    assertTrue(truncated.getRefusal().endsWith("..."));
+    assertEquals(RokokoKosabiShadowRunner.MAX_FIELD_LEN + 3, truncated.getRefusal().length());
+  }
+
+  @Test
+  public void multilineFrontendErrorsPreservedAcrossOneShotStderrStdoutAndWorkerMode()
+      throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path stderrBin =
+        writeExecutableScript(
+            "fake_kosabi_frontend_stderr.sh",
+            "printf '%s\\n%s\\n%s\\n' 'warning: noisy' 'error: frontend errors:'"
+                + " 'src/A.kt:4:9: Unresolved reference \"foo\"' >&2\nexit 1");
+    Path stdoutBin =
+        writeExecutableScript(
+            "fake_kosabi_frontend_stdout.sh",
+            "printf '%s\\n%s\\n' 'error: frontend errors:'"
+                + " 'src/B.kt:7:3: Return type mismatch'\nexit 1");
+    Path headerOnlyBin =
+        writeExecutableScript(
+            "fake_kosabi_frontend_header_only.sh",
+            "printf '%s\\n' 'error: frontend errors:' >&2\nexit 1");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+
+    RokokoKosabiShadowRunner.ShadowResult stderrRes =
+        runner.run(simpleShadowRequest(root, stderrBin, "stderr_fe"));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, stderrRes.getStatus());
+    assertEquals(
+        "frontend errors: src/A.kt:4:9: Unresolved reference 'foo'", stderrRes.getRefusal());
+
+    RokokoKosabiShadowRunner.ShadowResult stdoutRes =
+        runner.run(simpleShadowRequest(root, stdoutBin, "stdout_fe"));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, stdoutRes.getStatus());
+    assertEquals("frontend errors: src/B.kt:7:3: Return type mismatch", stdoutRes.getRefusal());
+
+    RokokoKosabiShadowRunner.ShadowResult headerOnlyRes =
+        runner.run(simpleShadowRequest(root, headerOnlyBin, "header_only_fe"));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, headerOnlyRes.getStatus());
+    assertEquals("frontend errors:", headerOnlyRes.getRefusal());
+
+    Path workerScript =
+        writePythonWorkerScript(
+            "fake_kosabi_frontend_worker.py",
+            "import json, sys\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  sys.stdout.write(json.dumps({\n"
+                + "    'id': req['id'],\n"
+                + "    'exit_code': 1,\n"
+                + "    'stderr': 'error: frontend errors:\\n"
+                + "src/W.kt:2:1: Unresolved reference \\'x\\'.\\n"
+                + "src/W.kt:5:1: second\\n"
+                + "',\n"
+                + "  }) + '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 50, 60_000L, false)) {
+      RokokoKosabiShadowRunner workerRunner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+      RokokoKosabiShadowRunner.ShadowResult workerRes =
+          workerRunner.run(simpleShadowRequest(root, workerScript, "worker_fe"));
+      assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, workerRes.getStatus());
+      assertEquals(
+          "frontend errors: src/W.kt:2:1: Unresolved reference 'x'.", workerRes.getRefusal());
+      JsonNode typed = telemetry(workerRes);
+      assertEquals("01_frontend_errors", typed.path("refusal_code").asText());
+      assertEquals("error", typed.path("status").asText());
+      assertEquals("worker", typed.path("route").asText());
+      assertTrue(typed.path("diagnostic_summary").asText().contains("src/W.kt:5:1: second"));
+    }
+  }
+
+  private static void assertLegacyDashboardParsing(
+      RokokoKosabiShadowRunner.ShadowResult result, String legacyStatus) throws IOException {
+    String extras = result.formatExtras();
+    String key = RokokoKosabiShadowRunner.EXTRAS_KEY;
+    String legacy =
+        "status="
+            + legacyStatus
+            + ";nk_ms="
+            + result.getNkMs()
+            + ";refusal="
+            + result.getRefusal()
+            + ";diff="
+            + result.getDiff();
+    String rawEnvelope = "{\"" + key + "\": [\"" + extras + "\"]}";
+    String escapedEnvelope =
+        OBJECT_MAPPER.writeValueAsString(ImmutableMap.of(key, List.of(extras)));
+    assertFalse(extras.contains("\""));
+    assertFalse(extras.contains("\\"));
+    assertFalse(extras.contains("\n"));
+    assertEquals(5, extras.split(";", -1).length);
+    assertTrue(
+        extras.getBytes(StandardCharsets.UTF_8).length
+            <= RokokoKosabiShadowRunner.MAX_EXTRAS_BYTES);
+    for (String envelope : List.of(rawEnvelope, escapedEnvelope)) {
+      String entry = OBJECT_MAPPER.readTree(envelope).get(key).get(0).textValue();
+      assertEquals(extras, entry);
+      // Daily: status and nk_ms; refusals: status and refusal; mismatches: status and diff.
+      for (String pattern :
+          List.of("status=([^;]+)", "nk_ms=([0-9]+)", "refusal=([^;]*)", "diff=(.*)")) {
+        assertEquals(legacyField(legacy, pattern), legacyField(entry, pattern));
+      }
+      assertEquals(telemetry(result), decodeTelemetry(entry));
+    }
+  }
+
+  @Test
+  public void telemetryRoundTripsThroughBothLoggerEnvelopesWithLegacyFields() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    String header =
+        "error: src/Example.kt: not supported by the native ABI yet: the declaration"
+            + " example, whose type kotlinc infers from code with errors";
+    String message = header + "\n" + "\\\";refusal=forged;diff=forged|\t😀".repeat(30) + "\n";
+    Files.writeString(root.resolve("refusal.txt").getPath(), message, StandardCharsets.UTF_8);
+    Path fakeBin = writeExecutableScript("long_refusal.sh", "cat refusal.txt >&2\nexit 3");
+    var runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    var result =
+        runner.run(telemetryRequest(root, fakeBin, ImmutableList.of("-api-version", "2.5")));
+
+    assertLegacyDashboardParsing(result, "REFUSED");
+    JsonNode typed = telemetry(result);
+    assertEquals(2, typed.path("schema_v").intValue());
+    assertEquals("refused", typed.path("status").asText());
+    assertEquals("02_inferred_decl", typed.path("refusal_code").asText());
+    assertEquals("shadow", typed.path("mode").asText());
+    assertEquals("one_shot", typed.path("route").asText());
+    assertEquals("2.5.0", typed.path("compiler").asText());
+    assertEquals("2.5", typed.path("lv").asText());
+    assertEquals("2.5", typed.path("api").asText());
+    assertFalse(typed.path("diagnostic_truncated").booleanValue());
+    assertEquals(message, typed.path("diagnostic_summary").asText());
+    assertTrue(typed.path("mismatch_kind").isNull());
+  }
+
+  @Test
+  public void selectsRealErrorAfterOversizeWarningsAndCapsUtf8WireBytes() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    String error = "error: frontend errors:\n" + "😀;\\\"|=界\t".repeat(900) + "\n";
+    String message = "warning: " + "x".repeat(10 * 1024) + "\n" + error;
+    Files.writeString(root.resolve("refusal.txt").getPath(), message, StandardCharsets.UTF_8);
+    var runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    for (int exitCode : List.of(1, 3)) {
+      Path fakeBin =
+          writeExecutableScript(
+              "oversize_" + exitCode + ".sh", "cat refusal.txt >&2\nexit " + exitCode);
+      var result = runner.run(telemetryRequest(root, fakeBin, ImmutableList.of()));
+      assertLegacyDashboardParsing(result, "REFUSED");
+      JsonNode typed = telemetry(result);
+      assertEquals(exitCode == 1 ? "error" : "refused", typed.path("status").asText());
+      assertEquals(exitCode, typed.path("exit_code").intValue());
+      assertEquals("01_frontend_errors", typed.path("refusal_code").asText());
+      assertEquals("2.5", typed.path("api").asText());
+      assertTrue(typed.path("diagnostic_truncated").booleanValue());
+      String summary = typed.path("diagnostic_summary").asText();
+      assertTrue(summary.startsWith("error: frontend errors:\n😀"));
+      assertTrue(error.startsWith(summary));
+      assertFalse(Character.isHighSurrogate(summary.charAt(summary.length() - 1)));
+    }
+  }
+
+  @Test
+  public void firstActionReportsDigestFromCasBasenameOnBothRoutes() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    String digest = "0123456789abcdef".repeat(4);
+    Path oneShot = writeExecutableScript("one-shot.cas-sha256-" + digest, "exit 3");
+    Path worker =
+        writePythonWorkerScript(
+            "worker.cas-sha256-" + digest,
+            "import json, sys\n"
+                + "for line in sys.stdin:\n"
+                + "  print(json.dumps({'id': json.loads(line)['id'], 'exit_code': 3, 'stderr':"
+                + " ''}), flush=True)\n");
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 50, 60_000L, false)) {
+      var runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+      for (Path bin : List.of(oneShot, worker)) {
+        JsonNode first = telemetry(runner.run(telemetryRequest(root, bin, ImmutableList.of())));
+        assertEquals(digest, first.path("rev").asText());
+        assertEquals("sha256", first.path("rev_algo").asText());
+        assertEquals(bin.equals(oneShot) ? "one_shot" : "worker", first.path("route").asText());
+      }
+      for (String name :
+          List.of(
+              "local",
+              "plain-" + digest,
+              "short.cas-sha256-" + digest.substring(1),
+              "uppercase.cas-sha256-" + digest.replace('a', 'A'),
+              "not-suffix.cas-sha256-" + digest + ".bin")) {
+        Path bin = writeExecutableScript(name, "exit 3");
+        JsonNode local = telemetry(runner.run(telemetryRequest(root, bin, ImmutableList.of())));
+        assertTrue(name, local.path("rev").isNull());
+        assertTrue(name, local.path("rev_algo").isNull());
+      }
+    }
+  }
+
+  @Test
+  public void laterTypedErrorDoesNotReplaceLegacyNote() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path bin =
+        writeExecutableScript(
+            "note_then_error",
+            "printf '%s\\n' 'note: preserve this first'"
+                + " 'error: frontend errors:' 'src/Foo.kt:1: bad type' >&2\nexit 3");
+    var runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    var result = runner.run(telemetryRequest(root, bin, ImmutableList.of()));
+    assertEquals(
+        "note: preserve this first", legacyField(result.formatExtras(), "refusal=([^;]*)"));
+    JsonNode typed = telemetry(result);
+    assertEquals("01_frontend_errors", typed.path("refusal_code").asText());
+    assertEquals(
+        "error: frontend errors:\nsrc/Foo.kt:1: bad type\n",
+        typed.path("diagnostic_summary").asText());
+  }
+
+  @Test
+  public void classifiesInferredDeclarationMarkerBeyondCaptureBudget() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    String prefix = "src/VeryLong.kt: not supported by the native ABI yet: the declaration ";
+    String line =
+        "error: "
+            + prefix
+            + "x".repeat(8400)
+            + ", whose type kotlinc infers from code with errors\n";
+    Files.writeString(root.resolve("refusal.txt").getPath(), line, StandardCharsets.UTF_8);
+    Path bin = writeExecutableScript("long_inferred_decl", "cat refusal.txt >&2\nexit 3");
+    var runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    var result = runner.run(telemetryRequest(root, bin, ImmutableList.of()));
+    assertEquals(
+        prefix + "x".repeat(200 - prefix.length()) + "...",
+        legacyField(result.formatExtras(), "refusal=([^;]*)"));
+    JsonNode typed = telemetry(result);
+    assertEquals("02_inferred_decl", typed.path("refusal_code").asText());
+    assertTrue(typed.path("diagnostic_truncated").booleanValue());
+    assertTrue(typed.path("diagnostic_summary").asText().startsWith("error: " + prefix));
+    assertFalse(typed.path("diagnostic_summary").asText().contains("whose type"));
+  }
+
+  private static RokokoKosabiShadowRunner.ShadowRequest telemetryRequest(
+      AbsPath root, Path fakeBin, ImmutableList<String> extraArgs) {
+    return new RokokoKosabiShadowRunner.ShadowRequest(
+        AbsPath.of(fakeBin),
+        root,
+        Paths.get("abi_out"),
+        ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("src/Foo.kt")).build(),
+        ImmutableList.of(),
+        extraArgs,
+        new LanguageVersion("2.5"),
+        ImmutableList.of(),
+        false,
+        false,
+        Optional.empty(),
+        RelPath.get("reports"),
+        "2.5.0");
   }
 
   private static String quotePy(String s) {

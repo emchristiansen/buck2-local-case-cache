@@ -20,6 +20,16 @@ pub struct REClientError {
     pub message: String,
     pub code: TCode,
     pub group: TCodeReasonGroup,
+    pub re_error_info: Option<ReErrorInfo>,
+}
+
+/// Projection of google.rpc.ErrorInfo. Metadata is deliberately omitted.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ReErrorInfo {
+    #[prost(string, tag = "1")]
+    pub reason: String,
+    #[prost(string, tag = "2")]
+    pub domain: String,
 }
 
 #[derive(Debug, Clone, Dupe, Default)]

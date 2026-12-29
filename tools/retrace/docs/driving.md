@@ -88,17 +88,16 @@ window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
   @5 button “Build timeline”
   @6 button “Help”
   @7 label “object”
-  @8 label “binary”
-  @9 label “other”
-  @10 label “graph: 12 edges | CP 5.8 s”
-  @11 button “Beta”
-  @12 button “Report a problem”
-  @13 button “Timeline overview”
+  @8 label “other”
+  @9 label “graph: 12 edges | CP 5.8 s”
+  @10 button “Beta”
+  @11 button “Report a problem”
+  @12 button “Timeline overview”
+  @13 part
   @14 part
   @15 part
-  @16 part
-  @17 button “Stop it”
-  @18 label “A program that you run on this machine can drive this window.”
+  @16 button “Stop it”
+  @17 label “A program that you run on this machine can drive this window.”
 ```
 
 The first line is the window: its title, and its width and height in points.
@@ -127,8 +126,8 @@ $ retrace ctl wait
 the window is at rest
 $ retrace ctl look --in="Critical Path" --find=steps
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @19 label “9 steps · 5.8 s dependency-model duration”
-  @20 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
+  @18 label “9 steps · 5.8 s dependency-model duration”
+  @19 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
 ```
 
 The timeline is drawn as a picture, so its bars are not among the parts.
@@ -158,7 +157,7 @@ the parts with their references:
 
 ```
 $ retrace ctl click "critical path"
-not done: 2 parts say “critical path”: @4 button “Critical path”, @21 window “Critical Path”. Name one by its reference, or tell them apart with --in=TITLE, --role=KIND or --nth=N
+not done: 2 parts say “critical path”: @4 button “Critical path”, @20 window “Critical Path”. Name one by its reference, or tell them apart with --in=TITLE, --role=KIND or --nth=N
 ```
 
 Tell such parts apart with `--in=TITLE` for the popup the part is in,
@@ -215,7 +214,7 @@ parts together.
 ```
 $ retrace ctl look --find=simulate
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @22 button “Simulate: admission waits removed”
+  @21 button “Simulate: admission waits removed”
 ```
 
 What `look` prints has no places in it. `retrace ctl --json look` has: its
@@ -305,9 +304,9 @@ the name of the file and the picture's width and height, and not the picture.
 The picture comes in the window's answer, as a PNG in one line of text. How
 long that line is goes by the window's size in points, whatever the screen,
 and by what the window shows. For a window of 1500 by 950 points it has been
-between 0.2 and 1.2 MB. At the very most it is about four and a half bytes
-for each point of the window: 6.4 MB for that window, and 37 MB for one of
-3840 by 2160 points. Nothing cuts it short, and the window and `retrace ctl`
+between 0.1 and 0.6 MB. At the very most it is about four bytes for each
+point of the window: 5.7 MB for that window, and 33 MB for one of 3840 by
+2160 points. Nothing cuts it short, and the window and `retrace ctl`
 each hold all of it in memory, a few times over, while it is handed over.
 
 `look` and `state` say more exactly what the window shows, and cost less to
@@ -375,7 +374,7 @@ $ retrace ctl hover "Build timeline"
 pointed the mouse at button “Build timeline”
 $ retrace ctl look --find="recorded clock"
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @23 label “Startup, analysis, actions and installation on one recorded clock”
+  @22 label “Startup, analysis, actions and installation on one recorded clock”
 ```
 
 ### type
@@ -400,7 +399,7 @@ $ retrace ctl type link
 typed “link” into text box “substring, or a digest prefix”
 $ retrace ctl look --find=matches
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @24 label “5 matches — Enter jumps to the first, N / Shift+N cycle”
+  @23 label “5 matches — Enter jumps to the first, N / Shift+N cycle”
 ```
 
 ### key
@@ -455,7 +454,7 @@ set slider “Step” to 3
 $ retrace ctl look --in="Critical Path" --find=step
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
 ...
-  @27 slider “Step” holds “3”
+  @26 slider “Step” holds “3”
 ...
 $ retrace ctl set --role=slider Step 40
 not done: slider “Step” takes 1 to 9: 40 is outside that
@@ -466,9 +465,11 @@ not done: slider “Step” takes 1 to 9: 40 is outside that
 `retrace ctl select NAME`
 
 Selects an action by its name, or by a part of its name that no other action
-has, and brings its bar into view. The window opens the action's details, as
-it does for a click on the bar. `shift+escape` closes them again, and the
-action stays selected.
+has, and brings its bar into view. A test of a `buck2 test` command, and a step
+of the command itself, is selected by its name as an action is. The window
+opens the action's details, as it does
+for a click on the bar. `shift+escape` closes them again, and the action stays
+selected.
 
 ```
 $ retrace ctl select "symlink tree"
@@ -480,8 +481,12 @@ one whatever its case. If actions of different names have the text, none is
 selected: `3 actions have “link” in their names, among them`, then up to five
 of the names. If several actions have the very same name, the one that took
 longest is selected, and the answer ends `: the longest of the 4 actions of
-that name`. If none has it: `no action has “link” in its name`. In a window
-with no build: `no command is open: open one first`.
+that name`. If none has it: `no action has “link” in its name`. For a command
+that ran tests, these answers say `actions and tests` and `action or test`: `no
+action or test has “link” in its name`. For one with steps of its own on the
+timeline they say `actions and steps` and `action or step`, and with both
+`actions, tests and steps` and `action, test or step`. In a window with no
+build: `no command is open: open one first`.
 
 ### show
 
@@ -530,8 +535,8 @@ $ retrace ctl point @selection "The last action of the build."
 left a note at the selected action
 $ retrace ctl look --find="Note:"
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @30 button “Note: Startup, analysis and actions on one clock.”
-  @31 button “Note: The last action of the build.”
+  @29 button “Note: Startup, analysis and actions on one clock.”
+  @30 button “Note: The last action of the build.”
 $ retrace ctl unpoint
 took 2 notes away
 ```
@@ -560,7 +565,8 @@ $ retrace ctl wait --for="dependency-model" --seconds=10
 
 `retrace ctl open WHAT`
 
-Opens a build in the window: the path of an event log or of a trace, or a
+Opens a build in the window: the path of an event log or of a conversion
+(`<Command ID>.retrace`), or a
 Command ID whose log is on this machine. It answers once the build is on
 screen, with what `state` answers: the worked example below has one. Opening
 an event log converts it, and retrace keeps the conversion in its local cache,
@@ -576,6 +582,8 @@ that is not done:
 
 - `names nothing to open`: it is neither a Command ID, nor a path that ends
   as the name of an event log does, nor the path of a file that is there.
+- `is not an event log, a Command ID or a .retrace file`: the file is there,
+  and is none that retrace opens. A trace JSON is such a file.
 - `is being opened: wait for it, then ask again`: the window is opening
   another build.
 - `the command is still being opened`: it has taken more than 120 seconds.
@@ -686,8 +694,8 @@ $ retrace ctl click "Critical path"
 pressed button “Critical path”
 $ retrace ctl look --in="Critical Path" --find=steps
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @19 label “9 steps · 5.8 s dependency-model duration”
-  @20 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
+  @18 label “9 steps · 5.8 s dependency-model duration”
+  @19 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
 ```
 
 Select the step that took longest. The window opens its details over the
@@ -843,6 +851,6 @@ The window could not do it now:
 A reference that has gone stale fails like this:
 
 ```
-$ retrace ctl click @22
-not done: @22 was button “Simulate: admission waits removed”, and is no longer there: look again
+$ retrace ctl click @21
+not done: @21 was button “Simulate: admission waits removed”, and is no longer there: look again
 ```

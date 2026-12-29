@@ -54,7 +54,6 @@ KotlinToolchainInfo = provider(
         "kotlincd_jvm_args": provider_field(typing.Any, default = None),
         "kotlincd_jvm_args_target": provider_field(typing.Any, default = None),
         "kotlincd_main_class": provider_field(typing.Any, default = None),
-        "kotlincd_remote_worker": provider_field(typing.Any, default = None),
         # Temporary A/B experiment: targets in the `kotlincd_small_action_ab_target_percent` arm get
         # `kotlincd_small_action_jvm_args` on compiles of at most `kotlincd_small_action_ab_max_srcs` sources, or on
         # every compile when that is `None`.
@@ -94,6 +93,16 @@ KotlinToolchainInfo = provider(
         "rokoko_kosabi_target_percent": provider_field(int, default = 0),
         "rokoko_kosabi_target_prefixes": provider_field(list[str], default = []),
         "rokoko_kosabi_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier1_serve_percent": provider_field(int, default = 0),
+        "rokoko_kosabi_tier1_serve_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier1_serve_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier2_serve_percent": provider_field(int, default = 0),
+        "rokoko_kosabi_tier2_serve_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier2_serve_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_timeout_ms": provider_field(int, default = 0),
+        # Populated together only when the split Tier 2 action is explicitly enabled.
+        "rokoko_split_ksp2_abi_runner": provider_field(typing.Any, default = None),
+        "rokoko_stubgen_cli": provider_field(typing.Any, default = None),
         "rokoko_stubgen_so": provider_field(typing.Any, default = None),
         # Optional sampled library KSP options (`processor -> (per_mille, options)`): given only to
         # targets whose deterministic label hash falls in `[0, per_mille)` mod 1000. Kept separate
@@ -108,6 +117,12 @@ KotlinToolchainInfo = provider(
         "track_files_which_skipped_compilation": provider_field(bool, default = False),
         "typechecker_cli": provider_field(typing.Any, default = None),
         "typechecker_enabled": provider_field(bool, default = False),
+        # The standalone Ksp2Runner (`DefaultInfo` jar), the `JvmLauncherRuntimeInfo` that starts it and an optional
+        # `JvmAotCacheInfo` for the `[typecheck]` subtarget's own full-mode KSP2 action. Without a runner or a launcher
+        # runtime, `[typecheck]` reads KSP output from the library compile instead.
+        "typechecker_ksp2_aot_cache": provider_field(typing.Any, default = None),
+        "typechecker_ksp2_launcher_runtime": provider_field(typing.Any, default = None),
+        "typechecker_ksp2_runner": provider_field(typing.Any, default = None),
         "typechecker_wrapper": provider_field(typing.Any, default = None),
     },
 )

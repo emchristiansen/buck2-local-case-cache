@@ -42,6 +42,7 @@ import org.jetbrains.kotlin.fir.declarations.FirField
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
@@ -55,11 +56,13 @@ import org.jetbrains.kotlin.fir.declarations.utils.isExpect
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.declarations.utils.isInlineOrValue
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
+import org.jetbrains.kotlin.fir.declarations.utils.visibility
 import org.jetbrains.kotlin.fir.declarations.valueClassRepresentation
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirContextArgumentListOwner
+import org.jetbrains.kotlin.fir.expressions.FirDelegatedConstructorCall
 import org.jetbrains.kotlin.fir.expressions.FirEqualityOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirErrorExpression
 import org.jetbrains.kotlin.fir.expressions.FirExpression
@@ -364,6 +367,11 @@ class InlineBodyKeepability(
     // for a kept body that names it. A multiplatform compilation converts a kept body after
     // actualization, so the body still names the `expect` class. Null: no body names one.
     private val isExpectClassActualized: ((ClassId) -> Boolean)? = null,
+    // Optional check for library typealiases so callers that index top-level typealiases
+    // separately from top-level functions and properties avoid name collisions between them.
+    private val isLibraryTypeAliasAllowed: (fqName: String) -> Boolean = {
+      isLibraryDeclarationAllowed(it, true)
+    },
 ) {
   /** The [optInArgumentMarkers] that each function's signature or body carries. */
   val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
@@ -2370,12 +2378,16 @@ class InlineBodyKeepability(
       val private = (symbol.fir as? FirMemberDeclaration)?.effectiveVisibility?.privateApi != false
       return isOwn(symbol, symbol.origin) && !(lowerableOnly && private)
     }
-    // A typealias has no class file: the reduced classpath provides it through a file facade, like
-    // a top-level member.
-    return isLibraryDeclarationAllowed(
-        classId.asSingleFqName().asString(),
-        symbol is FirTypeAliasSymbol,
-    )
+    // A top-level typealias has no class file: the reduced classpath provides it through a file
+    // facade, like a top-level member. A nested typealias lives in its enclosing class's metadata,
+    // which availability jars strip for cache stability, so fall back to checking the enclosing
+    // classifier (assuming a reduced classpath jar containing `Outer` also provides its nested
+    // aliases).
+    return if (symbol is FirTypeAliasSymbol && !classId.isNestedClass) {
+      isLibraryTypeAliasAllowed(classId.asSingleFqName().asString())
+    } else {
+      isLibraryDeclarationAllowed(classId.asSingleFqName().asString(), false)
+    }
   }
 
   /**
@@ -2411,16 +2423,67 @@ class InlineBodyKeepability(
 
   private fun isAllowedAlias(abbreviation: ConeKotlinType): Boolean {
     val classId = (abbreviation as ConeClassLikeType).lookupTag.classId
-    // The written alias resolved with the type, so the lookup finds it.
-    val symbol =
-        checkNotNull(session.symbolProvider.getClassLikeSymbolByClassId(classId)) { "$classId" }
+    val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
     if (symbol.origin.fromSource || isOwnDeclaration(symbol, session)) {
       return isOwn(symbol, symbol.origin)
     }
-    return isLibraryDeclarationAllowed(
-        classId.asSingleFqName().asString(),
-        symbol is FirTypeAliasSymbol,
-    )
+    return if (symbol is FirTypeAliasSymbol && !classId.isNestedClass) {
+      isLibraryTypeAliasAllowed(classId.asSingleFqName().asString())
+    } else {
+      isLibraryDeclarationAllowed(classId.asSingleFqName().asString(), false)
+    }
+  }
+
+  private fun isAllowedWrittenSourceAliases(typeRef: FirTypeRef): Boolean =
+      typeRef !is FirResolvedTypeRef ||
+          typeRef.delegatedTypeRef == null ||
+          isAllowedSourceAliases(typeRef.coneType)
+
+  private fun isAllowedSourceAliases(
+      type: ConeKotlinType,
+      seenAliases: MutableSet<ClassId> = HashSet(),
+  ): Boolean =
+      when (type) {
+        is ConeClassLikeType -> {
+          val alias = type.attributes[AbbreviatedTypeAttribute::class]?.coneType
+          val aliasOk =
+              if (alias is ConeClassLikeType) {
+                val classId = alias.lookupTag.classId
+                !seenAliases.add(classId) ||
+                    (isAllowedAlias(alias) && isAllowedSourceAliasExpansion(classId, seenAliases))
+              } else {
+                true
+              }
+          aliasOk &&
+              (alias ?: type).typeArguments.all {
+                (it as? ConeKotlinTypeProjection)?.type?.let { arg ->
+                  isAllowedSourceAliases(arg, seenAliases)
+                } != false
+              }
+        }
+        is ConeFlexibleType ->
+            isAllowedSourceAliases(type.lowerBound, seenAliases) &&
+                isAllowedSourceAliases(type.upperBound, seenAliases)
+        is ConeDefinitelyNotNullType -> isAllowedSourceAliases(type.original, seenAliases)
+        is ConeIntersectionType ->
+            type.intersectedTypes.all { isAllowedSourceAliases(it, seenAliases) }
+        else -> true
+      }
+
+  private fun isAllowedSourceAliasExpansion(
+      classId: ClassId,
+      seenAliases: MutableSet<ClassId>,
+  ): Boolean {
+    val symbol =
+        session.symbolProvider.getClassLikeSymbolByClassId(classId) as? FirTypeAliasSymbol
+            ?: return true
+    // Compiled aliases (including unchanged own-module aliases loaded from incremental outputs)
+    // carry their fully expanded type in metadata and may reference absent intermediate jars in
+    // their stored abbreviation; only aliases compiled from source in this round have their written
+    // RHS walked (non-incremental and CI builds check every own alias from source).
+    if (!symbol.origin.fromSource) return true
+    val expanded = symbol.resolvedExpandedTypeRef.coneTypeOrNull ?: return false
+    return isAllowedSourceAliases(expanded, seenAliases)
   }
 
   private fun isAllowedType(
@@ -2455,6 +2518,10 @@ class InlineBodyKeepability(
     // First failing element, for diagnostics.
     var rejectDetail: String? = null
     private val whenMappingsReject by lazy { whenMappingsRejectReason(function) }
+    private val composeLoweringEligible by
+        lazy(LazyThreadSafetyMode.NONE) {
+          composableBodies && (isComposable(function) || hasComposableLambda(function))
+        }
     // Whether the visit is inside a value parameter: its default value converts without
     // `foldOwnConsts`.
     private var inValueParameter = 0
@@ -2526,6 +2593,11 @@ class InlineBodyKeepability(
       if (callableId.packageName == SYNTHETIC_PACKAGE) return true
       // A member of an anonymous object of this body; its own contents are visited in place.
       if (callable.isMemberOfLocalClass()) return true
+      // A SAM constructor is synthetic: it resolves wherever its interface hierarchy, signature
+      // types, and any source-owned alias it is called through resolve.
+      if (callable.origin == FirDeclarationOrigin.SamConstructor) {
+        return isAllowedSamConstructor(callable)
+      }
       if (callable.origin.fromSource || isOwnDeclaration(callable, session)) {
         return isOwn(callable, callable.origin)
       }
@@ -2533,6 +2605,140 @@ class InlineBodyKeepability(
           callableId.classId
               ?: return isLibraryDeclarationAllowed(callableId.asSingleFqName().asString(), true)
       return isAllowedClass(classId)
+    }
+
+    private fun isAllowedSamConstructor(callable: FirCallableSymbol<*>): Boolean {
+      val samFunction = callable.fir as? FirFunction ?: return false
+      val returnType = samFunction.returnTypeRef.coneTypeOrNull ?: return false
+      val samClassId = returnType.classId ?: return false
+      if (!areSamSupertypesAllowed(samClassId)) return false
+      if (!isAllowedType(returnType) || !isAllowedSourceAliases(returnType)) return false
+      if (
+          !samFunction.valueParameters.all { param ->
+            param.returnTypeRef.coneTypeOrNull?.let(::isAllowedType) == true
+          }
+      ) {
+        return false
+      }
+      if (
+          !samFunction.contextParameters.all { param ->
+            param.returnTypeRef.coneTypeOrNull?.let(::isAllowedType) == true
+          }
+      ) {
+        return false
+      }
+      return samFunction.typeParameters.all { tp ->
+        tp.symbol.resolvedBounds.all { bound -> isAllowedType(bound.coneType) }
+      }
+    }
+
+    private fun areSamSupertypesAllowed(samClassId: ClassId): Boolean {
+      val seen = HashSet<ClassId>()
+      val pending = ArrayDeque(listOf(samClassId))
+      while (pending.isNotEmpty()) {
+        val next = pending.removeLast()
+        if (!seen.add(next)) continue
+        if (!isAllowedClass(next)) return false
+        val symbol =
+            session.symbolProvider.getClassLikeSymbolByClassId(next) as? FirRegularClassSymbol
+                ?: return false
+        // Only Kotlin classes compiled from source in this round have written typealias spellings
+        // that source-only ABI compilation must resolve; unchanged incremental outputs carry
+        // metadata only (checked from source on full/CI builds), and Java sources cannot write
+        // Kotlin typealiases (and hold unresolved `FirJavaTypeRef`s on their method declarations).
+        val isKotlinSource = symbol.origin.fromSource && symbol.origin !is FirDeclarationOrigin.Java
+        if (isKotlinSource && !areSourceSamSignatureAliasesAllowed(symbol)) return false
+        for (ref in symbol.resolvedSuperTypeRefs) {
+          val superType = ref.coneTypeOrNull ?: return false
+          // Java raw generic superinterfaces surface as `ConeRawType` (`ConeFlexibleType`).
+          val rawSuperType = (superType as? ConeFlexibleType)?.lowerBound ?: superType
+          if (rawSuperType !is ConeClassLikeType || rawSuperType is ConeErrorType) return false
+          if (!isAllowedType(superType)) return false
+          if (isKotlinSource && !isAllowedSourceAliases(superType)) return false
+          pending += rawSuperType.lookupTag.classId
+        }
+      }
+      return true
+    }
+
+    @OptIn(DirectDeclarationsAccess::class)
+    private fun areSourceSamSignatureAliasesAllowed(symbol: FirRegularClassSymbol): Boolean {
+      val firClass = symbol.fir
+      if (
+          !firClass.typeParameters.all { tp ->
+            tp.symbol.resolvedBounds.all(::isAllowedWrittenSourceAliases)
+          }
+      ) {
+        return false
+      }
+      // Check written typealiases (`delegatedTypeRef != null`) on every non-private member (both
+      // abstract SAM methods and inherited default methods/properties, which can become
+      // `DefaultImpls` forwarders). Expanded types for the SAM constructor and supertypes are
+      // checked in `isAllowedSamConstructor` / `areSamSupertypesAllowed`; checking only written
+      // aliases here avoids falsely rejecting a default member whose signature names a plain
+      // off-classpath class (which Kosabi stubs under the same binary name) or an inferred library
+      // abbreviation the module never wrote.
+      for (declaration in firClass.declarations) {
+        when (declaration) {
+          is FirNamedFunction -> {
+            if (declaration.visibility == Visibilities.Private) continue
+            if (!isAllowedWrittenSourceAliases(declaration.returnTypeRef)) return false
+            if (
+                !declaration.valueParameters.all {
+                  isAllowedWrittenSourceAliases(it.returnTypeRef)
+                }
+            ) {
+              return false
+            }
+            if (
+                !declaration.contextParameters.all {
+                  isAllowedWrittenSourceAliases(it.returnTypeRef)
+                }
+            ) {
+              return false
+            }
+            if (
+                declaration.receiverParameter?.typeRef?.let(::isAllowedWrittenSourceAliases) ==
+                    false
+            ) {
+              return false
+            }
+            if (
+                !declaration.typeParameters.all { tp ->
+                  tp.symbol.resolvedBounds.all(::isAllowedWrittenSourceAliases)
+                }
+            ) {
+              return false
+            }
+          }
+          is FirProperty -> {
+            if (declaration.visibility == Visibilities.Private) continue
+            if (!isAllowedWrittenSourceAliases(declaration.returnTypeRef)) return false
+            if (
+                !declaration.contextParameters.all {
+                  isAllowedWrittenSourceAliases(it.returnTypeRef)
+                }
+            ) {
+              return false
+            }
+            if (
+                declaration.receiverParameter?.typeRef?.let(::isAllowedWrittenSourceAliases) ==
+                    false
+            ) {
+              return false
+            }
+            if (
+                !declaration.typeParameters.all { tp ->
+                  tp.symbol.resolvedBounds.all(::isAllowedWrittenSourceAliases)
+                }
+            ) {
+              return false
+            }
+          }
+          else -> Unit
+        }
+      }
+      return true
     }
 
     private fun isLowerable(element: FirElement): Boolean =
@@ -2577,6 +2783,7 @@ class InlineBodyKeepability(
                   true ||
                   isOptInMarker(element) ||
                   isOptInArgumentMarker(element) ||
+                  isTypedefAnnotation(element) ||
                   (composableBodies &&
                       annotationFqn(element) == COMPOSABLE &&
                       (isComposable(function) || hasComposableLambda(function))) ||
@@ -2589,7 +2796,10 @@ class InlineBodyKeepability(
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
                 it !is FirCallableSymbol<*> ||
-                    isLowerableCallee(it.unwrapFakeOverrides()) ||
+                    isLowerableCallee(
+                        it.unwrapFakeOverrides(),
+                        superConstructorCall = element is FirDelegatedConstructorCall,
+                    ) ||
                     isReifiedEnumEntries(element, it)
               }
           else -> true
@@ -2652,6 +2862,27 @@ class InlineBodyKeepability(
       if (classId.asSingleFqName().asString() in pluginTriggerAnnotations) return false
       val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
       return REQUIRES_OPT_IN in symbol.resolvedAnnotationClassIds
+    }
+
+    // An Android Lint typedef annotation (`@IntDef`, `@LongDef`, `@StringDef`) only validates
+    // constant arguments in Android Lint; no compiler plugin rewrites the code it annotates.
+    // A stub of a dependency's typedef carries no meta-annotation, so it stays rejected.
+    // Plugin triggers, banned compiler-plugin packages, and annotations carrying compiler-plugin
+    // or compile-time-reader meta-annotations stay rejected.
+    private fun isTypedefAnnotation(element: FirAnnotation): Boolean {
+      val classId = element.annotationTypeRef.coneTypeOrNull?.classId ?: return false
+      val fqName = classId.asSingleFqName().asString()
+      if (
+          fqName in pluginTriggerAnnotations ||
+              isComposeAnnotation(element) ||
+              TYPEDEF_BANNED_ANNOTATION_PACKAGES.any { fqName == it || fqName.startsWith("$it.") }
+      ) {
+        return false
+      }
+      val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
+      val metaAnnotations = symbol.resolvedAnnotationClassIds
+      if (metaAnnotations.any { it in TYPEDEF_BANNED_META_ANNOTATIONS }) return false
+      return metaAnnotations.any { it in ANDROID_TYPEDEF_META_ANNOTATIONS }
     }
 
     // A marker's stub carries no `@RequiresOptIn`; the compilation's `-opt-in` naming it says the
@@ -2766,6 +2997,7 @@ class InlineBodyKeepability(
     private fun isLowerableCallee(
         callable: FirCallableSymbol<*>,
         throughAccessorAllowed: Boolean = true,
+        superConstructorCall: Boolean = false,
     ): Boolean {
       val callableId = callable.callableId ?: return true
       // Members of an anonymous object of this body are emitted with the object's class.
@@ -2776,6 +3008,14 @@ class InlineBodyKeepability(
         return true
       }
       if (!callable.origin.fromSource) {
+        if (
+            callable.origin == FirDeclarationOrigin.SamConstructor && hasComposeSignature(callable)
+        ) {
+          // Non-@Composable functions leave parameter defaults on `$default` rather than inside the
+          // grafted lowered body (`ComposableInlineBodies.graft`), so a composable SAM constructor
+          // in a default value is only lowered when the enclosing function itself is `@Composable`.
+          return composeLoweringEligible && (inValueParameter == 0 || isComposable(function))
+        }
         if (isJvmRenamedBuiltinInCommon(callable)) return false
         // `entries` of a library enum reads an `$EntriesMappings` class generated next to the
         // caller. A property of that name in a class that resolves and is not an enum class
@@ -2795,10 +3035,14 @@ class InlineBodyKeepability(
       // body to match. A private inline function is not called but inlined, from the body that
       // the ABI restores for it (see [privateInlineCalleesOf]). A member of a private class that is
       // not declared private needs no accessor, and the ABI drops it: it stays rejected.
+      // A subclass's delegated `super(...)` constructor call (including in an anonymous object)
+      // invokes the superclass's protected constructor directly with `INVOKESPECIAL`, never
+      // through an `access$` accessor.
       val throughAccessor =
           status != null &&
               (status.visibility == Visibilities.Private ||
                   (status.visibility == Visibilities.Protected &&
+                      !(superConstructorCall && callable is FirConstructorSymbol) &&
                       (function.status as? FirResolvedDeclarationStatus)?.visibility !=
                           Visibilities.Protected))
       // A healthy `const val` read folds to its literal in the full compile and in the restored
@@ -2866,6 +3110,21 @@ class InlineBodyKeepability(
   companion object {
     val SYNTHETIC_PACKAGE = FqName("_synthetic")
     private val REQUIRES_OPT_IN = ClassId.topLevel(FqName("kotlin.RequiresOptIn"))
+    private val ANDROID_TYPEDEF_META_ANNOTATIONS = setOf(
+        ClassId.topLevel(FqName("androidx.annotation.IntDef")),
+        ClassId.topLevel(FqName("androidx.annotation.LongDef")),
+        ClassId.topLevel(FqName("androidx.annotation.StringDef")),
+    )
+    private val TYPEDEF_BANNED_ANNOTATION_PACKAGES = setOf(
+        "androidx.compose",
+        "kotlinx.serialization",
+        "kotlinx.parcelize",
+    )
+    private val TYPEDEF_BANNED_META_ANNOTATIONS = setOf(
+        ClassId.topLevel(FqName("androidx.compose.runtime.StableMarker")),
+        ClassId.topLevel(FqName("kotlinx.serialization.MetaSerializable")),
+        ClassId.topLevel(FqName("com.facebook.kosabi.CompileTimeRead")),
+    )
     val ENUM_ENTRIES_FUNCTION = FqName("kotlin.enums.enumEntries")
 
     // The built-in members that the JVM backend maps to differently named Java members, by name,
@@ -2967,6 +3226,8 @@ class InlineBodyKeepability(
     val KEEPABLE_ANNOTATIONS = setOf<String>(
         // Lint-only (`@Retention(CLASS)` in android.jar); no compiler plugin reads it.
         "android.annotation.SuppressLint",
+        // Lint-only `@IntDef` (`@Retention(SOURCE)`); no compiler plugin reads it.
+        "com.instagram.common.util.concurrent.IgRunnablePriority",
     )
 
     // Whether an annotation may ride along on a kept inline body: allowlisted by

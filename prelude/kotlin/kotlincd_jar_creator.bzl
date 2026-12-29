@@ -88,6 +88,7 @@ def create_jar_artifact_kotlincd(
     deps: list[Dependency],
     required_for_source_only_abi: bool,
     source_only_abi_deps: list[Dependency],
+    check_source_only_abi_classpath: bool,
     extra_arguments: cmd_args,
     additional_classpath_entries: JavaCompilingDepsTSet | None,
     bootclasspath_entries: list[Artifact],
@@ -136,6 +137,14 @@ def create_jar_artifact_kotlincd(
         custom_jdk_info = custom_jdk_info,
         optional_dirs = optional_dirs,
     )
+
+    # The composable applier parity rule compares the library compile with the target's own
+    # source-only ABI, and only kotlincd's library and source-only ABI actions carry that contract
+    # (the own-ABI option, shape defaults and an ABI dep file that records what applier inference
+    # reads): a target that checks the rule keeps kotlincd for both.
+    checks_composable_applier_parity = _checks_composable_applier_parity(extra_kotlinc_arguments)
+    if checks_composable_applier_parity:
+        rokoko_compiler_mode, rokoko_compiler_tier = None, None
     is_rokoko_native_or_fallback = rokoko_compiler_mode in (RokokoCompilerMode("native"), RokokoCompilerMode("fallback"))
 
     actual_abi_generation_mode = abi_generation_mode or AbiGenerationMode("class") if srcs else AbiGenerationMode("none")
@@ -203,20 +212,25 @@ def create_jar_artifact_kotlincd(
     # available during source-only-abi generation (only deps with
     # required_for_source_only_abi=True or in source_only_abi_deps).
     source_only_abi_applicability_classpath = cmd_args()
+    source_only_abi_applicability_classpath_origins = []
     so_abi_deps = None
     if actual_abi_generation_mode == AbiGenerationMode("source_only"):
-        so_abi_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+        so_abi_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps, check_classpath = check_source_only_abi_classpath)
         # Availability jars cost one extra action per source_only library; only
         # incrementally-compiled targets recover that cost, so the rest keep
         # the full source-only-ABI jars on the applicability classpath.
         if kotlin_toolchain.kosabi_availability_jars != None and should_kotlinc_run_incrementally:
             # The jars themselves are inputs that no dep file covers, so any change to them would rerun
             # this compile; the availability jars change only when what the checks read changes.
+            # The checks still match the compiler's binary class files against the jars themselves,
+            # so those go on the command too, in the same order, under the compile classpath's dep
+            # file tag: the checks read only their paths.
+            source_only_abi_applicability_classpath_origins = get_source_only_abi_jars(so_abi_deps, compiling_deps_tset, source_only_abi_deps)
             source_only_abi_applicability_classpath = _availability_jars(
                 actions,
                 actions_identifier,
                 kotlin_toolchain.kosabi_availability_jars,
-                get_source_only_abi_jars(so_abi_deps, compiling_deps_tset, source_only_abi_deps),
+                source_only_abi_applicability_classpath_origins,
             )
         else:
             source_only_abi_applicability_classpath = cmd_args(so_abi_deps.project_as_args("source_only_abi_jars"))
@@ -282,30 +296,55 @@ def create_jar_artifact_kotlincd(
     # this is required for the Kotlin compiler to be able to use jspecify annotations
     extra_kotlinc_arguments = ["-Xjspecify-annotations=strict"] + extra_kotlinc_arguments
 
-    kotlin_extra_params = _encode_kotlin_extra_params(
-        kotlin_toolchain = kotlin_toolchain,
-        kotlin_compiler_plugins = kotlin_compiler_plugins,
-        extra_kotlinc_arguments = extra_kotlinc_arguments,
-        bootclasspath_entries = bootclasspath_entries,
-        bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
-        friend_paths = [friend_path.library_output.abi for friend_path in map_idx(JavaLibraryInfo, friend_paths) if friend_path.library_output],
-        target_level = target_level,
-        should_use_jvm_abi_gen = should_use_jvm_abi_gen,
-        kosabi_applicability_cell_root = kosabi_applicability_cell_root,
-        should_kotlinc_run_incrementally = should_kotlinc_run_incrementally,
-        incremental_state_dir = incremental_state_dir,
-        language_version = language_version,
-        source_only_abi_applicability_classpath = source_only_abi_applicability_classpath,
-        library_ksp_options = _ksp_options(
-            kotlin_toolchain.library_ksp_options,
-            annotation_processor_properties,
-            qualified_name = base_qualified_name(label),
-            sampled_by_processor = kotlin_toolchain.sampled_library_ksp_options,
-        ),
-    )
+    def library_extra_params(library_kotlinc_arguments: list):
+        return _encode_kotlin_extra_params(
+            kotlin_toolchain = kotlin_toolchain,
+            kotlin_compiler_plugins = kotlin_compiler_plugins,
+            extra_kotlinc_arguments = library_kotlinc_arguments,
+            bootclasspath_entries = bootclasspath_entries,
+            bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
+            friend_paths = [friend_path.library_output.abi for friend_path in map_idx(JavaLibraryInfo, friend_paths) if friend_path.library_output],
+            target_level = target_level,
+            should_use_jvm_abi_gen = should_use_jvm_abi_gen,
+            kosabi_applicability_cell_root = kosabi_applicability_cell_root,
+            should_kotlinc_run_incrementally = should_kotlinc_run_incrementally,
+            incremental_state_dir = incremental_state_dir,
+            language_version = language_version,
+            source_only_abi_applicability_classpath = source_only_abi_applicability_classpath,
+            library_ksp_options = _ksp_options(
+                kotlin_toolchain.library_ksp_options,
+                annotation_processor_properties,
+                qualified_name = base_qualified_name(label),
+                sampled_by_processor = kotlin_toolchain.sampled_library_ksp_options,
+            ),
+            source_only_abi_applicability_classpath_origins = source_only_abi_applicability_classpath_origins,
+            classpath_jars_tag = library_classpath_jars_tag,
+        )
+
+    def prepare_library_jar():
+        return prepare_final_jar(
+            actions = actions,
+            actions_identifier = actions_identifier,
+            output_paths = output_paths,
+            output = None,
+            additional_compiled_srcs = None,
+            jar_builder = java_toolchain.jar_builder,
+            jar_postprocessor = jar_postprocessor,
+            jar_postprocessor_runner = java_toolchain.postprocessor_runner[RunInfo] if java_toolchain.postprocessor_runner else None,
+            zip_scrubber = java_toolchain.zip_scrubber,
+            uses_content_based_paths = True,
+            postprocessor_merged_into_compile_action = jar_postprocessor != None,
+        )
+
+    # The library compile, defined once its own source-only ABI is: with the composable applier
+    # parity rule on, it reads that jar and compares the appliers it writes with the ones there,
+    # and writes its report when it passes. A Rokoko compiler route, which a target that checks the
+    # rule never takes, defines it first.
+    library = {}
 
     rokoko_library_outputs = None
     if rokoko_compiler_mode != None:
+        kotlin_extra_params = library_extra_params(extra_kotlinc_arguments)
         encoded_kotlincd_for_rokoko = None
         if rokoko_compiler_mode in (RokokoCompilerMode("shadow"), RokokoCompilerMode("fallback")):
             library_command_builder = command_builder(
@@ -359,12 +398,35 @@ def create_jar_artifact_kotlincd(
             debug_port = debug_port,
             small_action_jvm_args = _kotlincd_small_action_jvm_args(base_qualified_name(label), srcs, kotlin_toolchain),
         )
-        proto = rokoko_library_outputs.proto
-        used_jars_json = rokoko_library_outputs.used_jars_json
         full_library_compiler_depth = rokoko_library_outputs.compiler_depth
-    else:
+        library["proto"] = rokoko_library_outputs.proto
+        library["used_jars_json"] = rokoko_library_outputs.used_jars_json
+        library["final_jar_output"] = prepare_library_jar()
+        library["applicability_report"] = None
+
+    def define_library(own_source_only_abi: Artifact | None) -> Artifact:
+        if "final_jar_output" in library:
+            return library["final_jar_output"].final_jar
+        library_kotlinc_arguments = extra_kotlinc_arguments
+        applicability_report = None
+        if own_source_only_abi != None and kosabi_applicability_cell_root != None and _checks_composable_applier_parity(extra_kotlinc_arguments):
+            parity_abi = (
+                _without_resources(actions, actions_identifier, java_toolchain.jar_builder, own_source_only_abi, resources_map)
+                if resources_map and should_kotlinc_run_incrementally
+                else own_source_only_abi
+            )
+            library_kotlinc_arguments = extra_kotlinc_arguments + ["-P", cmd_args(parity_abi, format = _OWN_SOURCE_ONLY_ABI_OPTION + "{}")]
+
+            # Only a compile that enforces the rule writes the report its validation reads: one that
+            # only logs the rule's findings passes with them.
+            if _composable_applier_parity_mode(extra_kotlinc_arguments) == "true":
+                applicability_report = declare_prefixed_output(actions, actions_identifier, "applicability_report.json", has_content_based_path = True)
+                library_kotlinc_arguments = library_kotlinc_arguments + [
+                    "-P",
+                    cmd_args(applicability_report.as_output(), format = _READY_REPORT_FILE_OPTION + "{}"),
+                ]
         library_command_builder = command_builder(
-            kotlin_extra_params = kotlin_extra_params,
+            kotlin_extra_params = library_extra_params(library_kotlinc_arguments),
             provide_classpath_snapshot = should_kotlinc_run_incrementally,
             incremental_metadata_ignored_inputs_tag = incremental_metadata_ignored_inputs_tag if should_kotlinc_run_incrementally else None,
         )
@@ -389,26 +451,19 @@ def create_jar_artifact_kotlincd(
             incremental_state_dir = incremental_state_dir,
             should_action_run_incrementally = should_kotlinc_run_incrementally,
         )
-
-    final_jar_output = prepare_final_jar(
-        actions = actions,
-        actions_identifier = actions_identifier,
-        output_paths = output_paths,
-        output = None,
-        additional_compiled_srcs = None,
-        jar_builder = java_toolchain.jar_builder,
-        jar_postprocessor = jar_postprocessor,
-        jar_postprocessor_runner = java_toolchain.postprocessor_runner[RunInfo] if java_toolchain.postprocessor_runner else None,
-        zip_scrubber = java_toolchain.zip_scrubber,
-        uses_content_based_paths = True,
-        postprocessor_merged_into_compile_action = jar_postprocessor != None,
-    )
+        final_jar_output = prepare_library_jar()
+        library["proto"] = proto
+        library["used_jars_json"] = used_jars_json
+        library["final_jar_output"] = final_jar_output
+        library["applicability_report"] = applicability_report
+        return final_jar_output.final_jar
 
     if not is_creating_subtarget:
         source_only_friend_abis = get_source_only_friend_path_abis(friend_paths, source_only_abi_deps)
         rokoko_kosabi_bin = (
             kotlin_toolchain.rokoko_kosabi_bin
-            if is_rokoko_kosabi_cohort_eligible(
+            if not checks_composable_applier_parity
+            and is_rokoko_kosabi_cohort_eligible(
                 label = label,
                 srcs = srcs,
                 annotation_processor_properties = annotation_processor_properties,
@@ -432,37 +487,68 @@ def create_jar_artifact_kotlincd(
             incremental_state_dir = None,
             language_version = language_version,
             source_only_abi_applicability_classpath = cmd_args(),
-            kosabi_jvm_abi_gen_options = kotlin_toolchain.kosabi_jvm_abi_gen_options + _kosabi_member_order_options(kotlin_toolchain, extra_kotlinc_arguments),
+            kosabi_jvm_abi_gen_options = kotlin_toolchain.kosabi_jvm_abi_gen_options
+            + _kosabi_member_order_options(kotlin_toolchain, extra_kotlinc_arguments)
+            + _compose_shape_default_options(kosabi_applicability_cell_root, extra_kotlinc_arguments),
             source_only_abi_ksp_options = _ksp_options(kotlin_toolchain.source_only_abi_ksp_options, annotation_processor_properties),
             rokoko_kosabi_bin = rokoko_kosabi_bin,
         )
 
+        fallback_abi_kotlin_extra_params_builder = (
+            partial(
+                _encode_kotlin_extra_params,
+                kotlin_toolchain = kotlin_toolchain,
+                kotlin_compiler_plugins = abi_affecting_plugins(kotlin_compiler_plugins),
+                extra_kotlinc_arguments = extra_kotlinc_arguments,
+                bootclasspath_entries = bootclasspath_entries,
+                bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
+                friend_paths = source_only_friend_abis,
+                target_level = target_level,
+                should_use_jvm_abi_gen = should_use_jvm_abi_gen,
+                kosabi_applicability_cell_root = None,
+                should_kotlinc_run_incrementally = False,
+                incremental_state_dir = None,
+                language_version = language_version,
+                source_only_abi_applicability_classpath = cmd_args(),
+                kosabi_jvm_abi_gen_options = kotlin_toolchain.kosabi_jvm_abi_gen_options
+                + _kosabi_member_order_options(kotlin_toolchain, extra_kotlinc_arguments),
+                source_only_abi_ksp_options = _ksp_options(kotlin_toolchain.source_only_abi_ksp_options, annotation_processor_properties),
+                rokoko_kosabi_bin = None,
+            )
+            if rokoko_kosabi_bin != None
+            else abi_kotlin_extra_params_builder
+        )
+
         additional_compiler_depth = max_compiler_depth([friend_abi_compiler_depths[abi] for abi in source_only_friend_abis])
-        kosabi_outputs = try_create_rokoko_kosabi_abi_jar(
-            ctx = ctx,
-            actions = actions,
-            actions_identifier = actions_identifier,
-            label = label,
-            actual_abi_generation_mode = actual_abi_generation_mode,
-            java_toolchain = java_toolchain,
-            kotlin_toolchain = kotlin_toolchain,
-            srcs = srcs,
-            remove_classes = remove_classes,
-            resources_map = resources_map,
-            annotation_processor_properties = annotation_processor_properties,
-            plugin_params = plugin_params,
-            manifest_file = manifest_file,
-            target_level = target_level,
-            bootclasspath_entries = bootclasspath_entries,
-            source_only_friend_abis = source_only_friend_abis,
-            kotlin_compiler_plugins = kotlin_compiler_plugins,
-            extra_kotlinc_arguments = extra_kotlinc_arguments,
-            language_version = language_version,
-            so_abi_deps = so_abi_deps,
-            additional_compiler_depth = additional_compiler_depth,
-            command_builder = command_builder,
-            abi_kotlin_extra_params_builder = abi_kotlin_extra_params_builder,
-            debug_port = debug_port,
+        kosabi_outputs = (
+            None
+            if checks_composable_applier_parity
+            else try_create_rokoko_kosabi_abi_jar(
+                ctx = ctx,
+                actions = actions,
+                actions_identifier = actions_identifier,
+                label = label,
+                actual_abi_generation_mode = actual_abi_generation_mode,
+                java_toolchain = java_toolchain,
+                kotlin_toolchain = kotlin_toolchain,
+                srcs = srcs,
+                remove_classes = remove_classes,
+                resources_map = resources_map,
+                annotation_processor_properties = annotation_processor_properties,
+                plugin_params = plugin_params,
+                manifest_file = manifest_file,
+                target_level = target_level,
+                bootclasspath_entries = bootclasspath_entries,
+                source_only_friend_abis = source_only_friend_abis,
+                kotlin_compiler_plugins = kotlin_compiler_plugins,
+                extra_kotlinc_arguments = extra_kotlinc_arguments,
+                language_version = language_version,
+                so_abi_deps = so_abi_deps,
+                additional_compiler_depth = additional_compiler_depth,
+                command_builder = command_builder,
+                abi_kotlin_extra_params_builder = fallback_abi_kotlin_extra_params_builder,
+                debug_port = debug_port,
+            )
         )
 
         # kotlincd does not support source abi
@@ -474,9 +560,10 @@ def create_jar_artifact_kotlincd(
             additional_compiled_srcs = None,
             is_building_android_binary = is_building_android_binary,
             class_abi_generator = java_toolchain.class_abi_generator,
-            final_jar = final_jar_output.final_jar,
+            final_jar = define_library,
             compiling_deps_tset = compiling_deps_tset,
             source_only_abi_deps = source_only_abi_deps,
+            check_source_only_abi_classpath = check_source_only_abi_classpath,
             class_abi_jar = class_abi_jar,
             class_abi_output_dir = class_abi_output_dir,
             track_class_usage = kotlin_toolchain.track_class_usage_plugin != None,
@@ -493,19 +580,21 @@ def create_jar_artifact_kotlincd(
         abi_jar_snapshot = generate_java_classpath_snapshot(
             actions, java_toolchain.cp_snapshot_generator, ClasspathSnapshotGranularity("CLASS_MEMBER_LEVEL"), classpath_abi, actions_identifier
         )
-        tracking_outputs = {}
+        sub_target_outputs = {}
         if files_which_skipped_compilation:
-            tracking_outputs["files_which_skipped_compilation"] = files_which_skipped_compilation
+            sub_target_outputs["files_which_skipped_compilation"] = files_which_skipped_compilation
         if jvm_abi_files_which_skipped_compilation:
-            tracking_outputs["jvm_abi_files_which_skipped_compilation"] = jvm_abi_files_which_skipped_compilation
+            sub_target_outputs["jvm_abi_files_which_skipped_compilation"] = jvm_abi_files_which_skipped_compilation
         if rokoko_library_outputs != None:
-            tracking_outputs["kotlin_compile_spec_json"] = rokoko_library_outputs.spec_json
+            sub_target_outputs["kotlin_compile_spec_json"] = rokoko_library_outputs.spec_json
             if rokoko_library_outputs.shadow_report != None:
-                tracking_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
+                sub_target_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
+        if library["applicability_report"]:
+            sub_target_outputs[APPLICABILITY_REPORT_SUB_TARGET] = library["applicability_report"]
         return (
             make_compile_outputs(
-                full_library = final_jar_output.final_jar,
-                preprocessed_library = final_jar_output.preprocessed_jar,
+                full_library = library["final_jar_output"].final_jar,
+                preprocessed_library = library["final_jar_output"].preprocessed_jar,
                 compiler_deps = compiling_deps_tset,
                 class_abi = class_abi,
                 source_only_abi = source_only_abi,
@@ -517,32 +606,100 @@ def create_jar_artifact_kotlincd(
                 annotation_processor_output = output_paths.annotations,
                 incremental_state_dir = incremental_state_dir,
                 abi_jar_snapshot = abi_jar_snapshot,
-                used_jars_json = used_jars_json,
+                used_jars_json = library["used_jars_json"],
                 compiler_class_to_source_map = output_paths.compiler_class_to_source_map,
                 class_names = output_paths.class_names,
             ),
-            proto,
-            tracking_outputs,
+            library["proto"],
+            sub_target_outputs,
         )
     else:
+        define_library(None)
         full_jar_snapshot = generate_java_classpath_snapshot(
-            actions, java_toolchain.cp_snapshot_generator, ClasspathSnapshotGranularity("CLASS_MEMBER_LEVEL"), final_jar_output.final_jar, actions_identifier
+            actions,
+            java_toolchain.cp_snapshot_generator,
+            ClasspathSnapshotGranularity("CLASS_MEMBER_LEVEL"),
+            library["final_jar_output"].final_jar,
+            actions_identifier,
         )
         return (
             make_compile_outputs(
-                full_library = final_jar_output.final_jar,
-                preprocessed_library = final_jar_output.preprocessed_jar,
+                full_library = library["final_jar_output"].final_jar,
+                preprocessed_library = library["final_jar_output"].preprocessed_jar,
                 compiler_deps = compiling_deps_tset,
                 required_for_source_only_abi = required_for_source_only_abi,
                 annotation_processor_output = output_paths.annotations,
                 abi_jar_snapshot = full_jar_snapshot,
                 full_library_compiler_depth = full_library_compiler_depth,
                 abi_compiler_depth = full_library_compiler_depth,
-                used_jars_json = used_jars_json,
+                used_jars_json = library["used_jars_json"],
             ),
-            proto,
+            library["proto"],
             {},
         )
+
+_APPLICABILITY_PLUGIN_OPTION_PREFIX = "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:"
+_COMPOSABLE_APPLIER_PARITY_OPTION = _APPLICABILITY_PLUGIN_OPTION_PREFIX + "check-composable-applier-parity="
+# `true` enforces the rule; `log` runs it with its findings logged. Both read the own source-only ABI.
+_COMPOSABLE_APPLIER_PARITY_MODES = ("true", "log")
+_OWN_SOURCE_ONLY_ABI_OPTION = _APPLICABILITY_PLUGIN_OPTION_PREFIX + "own-source-only-abi="
+_READY_REPORT_FILE_OPTION = _APPLICABILITY_PLUGIN_OPTION_PREFIX + "ready-report-file="
+
+# The sub-target holding the applicability report of a library compile that runs the composable
+# applier parity rule. The compile writes the report only when it passes.
+APPLICABILITY_REPORT_SUB_TARGET = "applicability_report"
+
+def composable_applier_parity_validation(actions: AnalysisActions, applicability_report: Artifact) -> ValidationSpec:
+    """The validation that the library compile passed the composable applier parity rule. Every
+    build whose graph holds the library runs it, so a build that only compiles against the library's
+    source-only ABI also fails when that compile does."""
+    result = actions.declare_output("composable_applier_parity.json")
+
+    def write_result(ctx: AnalysisContext, artifacts, outputs):
+        ctx.actions.write_json(outputs[result], _validation_result(artifacts[applicability_report].read_json()))
+
+    actions.dynamic_output(dynamic = [applicability_report], inputs = [], outputs = [result.as_output()], f = write_result)
+    return ValidationSpec(name = "composable_applier_parity", validation_result = result)
+
+def _validation_result(report: dict) -> dict:
+    """Success for a READY report; for any other, a failure naming its findings and analysis issues."""
+    if report.get("status") == "READY" and report.get("complete") == True:
+        return {"data": {"status": "success"}, "version": 1}
+    lines = ["{}: composable applier parity is {}".format(report.get("target"), report.get("status"))]
+    for finding in report.get("findings", []):
+        location = finding.get("location", {})
+        lines.append(
+            "- {} at {}//{}:{}: {} Fix: {}".format(
+                finding.get("ruleId"),
+                location.get("cell"),
+                location.get("path", "<generated>"),
+                location.get("startLine", "?"),
+                finding.get("summary"),
+                finding.get("bestFix", {}).get("summary"),
+            )
+        )
+    for issue in report.get("analysisIssues", []):
+        lines.append("- {}: {}".format(issue.get("reasonCode"), issue.get("explanation")))
+    return {"data": {"message": "\n".join(lines), "status": "failure"}, "version": 1}
+
+def _composable_applier_parity_mode(extra_kotlinc_arguments: list) -> str | None:
+    """The composable applier parity rule's mode, `true` or `log`, or None when the rule is off: its
+    option as a plugin value on its own or comma-joined with others, after `-P` or in the same
+    argument."""
+    for arg in extra_kotlinc_arguments:
+        text = kotlinc_arg_text(arg)
+        if text.startswith("-P"):
+            text = text[len("-P") :]
+        for option in text.split(","):
+            if option.startswith(_COMPOSABLE_APPLIER_PARITY_OPTION):
+                mode = option[len(_COMPOSABLE_APPLIER_PARITY_OPTION) :]
+                if mode in _COMPOSABLE_APPLIER_PARITY_MODES:
+                    return mode
+    return None
+
+def _checks_composable_applier_parity(extra_kotlinc_arguments: list) -> bool:
+    """Whether the composable applier parity rule is on, enforcing or logging."""
+    return _composable_applier_parity_mode(extra_kotlinc_arguments) != None
 
 def _availability_jars(actions: AnalysisActions, actions_identifier: [str, None], tool: Dependency, jars: list[Artifact]) -> cmd_args:
     """The availability jars of `jars`, in the same order: see AvailabilityJars."""
@@ -585,6 +742,20 @@ def _kosabi_member_order_options(kotlin_toolchain: KotlinToolchainInfo, extra_ko
         return []
     return ["preserveDeclarationOrder=false"]
 
+def _compose_shape_default_options(kosabi_applicability_cell_root, extra_kotlinc_arguments: list) -> list[str]:
+    """The k2-jvm-abi-gen option that gives a composable whose applier code off the source-only
+    classpath leaves undecided its shape's default: only where the library compile enforces the
+    composable applier parity rule, which fails the library whenever that default differs from the
+    compiler's applier. A library that only logs the rule's findings gets no default.
+
+    The source-only ABI carries no verdict of its own, built standalone or served from a cache: a
+    build that compiles a consumer without requesting the provider's library compile can compile
+    against a wrong default. The default is checked only where the provider's library compile runs:
+    app builds, the CI builds that include it, and land."""
+    if kosabi_applicability_cell_root == None or _composable_applier_parity_mode(extra_kotlinc_arguments) != "true":
+        return []
+    return ["composeShapeDefaults=true"]
+
 def get_source_only_friend_path_abis(friend_paths: list[Dependency], source_only_abi_deps: list[Dependency]) -> list[Artifact]:
     """Returns friend ABI jars restricted to the source-only ABI classpath."""
     if not friend_paths:
@@ -624,6 +795,8 @@ def _encode_kotlin_extra_params(
     incremental_state_dir: Artifact | None,
     language_version: str,
     source_only_abi_applicability_classpath: cmd_args = cmd_args(),
+    source_only_abi_applicability_classpath_origins: list[Artifact] = [],
+    classpath_jars_tag: ArtifactTag | None = None,
     kosabi_jvm_abi_gen_options: list[str] = [],
     source_only_abi_ksp_options: list[str] = [],
     library_ksp_options: list[str] = [],
@@ -660,6 +833,12 @@ def _encode_kotlin_extra_params(
         optional_params["sourceOnlyAbiKspOptions"] = source_only_abi_ksp_options
     if library_ksp_options:
         optional_params["libraryKspOptions"] = library_ksp_options
+
+    # Only availability jars have origins; leaving the field out otherwise keeps every other
+    # compile command unchanged.
+    if source_only_abi_applicability_classpath_origins:
+        expect(classpath_jars_tag != None, "applicabilityClasspathOrigins requires classpath_jars_tag")
+        optional_params["applicabilityClasspathOrigins"] = classpath_jars_tag.tag_artifacts(cmd_args(source_only_abi_applicability_classpath_origins))
 
     return struct(
         extraClassPaths = bootclasspath_entries,
@@ -719,6 +898,15 @@ def _ksp_options(
                 if _in_ksp_options_sample(name, qualified_name, per_mille):
                     options.extend(sampled_options)
     return options
+
+def library_ksp_options(kotlin_toolchain: KotlinToolchainInfo, annotation_processor_properties: AnnotationProcessorProperties, label: Label) -> list[str]:
+    """The `option=value` KSP options that the library action of `label` gives KSP2 (`libraryKspOptions`)."""
+    return _ksp_options(
+        kotlin_toolchain.library_ksp_options,
+        annotation_processor_properties,
+        qualified_name = base_qualified_name(label),
+        sampled_by_processor = kotlin_toolchain.sampled_library_ksp_options,
+    )
 
 def _command_builder(
     label: Label,
@@ -814,15 +1002,22 @@ def _kotlincd_small_action_jvm_args(
         ab_salt = "kotlincd_jit:",
     )
 
-def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
-    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to `_in_jit_ab_arm` (`kotlincd_jit:`).
-    # To recompute offline:
-    # `Math.floorMod(("rokoko_kosabi_v1:" + "cell//path:name").hashCode(), 100) < percent`.
+_ROKOKO_KOSABI_COHORT_SALT = "rokoko_kosabi_v1:"
+_ROKOKO_KOSABI_TIER1_SERVE_SALT = "rokoko_kosabi_tier1_serve_v1:"
+_ROKOKO_KOSABI_TIER2_SERVE_SALT = "rokoko_kosabi_tier2_serve_v1:"
+
+def _in_rokoko_kosabi_arm(qualified_name: str, percent: int, salt: str) -> bool:
     if percent <= 0:
         return False
     if percent >= 100:
         return True
-    return hash("rokoko_kosabi_v1:" + qualified_name.split("[")[0]) % 100 < percent
+    return hash(salt + qualified_name.split("[")[0]) % 100 < percent
+
+def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
+    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to `_in_jit_ab_arm` (`kotlincd_jit:`).
+    # To recompute offline:
+    # `Math.floorMod(("rokoko_kosabi_v1:" + "cell//path:name").hashCode(), 100) < percent`.
+    return _in_rokoko_kosabi_arm(qualified_name, percent, _ROKOKO_KOSABI_COHORT_SALT)
 
 def _matches_rokoko_kosabi_target_or_prefix(
     label: Label,
@@ -874,6 +1069,62 @@ def is_rokoko_kosabi_in_cohort(
     ):
         return False
     return _in_rokoko_kosabi_cohort_arm(qualified_name, kotlin_toolchain.rokoko_kosabi_target_percent)
+
+def _has_rokoko_kosabi_shadow_serving(kotlin_toolchain: KotlinToolchainInfo) -> bool:
+    return (
+        kotlin_toolchain.rokoko_kosabi_tier1_serve_percent > 0
+        or bool(kotlin_toolchain.rokoko_kosabi_tier1_serve_targets)
+        or kotlin_toolchain.rokoko_kosabi_tier2_serve_percent > 0
+        or bool(kotlin_toolchain.rokoko_kosabi_tier2_serve_targets)
+    )
+
+def is_rokoko_kosabi_tier_selected_for_serving(
+    label: Label,
+    tier: KosabiTier,
+    kotlin_toolchain: KotlinToolchainInfo,
+) -> bool:
+    """Per-tier serving selector overlay used when `[rokoko_kosabi] mode = shadow`.
+
+    Default-off (`0` percent and empty target/prefix lists) so unselected targets
+    keep byte-identical `kotlincd` shadow action keys.
+
+    Precedence per tier:
+    1. Explicit `serve_targets` matches unconditionally (even when `serve_percent == 0`).
+    2. Otherwise, if `serve_percent <= 0`, the target is not selected.
+    3. If `serve_prefixes` is non-empty, `serve_percent` applies across `serve_prefixes`.
+    4. Else if `serve_targets` is non-empty, non-allowlisted targets stay unselected
+       (preventing allowlists from leaking into inherited cohort targets).
+    5. Otherwise `serve_percent` inherits `[rokoko_kosabi] targets` / `target_prefixes`.
+    """
+    if tier == KosabiTier("tier1"):
+        serve_targets = kotlin_toolchain.rokoko_kosabi_tier1_serve_targets
+        serve_prefixes = kotlin_toolchain.rokoko_kosabi_tier1_serve_target_prefixes
+        serve_percent = kotlin_toolchain.rokoko_kosabi_tier1_serve_percent
+        salt = _ROKOKO_KOSABI_TIER1_SERVE_SALT
+    elif tier == KosabiTier("tier2_ksp2"):
+        serve_targets = kotlin_toolchain.rokoko_kosabi_tier2_serve_targets
+        serve_prefixes = kotlin_toolchain.rokoko_kosabi_tier2_serve_target_prefixes
+        serve_percent = kotlin_toolchain.rokoko_kosabi_tier2_serve_percent
+        salt = _ROKOKO_KOSABI_TIER2_SERVE_SALT
+    else:
+        return False
+
+    qualified_name = base_qualified_name(label)
+    if serve_targets and _matches_rokoko_kosabi_target_or_prefix(label, qualified_name, serve_targets, []):
+        return True
+    if serve_percent <= 0:
+        return False
+    if serve_prefixes:
+        scope_targets = []
+        scope_prefixes = serve_prefixes
+    elif serve_targets:
+        return False
+    else:
+        scope_targets = kotlin_toolchain.rokoko_kosabi_targets
+        scope_prefixes = kotlin_toolchain.rokoko_kosabi_target_prefixes
+    if not _matches_rokoko_kosabi_target_or_prefix(label, qualified_name, scope_targets, scope_prefixes):
+        return False
+    return _in_rokoko_kosabi_arm(qualified_name, serve_percent, salt)
 
 def is_rokoko_kosabi_cohort_eligible(
     label: Label,
@@ -934,9 +1185,11 @@ def build_rokoko_kosabi_extra_args(
             continue
         args.append(raw_arg)
 
-    enable_compose_emulation = _has_compose_compiler_plugin(kotlin_compiler_plugins)
-    if enable_compose_emulation:
-        args.extend(["-P", "plugin:com.facebook.k2.jvm.abi.gen:enableComposeAbiEmulation=true"])
+    # `rokoko-kosabi` derives Compose ABI emulation automatically from the
+    # `-Xplugin=` Compose JAR path (`compose.rs:buck_enables_compose_emulation`);
+    # also passing `enableComposeAbiEmulation=true` triggers a repeated-option
+    # refusal (`RokokoKosabiShadowRunner.java:708-756`).
+    has_compose_plugin = _has_compose_compiler_plugin(kotlin_compiler_plugins)
 
     abi_gen_options = []
     if kotlin_toolchain.kosabi_shallow_class_usage:
@@ -956,7 +1209,7 @@ def build_rokoko_kosabi_extra_args(
         name = option.split("=", 1)[0]
         if name in _EXCLUDED_KOSABI_ABI_GEN_OPTIONS:
             continue
-        if enable_compose_emulation and name == "enableComposeAbiEmulation":
+        if has_compose_plugin and name == "enableComposeAbiEmulation":
             continue
         args.extend(["-P", prefix + option])
 
@@ -1028,11 +1281,21 @@ def _build_kotlincd_fallback_cmd(
         post_build_params["depFile"] = fallback_dep_file.as_output()
 
     proto = declare_prefixed_output(actions, source_only_abi_identifier, "jar_command.proto.json", has_content_based_path = True)
-    proto_for_args = actions.write_json(
-        proto,
-        struct(buildCommand = encoded_command, postBuildParams = post_build_params),
-        with_inputs = True,
-    )
+    fallback_dep_file_fingerprints = []
+    if fallback_dep_file != None and fallback_classpath_jars_tag != None:
+        proto, proto_fp = actions.write_json(
+            proto,
+            struct(buildCommand = encoded_command, postBuildParams = post_build_params),
+            dep_files_fingerprint_using_canonical_paths = True,
+        )
+        proto_for_args = fallback_classpath_jars_tag.tag_artifacts(proto)
+        fallback_dep_file_fingerprints.append(proto_fp)
+    else:
+        proto_for_args = actions.write_json(
+            proto,
+            struct(buildCommand = encoded_command, postBuildParams = post_build_params),
+            with_inputs = True,
+        )
 
     compiler = kotlin_toolchain.kotlincd[DefaultInfo].default_outputs[0]
     exe, _ = prepare_cd_exe(
@@ -1042,7 +1305,6 @@ def _build_kotlincd_fallback_cmd(
         compiler = compiler,
         main_class = kotlin_toolchain.kotlincd_main_class,
         worker = None,
-        remote_worker = None,
         target_specified_debug_port = debug_port,
         toolchain_specified_debug_port = kotlin_toolchain.kotlincd_debug_port,
         toolchain_specified_debug_target = kotlin_toolchain.kotlincd_debug_target,
@@ -1064,6 +1326,7 @@ def _build_kotlincd_fallback_cmd(
         fallback_classpath_jars_tag,
         fallback_cmd,
         fallback_env,
+        fallback_dep_file_fingerprints,
     )
 
 def try_create_rokoko_kosabi_abi_jar(
@@ -1094,16 +1357,18 @@ def try_create_rokoko_kosabi_abi_jar(
 ) -> KosabiActionOutputs | None:
     if ctx == None or actual_abi_generation_mode != AbiGenerationMode("source_only"):
         return None
-    if kotlin_toolchain.rokoko_kosabi_mode not in ("fallback", "native", "ksp2_native"):
+    is_shadow_overlay = kotlin_toolchain.rokoko_kosabi_mode == "shadow" and _has_rokoko_kosabi_shadow_serving(kotlin_toolchain)
+    if not is_shadow_overlay and kotlin_toolchain.rokoko_kosabi_mode not in ("fallback", "native", "ksp2_native", "ksp2_fallback"):
+        return None
+    if debug_port != None or kotlin_toolchain.kotlincd_debug_port != None:
         return None
     if kotlin_toolchain.rokoko_kosabi_bin == None or kotlin_toolchain.rokoko_kosabi_runner == None:
         return None
     if resources_map or plugin_params != None or not bootclasspath_entries:
         return None
-    if not is_rokoko_kosabi_in_cohort(label, kotlin_toolchain):
+    if not is_shadow_overlay and not is_rokoko_kosabi_in_cohort(label, kotlin_toolchain):
         return None
 
-    mode = parse_kosabi_mode(kotlin_toolchain.rokoko_kosabi_mode)
     tier = classify_kosabi_tier(
         srcs = srcs,
         annotation_processor_properties = annotation_processor_properties,
@@ -1112,11 +1377,25 @@ def try_create_rokoko_kosabi_abi_jar(
     )
     if tier == KosabiTier("ineligible"):
         return None
+
+    if is_shadow_overlay:
+        if not is_rokoko_kosabi_tier_selected_for_serving(label, tier, kotlin_toolchain):
+            return None
+        mode = KosabiMode("fallback") if tier == KosabiTier("tier1") else KosabiMode("ksp2_fallback")
+    else:
+        mode = parse_kosabi_mode(kotlin_toolchain.rokoko_kosabi_mode)
+
+    split_ksp2_runner = kotlin_toolchain.rokoko_split_ksp2_abi_runner
+    split_stubgen = kotlin_toolchain.rokoko_stubgen_cli
+    has_split_ksp2_tools = split_ksp2_runner != None and split_stubgen != None
     if tier == KosabiTier("tier2_ksp2"):
-        if (
-            mode != KosabiMode("ksp2_native")
-            or kotlin_toolchain.rokoko_kosabi_ksp2_launcher_runtime == None
-            or kotlin_toolchain.rokoko_kosabi_ksp2_runner == None
+        # Tier 2 serving (`mode=shadow` overlay or `ksp2_fallback`) stays fail-closed
+        # on `kotlincd` until standalone `stubgen_binary` is wired and proven on a
+        # real KSP processor fixture (kotlincd runs stubgen before KSP2).
+        if is_shadow_overlay or mode == KosabiMode("ksp2_fallback"):
+            return None
+        if mode != KosabiMode("ksp2_native") or (
+            not has_split_ksp2_tools and (kotlin_toolchain.rokoko_kosabi_ksp2_launcher_runtime == None or kotlin_toolchain.rokoko_kosabi_ksp2_runner == None)
         ):
             return None
 
@@ -1131,8 +1410,9 @@ def try_create_rokoko_kosabi_abi_jar(
     classpath_jars_tag = None
     fallback_cmd = None
     fallback_env = None
-    if mode == KosabiMode("fallback") and tier == KosabiTier("tier1"):
-        output_jar, output_dir, dep_file, classpath_jars_tag, fallback_cmd, fallback_env = _build_kotlincd_fallback_cmd(
+    fallback_dep_file_fingerprints = []
+    if (mode == KosabiMode("fallback") and tier == KosabiTier("tier1")) or mode == KosabiMode("ksp2_fallback"):
+        output_jar, output_dir, dep_file, classpath_jars_tag, fallback_cmd, fallback_env, fallback_dep_file_fingerprints = _build_kotlincd_fallback_cmd(
             actions = actions,
             source_only_abi_identifier = source_only_abi_identifier,
             label = label,
@@ -1161,6 +1441,8 @@ def try_create_rokoko_kosabi_abi_jar(
             kotlin_toolchain.rokoko_kosabi_ksp2_runner[DefaultInfo].default_outputs[0] if kotlin_toolchain.rokoko_kosabi_ksp2_runner != None else None
         ),
         ksp2_aot_cache = kotlin_toolchain.rokoko_kosabi_ksp2_aot_cache,
+        split_ksp2_runner = split_ksp2_runner[RunInfo] if has_split_ksp2_tools else None,
+        split_stubgen = split_stubgen[RunInfo] if has_split_ksp2_tools else None,
         source_only_abi_ksp_options = kotlin_toolchain.source_only_abi_ksp_options,
         bootclasspath_entries = bootclasspath_entries,
         friend_jars = source_only_friend_abis,
@@ -1169,6 +1451,7 @@ def try_create_rokoko_kosabi_abi_jar(
         jvm_default_mode = None,
         ksp2_jvm_default_mode = ksp2_jvm_default_mode(extra_kotlinc_arguments),
         kotlinc_version = kotlin_toolchain.kotlin_version,
+        certify_language_version_2_4 = bool(kotlin_toolchain.kotlin_version and kotlin_toolchain.kotlin_version.startswith("2.4.")),
         extra_kosabi_args = build_rokoko_kosabi_extra_args(
             kotlin_toolchain = kotlin_toolchain,
             kotlin_compiler_plugins = kotlin_compiler_plugins,
@@ -1179,6 +1462,7 @@ def try_create_rokoko_kosabi_abi_jar(
         identifier = source_only_abi_identifier,
         track_class_usage = effective_track_class_usage,
         track_class_usage_plugin = kotlin_toolchain.track_class_usage_plugin,
+        use_abi_dirs = kotlin_toolchain.dep_files == DepFiles("per_class"),
         emit_abi_as_dir = True,
         uses_content_based_paths = True,
         output_jar = output_jar,
@@ -1187,6 +1471,8 @@ def try_create_rokoko_kosabi_abi_jar(
         classpath_jars_tag = classpath_jars_tag,
         fallback_cmd = fallback_cmd,
         fallback_env = fallback_env,
+        fallback_dep_file_fingerprints = fallback_dep_file_fingerprints,
+        kosabi_timeout_ms = kotlin_toolchain.rokoko_kosabi_timeout_ms,
         additional_compiler_depth = additional_compiler_depth,
     )
 
@@ -1232,7 +1518,6 @@ def _define_kotlincd_action(
         compiler = compiler,
         main_class = kotlin_toolchain.kotlincd_main_class,
         worker = kotlin_toolchain.kotlincd_worker[WorkerInfo] if kotlin_toolchain.kotlincd_worker else None,
-        remote_worker = kotlin_toolchain.kotlincd_remote_worker[WorkerInfo] if kotlin_toolchain.kotlincd_remote_worker else None,
         target_specified_debug_port = debug_port,
         toolchain_specified_debug_port = kotlin_toolchain.kotlincd_debug_port,
         toolchain_specified_debug_target = kotlin_toolchain.kotlincd_debug_target,
@@ -1361,11 +1646,48 @@ def _define_kotlincd_action(
         exe = exe,
         local_only = local_only,
         low_pass_filter = False,
-        weight = 2,
+        weight = 1,
         error_handler = kotlin_toolchain.kotlin_error_handler,
         **incremental_run_params,
     )
     return proto, used_jars_json_output
+
+def _without_resources(
+    actions: AnalysisActions, actions_identifier: [str, None], jar_builder: RunInfo, jar: Artifact, resources_map: dict[str, Artifact]
+) -> Artifact:
+    """
+    `jar` without the library's own resources. The library compile names its own source-only ABI in a compiler
+    option, and an incremental round compiles in full when a file an option names changes; the applier parity
+    rule reads only the classes, so a resource-only edit must not change that file.
+    """
+    patterns = actions.write(
+        declare_prefixed_name("own_source_only_abi_resources.txt", actions_identifier),
+        ["^\\Q{}\\E(/.*)?$".format(name) for name in sorted(resources_map.keys())],
+        has_content_based_path = True,
+    )
+    entries = actions.write(
+        declare_prefixed_name("own_source_only_abi_entries.txt", actions_identifier),
+        [jar],
+        has_content_based_path = False,
+    )
+    classes = declare_prefixed_output(actions, actions_identifier, "own_source_only_abi_classes.jar", has_content_based_path = True)
+    actions.run(
+        cmd_args(
+            jar_builder,
+            "--output",
+            classes.as_output(),
+            "--entries-to-jar",
+            entries,
+            "--blocklist-patterns",
+            patterns,
+            "--blocklist-patterns-matcher",
+            "substring",
+            hidden = [jar],
+        ),
+        category = "own_source_only_abi_without_resources",
+        identifier = actions_identifier,
+    )
+    return classes
 
 def _create_incremental_config(
     actions: AnalysisActions,

@@ -532,30 +532,18 @@ impl<'a> BuckTestOrchestrator<'a> {
 
         let test_target = self.session.get(test_target)?;
 
-        // Under the disk-state materializer, materialize outputs into a path scoped to this
-        // session's exclusive slot while keeping the deterministic path for execution and caching.
-        // Holding read leases only on session-exclusive paths prevents cross-session AB-BA cycles
-        // when concurrent `buck2 test` sessions run overlapping targets with different outputs.
-        let materializer = self.dice.per_transaction_data().get_materializer();
-        let materialize_root = if materializer.is_disk_state() {
-            Some(
-                resolve_output_root(
-                    &mut self.dice.dupe().ctx(),
-                    &test_target,
-                    &stage,
-                    Some(self.session.slot()),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        let lease_root = ProjectRelativePathBuf::from(match &materialize_root {
-            Some(root) => root.clone(),
-            None => {
-                resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage, None).await?
-            }
-        });
+        // Outputs are materialized into a path scoped to this session's exclusive slot, while
+        // execution and caching keep the deterministic path. Holding read leases only on
+        // session-exclusive paths prevents cross-session AB-BA cycles when concurrent
+        // `buck2 test` sessions run overlapping targets with different outputs.
+        let materialize_root = resolve_output_root(
+            &mut self.dice.dupe().ctx(),
+            &test_target,
+            &stage,
+            Some(self.session.slot()),
+        )
+        .await?;
+        let lease_root = ProjectRelativePathBuf::from(materialize_root.clone());
         // The runner reads a run's outputs out of process, so their lease lives in the session
         // until the runner comes back to this root; the rerun then takes the root for writing,
         // which the lease it replaces would block.
@@ -572,6 +560,7 @@ impl<'a> BuckTestOrchestrator<'a> {
             execution_kind,
             outputs,
             command_execution,
+            error,
             ..
         } = prepare_and_execute(
             &mut self.dice.dupe().ctx(),
@@ -595,6 +584,10 @@ impl<'a> BuckTestOrchestrator<'a> {
         )
         .await?;
 
+        if let Some(error) = error {
+            self.session.record_execution_error(error);
+        }
+
         Self::require_alive(self.liveliness_observer.dupe()).await?;
 
         let mut output_map = BuckMutMap::default();
@@ -603,12 +596,8 @@ impl<'a> BuckTestOrchestrator<'a> {
         let remote_storage_config_update_futures = FuturesUnordered::new();
 
         for (test_path, artifact) in outputs {
-            let project_relative_path = match &materialize_root {
-                Some(session_root) => {
-                    ProjectRelativePathBuf::from(session_root.join(test_path.path()))
-                }
-                None => fs.buck_out_path_resolver().resolve_test(&test_path),
-            };
+            let project_relative_path =
+                ProjectRelativePathBuf::from(materialize_root.join(test_path.path()));
             let output_name = test_path.into_path().into();
             // It's OK to search iteratively here because there will be few entries in `pre_create_dirs`
             let remote_storage_config = pre_create_dirs
@@ -1095,7 +1084,10 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
                     None => None,
                 }))
             }
-            Err(ExecuteError::Error(e)) => Err(e),
+            Err(ExecuteError::Error(e)) => {
+                self.session.record_execution_error(e.dupe());
+                Err(e)
+            }
         }
     }
 
@@ -1282,11 +1274,9 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
             self.dice.global_data().get_digest_config(),
             re_use_case,
             output_paths(fs, &execution_request)?,
+            MaterializationPurpose::IntermediateOnly,
         )
         .await?;
-        if let Some(outputs) = &materialized_inputs.outputs {
-            materializer.start_writing(outputs).await?;
-        }
 
         prep_scratch_path(&materialized_inputs.scratch, fs).await?;
 
@@ -1312,11 +1302,9 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
                 self.dice.global_data().get_digest_config(),
                 re_use_case,
                 output_paths(fs, &local_resource_setup_command.execution_request)?,
+                MaterializationPurpose::IntermediateOnly,
             )
             .await?;
-            if let Some(outputs) = &materialized_inputs.outputs {
-                materializer.start_writing(outputs).await?;
-            }
             let blocking_executor = self.dice.ctx().get_blocking_executor();
 
             prep_scratch_path(&materialized_inputs.scratch, fs).await?;
@@ -1374,6 +1362,8 @@ struct ExecuteData {
     pub execution_kind: Option<CommandExecutionKind>,
     pub outputs: Vec<(BuckOutTestPath, ArtifactValue)>,
     pub command_execution: Option<buck2_data::CommandExecution>,
+    /// The error that kept the command from running to an exit status, if any.
+    pub error: Option<buck2_error::Error>,
     #[allocative(skip)]
     pub waiting_data: WaitingData,
 }
@@ -1616,6 +1606,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind: Some(execution_kind),
                 outputs,
                 command_execution,
+                error: None,
                 waiting_data,
             },
             CommandExecutionStatus::Failure { execution_kind, .. }
@@ -1629,6 +1620,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind: Some(execution_kind),
                 outputs,
                 command_execution,
+                error: None,
                 waiting_data,
             },
             CommandExecutionStatus::TimedOut {
@@ -1642,6 +1634,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind: Some(execution_kind),
                 outputs,
                 command_execution,
+                error: None,
                 waiting_data,
             },
             CommandExecutionStatus::Error {
@@ -1658,6 +1651,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind,
                 outputs,
                 command_execution,
+                error: Some(error),
                 waiting_data,
             },
             CommandExecutionStatus::Cancelled {
@@ -1968,23 +1962,15 @@ impl BuckTestOrchestrator<'_> {
                 is_executable: false,
                 path_kind: path.path_resolution_method(),
             };
-            let written = if materializer.is_disk_state() {
-                write_locally(
-                    materializer,
-                    dice.get_blocking_executor(),
-                    fs.fs(),
-                    digest_config,
-                    request,
-                )
-                .await
-                .map(|_| ())
-            } else {
-                materializer
-                    .declare_write(Box::new(move || Ok(vec![request])))
-                    .await
-                    .map(|_| ())
-            };
-            written.buck_error_context("Failed to write test argsfile")?;
+            write_locally(
+                materializer,
+                dice.get_blocking_executor(),
+                fs.fs(),
+                digest_config,
+                request,
+            )
+            .await
+            .buck_error_context("Failed to write test argsfile")?;
 
             expanded.push(ExpandableArg::Argsfile(project_rel_path));
             inputs.push(CommandExecutionInput::ActionMetadata(ActionMetadataBlob {

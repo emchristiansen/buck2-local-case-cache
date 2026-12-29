@@ -19,38 +19,25 @@
 //! are matched to acts by the byte offset the first pass recorded, so
 //! the passes cannot drift.
 //!
-//! Number formatting is kept exactly as the certified proto rendered it
-//! (format-then-parse rounding, half-to-even), because these strings
-//! were cross-checked between two implementations for weeks — do not
-//! "simplify" them.
+//! Number formatting is kept exactly as the certified proto rendered it,
+//! because these strings were cross-checked between two implementations
+//! for weeks — do not "simplify" them.
 
 use std::borrow::Cow;
 use std::io::BufRead;
 
 use fxhash::FxHashMap;
+use serde::Deserialize as _;
 
-use crate::types::F_FAILED;
+use crate::humanize::grouped;
 use crate::types::F_NOT_RECIPE;
 use crate::types::NO_STR;
 use crate::types::Outcome;
 use crate::types::Trace;
 
 // ===================================================================
-// §0  rounding + number formatting (kept parity-exact with the proto)
+// §0  number formatting (kept parity-exact with the proto)
 // ===================================================================
-
-/// Python-`round(x, n)` semantics: correctly rounded on the exact
-/// binary value, half-to-even (format-then-parse has both properties).
-fn round_n(x: f64, n: usize) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
-    format!("{:.*}", n, x).parse::<f64>().unwrap_or(x)
-}
-
-pub fn round3(x: f64) -> f64 {
-    round_n(x, 3)
-}
 
 /// Python `str(float)` (shortest round-trip, always with a point).
 pub fn py_float(v: f64) -> String {
@@ -68,6 +55,9 @@ pub fn py_float(v: f64) -> String {
     }
 }
 
+/// A duration in seconds, milliseconds or microseconds, whichever it reaches: "1559.70s",
+/// "1.5ms", "900us". A long time stays in seconds, so that two can be compared digit by digit;
+/// [`crate::humanize::dur`] rounds the same time to one unit, to be scanned ("26 minutes").
 pub fn fmt_dur(us: i64) -> String {
     // negatives (what-if regressions) format as the signed magnitude,
     // never as a raw microsecond dump ("-617749368us")
@@ -76,10 +66,8 @@ pub fn fmt_dur(us: i64) -> String {
         // must never be the thing that panics on a hostile value
         return format!("-{}", fmt_dur(us.saturating_neg()));
     }
-    if us >= 1_000_000 {
-        format!("{:.2}s", us as f64 / 1e6)
-    } else if us >= 1_000 {
-        format!("{:.1}ms", us as f64 / 1e3)
+    if us >= 1_000 {
+        fmt_dur_f(us as f64)
     } else {
         format!("{us}us")
     }
@@ -104,16 +92,10 @@ pub fn fmt_bytes(n: i64) -> String {
     if n < 1024 {
         return format!("{n} B");
     }
-    let mut v = n as f64 / 1024.0;
-    for unit in ["KiB", "MiB", "GiB"] {
-        if v < 1024.0 || unit == "GiB" {
-            return format!("{v:.1} {unit}");
-        }
-        v /= 1024.0;
-    }
-    unreachable!()
+    fmt_bytes_f(n as f64)
 }
 
+/// `fmt_bytes` on a float argument: under a kibibyte it keeps the decimals ("500.0 B").
 pub fn fmt_bytes_f(n: f64) -> String {
     if n < 1024.0 {
         return format!("{} B", py_float(n));
@@ -128,61 +110,27 @@ pub fn fmt_bytes_f(n: f64) -> String {
     unreachable!()
 }
 
-/// Truncate toward zero, group in threes.
+/// Truncate toward zero, group in threes. Unlike [`crate::humanize::count`] it keeps a minus
+/// sign: some of the counts it prints are read from the file.
 pub fn fmt_n(n: f64) -> String {
-    let i = n.trunc() as i64;
-    let neg = i < 0;
-    let digits = i.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
-    if neg {
-        out.push('-');
-    }
-    let b = digits.as_bytes();
-    for (k, c) in b.iter().enumerate() {
-        if k > 0 && (b.len() - k).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(*c as char);
-    }
-    out
-}
-
-fn group3(s: &str) -> String {
-    let (sign, rest) = match s.strip_prefix('-') {
-        Some(r) => ("-", r),
-        None => ("", s),
-    };
-    let (int, frac) = match rest.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (rest, None),
-    };
-    let mut out = String::from(sign);
-    let b = int.as_bytes();
-    for (k, c) in b.iter().enumerate() {
-        if k > 0 && (b.len() - k).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(*c as char);
-    }
-    if let Some(f) = frac {
-        out.push('.');
-        out.push_str(f);
-    }
-    out
+    grouped(&(n.trunc() as i64).to_string())
 }
 
 pub fn fmt_secs(us: f64) -> String {
     let s = us / 1e6;
-    let mut txt = group3(&format!("{s:.2}"));
+    let mut txt = grouped(&format!("{s:.2}"));
     txt.push('s');
     if s >= 7200.0 {
-        txt.push_str(&format!(" ({}h)", group3(&format!("{:.1}", s / 3600.0))));
+        txt.push_str(&format!(" ({}h)", grouped(&format!("{:.1}", s / 3600.0))));
     }
     txt
 }
 
 /// Wall-clock rendering in UTC ("Thu 2026-08-27 16:00:00 UTC"). The GUI
 /// passes a local-timezone formatter instead; this is the headless one.
+/// The calendar is worked out here, not by `jiff`, because every `i64` of microseconds gets
+/// a date (to the year 294247) and `jiff` holds none outside the years -9999 to 9999: the
+/// GUI's formatter falls back to this one for those.
 pub fn fmt_when_utc(us: i64) -> String {
     const DOW: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let secs = us.div_euclid(1_000_000);
@@ -229,81 +177,6 @@ pub fn shlex_join(words: &[String]) -> String {
 }
 
 // ===================================================================
-// §1  build types (the taxonomy the breakdown and the legend share)
-// ===================================================================
-
-/// The build types, legend order, with the chart palette.
-pub const BUILD_TYPES: [(&str, [u8; 3]); 7] = [
-    ("object", [0x4e, 0x79, 0xa7]),
-    ("archive", [0xf2, 0x8e, 0x2b]),
-    ("library", [0xb0, 0x7a, 0xa1]),
-    ("binary", [0x59, 0xa1, 0x4f]),
-    ("generated", [0xed, 0xc9, 0x48]),
-    ("script", [0x9c, 0x75, 0x5f]),
-    ("other", [0xba, 0xb0, 0xac]),
-];
-
-pub fn type_color(t: &str) -> [u8; 3] {
-    BUILD_TYPES
-        .iter()
-        .find(|(n, _)| *n == t)
-        .map(|(_, c)| *c)
-        .unwrap_or([0xba, 0xb0, 0xac])
-}
-
-/// Exact category names whose type is fixed. Checked BEFORE the
-/// substring heuristics — the proto checked "link" first, which sent
-/// `symlinked_dir` to "binary" (a documented parity bug, fixed here now
-/// that parity with the Python original is no longer the contract).
-const BUCK_CATEGORY_TYPES: [(&str, &str); 10] = [
-    ("genrule", "generated"),
-    ("download_file", "generated"),
-    ("http_archive", "generated"),
-    ("thrift", "generated"),
-    ("write", "script"),
-    ("write_json", "script"),
-    ("write_file", "script"),
-    ("copy", "script"),
-    ("symlinked_dir", "script"),
-    ("mkdir", "script"),
-];
-
-/// Build type from the action's category (`args.src`) and its display
-/// name.
-pub fn classify_type(src: &str, name: &str) -> &'static str {
-    let cat = src.to_lowercase();
-    for (k, v) in BUCK_CATEGORY_TYPES {
-        if cat == k {
-            return v;
-        }
-    }
-    let par = match name.rfind('(') {
-        Some(i) => name[i..].to_lowercase(),
-        None => String::new(),
-    };
-    if cat.contains("link") || par.contains("link") {
-        let name = name.to_ascii_lowercase();
-        if name.contains(".so") || name.contains(".dylib") || name.contains(".dll") {
-            return "library";
-        }
-        return "binary";
-    }
-    if cat.contains("archive") {
-        return "archive";
-    }
-    if cat.contains("compile")
-        || cat.contains("cxx")
-        || matches!(
-            cat.as_str(),
-            "rustc" | "javacd_jar" | "kotlincd_jar" | "javac" | "kotlinc" | "dex" | "d8" | "aapt2"
-        )
-    {
-        return "object";
-    }
-    "other"
-}
-
-// ===================================================================
 // §2  Extras: the analysis-only per-action fields
 // ===================================================================
 
@@ -314,7 +187,16 @@ pub fn classify_type(src: &str, name: &str) -> &'static str {
 /// Modern captures separate client input upload from worker output upload.
 /// Legacy result-stage and upload counters retain their ambiguous provenance;
 /// a name alone does not establish a client queue or network transfer.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    bincode::Encode,
+    bincode::Decode
+)]
 pub struct Stages {
     pub cache_query_us: i64,
     /// Client-observed acceptance of cached outputs, not historical execution.
@@ -333,7 +215,7 @@ pub struct Stages {
     pub hashing_in_finalize_outputs: bool,
     /// Presence after field validation and removal of historical execution.
     /// Zero duration is measured only when the corresponding bit is present.
-    pub measured_mask: u16,
+    pub measured_mask: u32,
     pub execute_us: i64,
     /// Worker output upload; older pre-split captures may aggregate uploads.
     pub upload_us: i64,
@@ -346,34 +228,41 @@ pub struct Stages {
     /// legacy pre-split captures only (wall-based derivation)
     pub rtt_us: i64,
     pub daemon_us: i64,
+    /// Held back by buck2's memory-pressure scheduler: not running, and not a residual.
+    pub memory_hold_us: i64,
+    /// A run that the scheduler stopped and discarded, before the run that counted.
+    pub discarded_run_us: i64,
 }
 
 impl Stages {
     // Bits follow the normalized source counters used by load_extras below.
-    pub const CACHE_QUERY: u16 = 1 << 0;
-    pub const CACHE_HIT: u16 = 1 << 1;
-    pub const PREPARE: u16 = 1 << 2;
-    pub const QUEUE: u16 = 1 << 3;
-    pub const MATERIALIZE: u16 = 1 << 4;
-    pub const HASHING: u16 = 1 << 5;
-    pub const CAS_ARTIFACT: u16 = 1 << 6;
-    pub const FINALIZE_OUTPUTS: u16 = 1 << 7;
-    pub const LOCAL_CACHE: u16 = 1 << 8;
-    pub const EXECUTE: u16 = 1 << 9;
-    pub const UPLOAD: u16 = 1 << 10;
-    pub const INPUT_UPLOAD: u16 = 1 << 11;
-    pub const RESULT_WAIT: u16 = 1 << 12;
-    pub const DOWNLOAD: u16 = 1 << 13;
-    pub const RTT: u16 = 1 << 14;
-    pub const DAEMON: u16 = 1 << 15;
-    pub const OUTPUT_RESULT: u16 = Self::UPLOAD | Self::RESULT_WAIT | Self::DOWNLOAD;
-    pub const DERIVED: u16 = Self::RTT | Self::DAEMON;
-    pub const HARD_NON_EXECUTION: u16 = !(Self::EXECUTE | Self::DERIVED);
+    pub const CACHE_QUERY: u32 = 1 << 0;
+    pub const CACHE_HIT: u32 = 1 << 1;
+    pub const PREPARE: u32 = 1 << 2;
+    pub const QUEUE: u32 = 1 << 3;
+    pub const MATERIALIZE: u32 = 1 << 4;
+    pub const HASHING: u32 = 1 << 5;
+    pub const CAS_ARTIFACT: u32 = 1 << 6;
+    pub const FINALIZE_OUTPUTS: u32 = 1 << 7;
+    pub const LOCAL_CACHE: u32 = 1 << 8;
+    pub const EXECUTE: u32 = 1 << 9;
+    pub const UPLOAD: u32 = 1 << 10;
+    pub const INPUT_UPLOAD: u32 = 1 << 11;
+    pub const RESULT_WAIT: u32 = 1 << 12;
+    pub const DOWNLOAD: u32 = 1 << 13;
+    pub const RTT: u32 = 1 << 14;
+    pub const DAEMON: u32 = 1 << 15;
+    pub const MEMORY_HOLD: u32 = 1 << 16;
+    pub const DISCARDED_RUN: u32 = 1 << 17;
+    #[cfg(test)]
+    pub const OUTPUT_RESULT: u32 = Self::UPLOAD | Self::RESULT_WAIT | Self::DOWNLOAD;
+    pub const DERIVED: u32 = Self::RTT | Self::DAEMON;
+    pub const HARD_NON_EXECUTION: u32 = !(Self::EXECUTE | Self::DERIVED);
 
     /// Whether any requested counter is measured, including explicit zero.
     /// Hand-constructed stages without a mask can establish only positive
     /// counters (or `queue_us: Some(0)`), never a zero inferred from Default.
-    pub fn has_any(&self, requested: u16) -> bool {
+    pub fn has_any(&self, requested: u32) -> bool {
         if self.measured_mask != 0 {
             return self.measured_mask & requested != 0;
         }
@@ -394,6 +283,8 @@ impl Stages {
             self.download_us > 0,
             self.rtt_us > 0,
             self.daemon_us > 0,
+            self.memory_hold_us > 0,
+            self.discarded_run_us > 0,
         ]
         .into_iter()
         .enumerate()
@@ -418,6 +309,8 @@ impl Stages {
             + self.input_upload_us
             + self.result_wait_us
             + self.download_us
+            + self.memory_hold_us
+            + self.discarded_run_us
     }
 }
 
@@ -431,7 +324,7 @@ pub fn hashing_composition_us(raw_us: i64, included_in_finalize: bool) -> i64 {
     if included_in_finalize { 0 } else { raw_us }
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, bincode::Encode, bincode::Decode)]
 pub struct CacheHit {
     pub bytes: Option<i64>,
     pub restore_us: Option<i64>,
@@ -442,7 +335,16 @@ pub struct CacheHit {
 /// instrumented producer records inside the upload span, plus the
 /// input-digest classification. Present only on captures made with the
 /// round-3 instrumentation (2026-08-29).
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    bincode::Encode,
+    bincode::Decode
+)]
 pub struct UploadSub {
     /// waiting for the client-side upload permit (buck2's `cas_semaphore`)
     pub sem_wait_us: i64,
@@ -491,7 +393,7 @@ impl UploadSub {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, bincode::Encode, bincode::Decode)]
 pub struct EvArgs {
     /// Whether this action's optional fields were successfully decoded.
     pub decoded: bool,
@@ -563,7 +465,7 @@ pub struct EvArgs {
 }
 
 /// The side of a hybrid race that buck2 cancelled when the other side finished.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub struct CancelledAttempt {
     /// `true` for the local attempt (`Local.*` stages), `false` for the remote one (`Re.*`).
     pub local: bool,
@@ -582,7 +484,7 @@ impl CancelledAttempt {
 }
 
 /// One discarded attempt of an action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub struct Attempt {
     pub dur_recorded: bool,
     pub start_recorded: bool,
@@ -610,9 +512,6 @@ pub struct MetaRec {
 }
 
 impl MetaRec {
-    pub fn get(&self, k: &str) -> Option<&serde_json::Value> {
-        self.args.get(k)
-    }
     pub fn i(&self, k: &str) -> Option<i64> {
         self.args.get(k).and_then(|v| v.as_i64())
     }
@@ -644,10 +543,11 @@ pub struct Extras {
 
 impl EvArgs {
     /// Gives every index this holds into `Extras::srcs` and `Extras::labels` its number in
-    /// other tables: `srcs[old]` and `labels[old]` are the new numbers. A field that holds
-    /// such an index has to be renumbered here.
-    fn renumber(&mut self, srcs: &[u32], labels: &[u32]) {
-        let src = |old: &mut u32| *old = srcs[*old as usize];
+    /// other tables: `src` and `label` give the new number of an old one, and are asked in
+    /// the order in which reading the row met the names. A field that holds such an index
+    /// has to be renumbered here.
+    fn renumber(&mut self, mut src: impl FnMut(u32) -> u32, label: impl FnOnce(u32) -> u32) {
+        let mut src = |old: &mut u32| *old = src(*old);
         if let Some(old) = &mut self.src {
             src(old);
         }
@@ -659,7 +559,7 @@ impl EvArgs {
         }
         self.attempt_status.iter_mut().for_each(src);
         if let Some(old) = &mut self.label {
-            *old = labels[*old as usize];
+            *old = label(*old);
         }
     }
 }
@@ -695,6 +595,8 @@ struct JStages {
     download_us: Option<i64>,
     rtt_us: Option<i64>,
     daemon_us: Option<i64>,
+    memory_hold_us: Option<i64>,
+    discarded_run_us: Option<i64>,
 }
 
 /// Execution attributable to this capture, rather than the original
@@ -939,6 +841,8 @@ impl JArgs<'_> {
                 &mut s.download_us,
                 &mut s.rtt_us,
                 &mut s.daemon_us,
+                &mut s.memory_hold_us,
+                &mut s.discarded_run_us,
             ] {
                 counter(value, true);
             }
@@ -1064,11 +968,13 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
                 st.download_us,
                 st.rtt_us,
                 st.daemon_us,
+                st.memory_hold_us,
+                st.discarded_run_us,
             ]
             .iter()
             .enumerate()
-            .fold(0u16, |mask, (i, value)| {
-                mask | (u16::from(value.is_some()) << i)
+            .fold(0u32, |mask, (i, value)| {
+                mask | (u32::from(value.is_some()) << i)
             });
             if measured_mask == 0
                 && a.re
@@ -1100,6 +1006,8 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
                 download_us: st.download_us.unwrap_or(0),
                 rtt_us: st.rtt_us.unwrap_or(0),
                 daemon_us: st.daemon_us.unwrap_or(0),
+                memory_hold_us: st.memory_hold_us.unwrap_or(0),
+                discarded_run_us: st.discarded_run_us.unwrap_or(0),
             })
         });
         if let Some(re) = &a.re {
@@ -1215,7 +1123,8 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
         );
         e.wall_time_us = a.wall_time_us;
         if r.cat == Some("recipe") {
-            ty = Some(classify_type(a.src.as_deref().unwrap_or(""), name));
+            let category = a.src.as_deref().unwrap_or_default();
+            ty = Some(crate::parse::kind_name(category, name));
         }
     }
     (e, ty)
@@ -1284,13 +1193,53 @@ impl RowsForAnalyses {
                     // sanitize counts durable RE rejection markers, including
                     // those the repair just added. Count every field once.
                     self.rejected_fields += repaired.unmarked_rejections;
-                    serde_json::from_str::<JRow>(&repaired.text)
+                    serde_json::from_str::<JRow>(&repaired.row)
                 } else {
                     Err(error)
                 }
             }
         };
-        let mut r = parsed.ok()?;
+        self.row(parsed.ok()?, place, || {
+            // The same text the row was parsed from, repaired if it needed to be.
+            let text = repaired.as_ref().map_or(s, |fixed| fixed.row.as_str());
+            let row = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            Some(row.get("args").cloned().unwrap_or(serde_json::Value::Null))
+        })
+    }
+
+    /// Reads `row`, the row of an action or a phase, straight off the value it was made as.
+    /// For a row as a conversion makes it, this gives what [`Self::line`] gives for the
+    /// row's text.
+    fn value<P>(
+        &mut self,
+        row: &serde_json::Value,
+        place: impl FnOnce() -> Option<P>,
+    ) -> Option<(P, EvArgs, Option<&'static str>)> {
+        let repaired;
+        let read = match JRow::deserialize(row) {
+            Ok(r) => Ok(r),
+            Err(error) => {
+                repaired = crate::parse::repair_optional_args_of(row.clone());
+                if let Some(repaired) = &repaired {
+                    self.rejected_fields += repaired.unmarked_rejections;
+                    JRow::deserialize(&repaired.row)
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        // the header and the footer of a run are read from their text
+        self.row(read.ok()?, place, || None)
+    }
+
+    /// Takes the row `r`, whatever it was read from. `args` gives the whole of the row's
+    /// `args`, and is asked for a row of a run only.
+    fn row<P>(
+        &mut self,
+        mut r: JRow<'_>,
+        place: impl FnOnce() -> Option<P>,
+        args: impl FnOnce() -> Option<serde_json::Value>,
+    ) -> Option<(P, EvArgs, Option<&'static str>)> {
         if let Some(row_args) = &mut r.args {
             self.rejected_fields += row_args.sanitize(&mut self.numeric_total);
         }
@@ -1304,22 +1253,37 @@ impl RowsForAnalyses {
             let (entry, kind) = args_of_row(&r, name, &mut self.named);
             return Some((place, entry, kind));
         }
-        if r.ph == Some("M") && matches!(r.cat, Some("run" | "command-profile")) {
-            // The same text the row was parsed from, repaired if it needed to be.
-            let text = repaired.as_ref().map_or(s, |fixed| fixed.text.as_str());
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-                self.meta.push(MetaRec {
-                    name: r.name.as_deref().unwrap_or("").to_owned(),
-                    ts: r.ts.unwrap_or(0),
-                    args: v.get("args").cloned().unwrap_or(serde_json::Value::Null),
-                });
-            }
+        if r.ph == Some("M")
+            && matches!(r.cat, Some("run" | "command-profile"))
+            && let Some(args) = args()
+        {
+            self.meta.push(MetaRec {
+                name: r.name.as_deref().unwrap_or("").to_owned(),
+                ts: r.ts.unwrap_or(0),
+                args,
+            });
         }
         None
     }
+
+    /// The piece that was read. `args` and `ty` are those of its action rows, in the rows'
+    /// order.
+    fn into_chunk(self, args: Vec<EvArgs>, ty: Vec<&'static str>) -> ChunkForAnalyses {
+        let (srcs, labels) = self.named.into_tables();
+        ChunkForAnalyses {
+            args,
+            ty,
+            srcs,
+            labels,
+            meta: self.meta,
+            seen: self.seen,
+            rejected_fields: self.rejected_fields,
+            numeric_total: self.numeric_total,
+        }
+    }
 }
 
-/// What the analyses keep of one piece of a trace's text, read where the text was made.
+/// What the analyses keep of one piece of a trace's rows, read where the rows were made.
 pub(crate) struct ChunkForAnalyses {
     /// One entry for each action row of the piece, in the rows' order.
     args: Vec<EvArgs>,
@@ -1333,48 +1297,180 @@ pub(crate) struct ChunkForAnalyses {
     numeric_total: i128,
 }
 
-/// Reads a piece of a trace's text, whole rows, for the analyses. `acts` are the action
-/// rows that the trace's own reader made of the same text, in order, each with its place
-/// in the text as its `off`.
-pub(crate) fn chunk_for_analyses(text: &[u8], acts: &[crate::types::Act]) -> ChunkForAnalyses {
-    let mut rows = RowsForAnalyses::default();
-    let mut args = vec![EvArgs::default(); acts.len()];
-    let mut ty = vec!["other"; acts.len()];
-    let mut next = 0;
-    let mut offset = 0u64;
-    for raw in text.split_inclusive(|byte| *byte == b'\n') {
-        let place = || {
-            while acts.get(next).is_some_and(|act| act.off < offset) {
-                next += 1;
-            }
-            acts.get(next)
-                .is_some_and(|act| act.off == offset)
-                .then_some(next)
-        };
-        if let Some((i, entry, kind)) = rows.line(raw, place) {
-            args[i] = entry;
-            if let Some(kind) = kind {
-                ty[i] = kind;
-            }
-        }
-        offset += raw.len() as u64;
+/// The kinds of thing built, as a conversion file keeps them: each as its place here, so a new
+/// kind goes at the end. No action is an `archive` any more, which is a `library`: the name
+/// keeps its place so that the others keep theirs.
+const BUILD_TYPES: [&str; 7] = [
+    "generated",
+    "script",
+    "library",
+    "binary",
+    "archive",
+    "object",
+    "other",
+];
+
+/// A [`ChunkForAnalyses`] of action rows as a conversion file keeps it: the entries, the
+/// kind of thing each built, the chunk's two tables of names and its three counts.
+pub(crate) type SavedChunk = (
+    Vec<EvArgs>,
+    Vec<u8>,
+    Vec<String>,
+    Vec<String>,
+    usize,
+    usize,
+    i128,
+);
+
+impl ChunkForAnalyses {
+    /// This chunk as a conversion file keeps it. Rows of runs are not kept: a chunk of
+    /// action rows has none.
+    pub(crate) fn saved(&self) -> impl bincode::Encode + '_ {
+        let kinds: Vec<u8> = self
+            .ty
+            .iter()
+            .map(|kind| {
+                let place = BUILD_TYPES.iter().position(|known| known == kind);
+                place.expect("should be a kind that `parse::kind_of` gives") as u8
+            })
+            .collect();
+        (
+            &self.args,
+            kinds,
+            &self.srcs,
+            &self.labels,
+            self.seen,
+            self.rejected_fields,
+            self.numeric_total,
+        )
     }
-    let (srcs, labels) = rows.named.into_tables();
-    ChunkForAnalyses {
-        args,
-        ty,
-        srcs,
-        labels,
-        meta: rows.meta,
-        seen: rows.seen,
-        rejected_fields: rows.rejected_fields,
-        numeric_total: rows.numeric_total,
+
+    /// The chunk that was kept as `saved`. `None` for what no chunk is kept as.
+    pub(crate) fn of_saved(saved: SavedChunk) -> Option<Self> {
+        let (args, kinds, srcs, labels, seen, rejected_fields, numeric_total) = saved;
+        let ty: Vec<&'static str> = kinds
+            .iter()
+            .map(|kind| BUILD_TYPES.get(usize::from(*kind)).copied())
+            .collect::<Option<_>>()?;
+        (ty.len() == args.len()).then_some(ChunkForAnalyses {
+            args,
+            ty,
+            srcs,
+            labels,
+            meta: Vec::new(),
+            seen,
+            rejected_fields,
+            numeric_total,
+        })
+    }
+}
+
+impl Extras {
+    /// This table of `tr`, less its rows of runs, as chunks of at most `rows` action rows in
+    /// the order of the trace's rows. An [`ExtrasFromChunks`] that takes what
+    /// [`chunk_for_analyses`] makes of `other_rows`, the text of the trace's rows that are
+    /// not rows of actions, and then these chunks, makes the table again.
+    pub(crate) fn chunks<'a>(
+        &'a self,
+        tr: &'a Trace,
+        rows: usize,
+        other_rows: &[u8],
+    ) -> impl Iterator<Item = ChunkForAnalyses> + 'a {
+        /// The number in a chunk's own table of the name that is `old` in `all`.
+        fn own(
+            old: u32,
+            numbers: &mut FxHashMap<u32, u32>,
+            names: &mut Vec<String>,
+            all: &[String],
+        ) -> u32 {
+            *numbers.entry(old).or_insert_with(|| {
+                names.push(all[old as usize].clone());
+                names.len() as u32 - 1
+            })
+        }
+        let mut in_row_order = vec![0u32; tr.acts.len()];
+        for (at, act) in tr.acts.iter().enumerate() {
+            in_row_order[act.seq as usize] = at as u32;
+        }
+        // A rejected field is counted once, in the rows it was read from.
+        let in_other_rows = chunk_for_analyses(other_rows).rejected_fields;
+        let mut rejected_fields = self.rejected_fields.saturating_sub(in_other_rows);
+        (0..in_row_order.len())
+            .step_by(rows.max(1))
+            .map(move |from| {
+                let acts = &in_row_order[from..in_row_order.len().min(from + rows.max(1))];
+                let (mut srcs, mut labels) = (Vec::new(), Vec::new());
+                let (mut src_numbers, mut label_numbers) =
+                    (FxHashMap::default(), FxHashMap::default());
+                let args: Vec<EvArgs> = acts
+                    .iter()
+                    .map(|&at| {
+                        let mut entry = self.args[at as usize].clone();
+                        entry.renumber(
+                            |old| own(old, &mut src_numbers, &mut srcs, &self.srcs),
+                            |old| own(old, &mut label_numbers, &mut labels, &self.labels),
+                        );
+                        entry
+                    })
+                    .collect();
+                ChunkForAnalyses {
+                    ty: acts.iter().map(|&at| self.ty[at as usize]).collect(),
+                    seen: args.iter().filter(|entry| entry.decoded).count(),
+                    args,
+                    srcs,
+                    labels,
+                    meta: Vec::new(),
+                    rejected_fields: std::mem::take(&mut rejected_fields),
+                    numeric_total: 0,
+                }
+            })
+    }
+}
+
+/// Reads, for the analyses, a piece of a trace's text that holds no row of an action: the
+/// rows before those of the actions, or the rows after them.
+pub(crate) fn chunk_for_analyses(text: &[u8]) -> ChunkForAnalyses {
+    let mut rows = RowsForAnalyses::default();
+    for raw in text.split_inclusive(|byte| *byte == b'\n') {
+        rows.line(raw, || None::<()>);
+    }
+    rows.into_chunk(Vec::new(), Vec::new())
+}
+
+/// The rows of actions and phases of one piece of a trace, read for the analyses where they
+/// are made: each straight off the value it was made as, with no text between.
+#[derive(Default)]
+pub(crate) struct ValuesForAnalyses {
+    rows: RowsForAnalyses,
+    args: Vec<EvArgs>,
+    ty: Vec<&'static str>,
+}
+
+impl ValuesForAnalyses {
+    /// Reads `row`. `taken` says whether the trace's own reader made an action row of it
+    /// (`parse::ChunkOut::take_value`): it then has an entry here, after those of the rows
+    /// before it.
+    pub(crate) fn take(&mut self, row: &serde_json::Value, taken: bool) {
+        let read = self.rows.value(row, || taken.then_some(()));
+        if taken {
+            let (entry, kind) = match read {
+                Some(((), entry, kind)) => (entry, kind),
+                None => (EvArgs::default(), None),
+            };
+            self.args.push(entry);
+            self.ty.push(kind.unwrap_or("other"));
+        }
+    }
+
+    /// What was read, once the last row of the piece is.
+    pub(crate) fn finish(self) -> ChunkForAnalyses {
+        self.rows.into_chunk(self.args, self.ty)
     }
 }
 
 /// The per-action table of a trace whose rows are read piece by piece where they are made.
-/// The pieces are taken in the order of the trace's text, and the table is the one that a
-/// read of the same text from a file gives.
+/// The pieces are taken in the order of the trace's rows, and the table is the one that a
+/// read of the same rows from a file gives.
 pub(crate) struct ExtrasFromChunks {
     started: std::time::Instant,
     /// The entries in the order of the rows.
@@ -1413,7 +1509,7 @@ impl ExtrasFromChunks {
         let srcs = numbers(chunk.srcs, &mut self.rows.named.srcs);
         let labels = numbers(chunk.labels, &mut self.rows.named.labels);
         for entry in &mut chunk.args {
-            entry.renumber(&srcs, &labels);
+            entry.renumber(|old| srcs[old as usize], |old| labels[old as usize]);
         }
         self.args.append(&mut chunk.args);
         self.ty.append(&mut chunk.ty);
@@ -1500,9 +1596,13 @@ fn each_row_once(tr: &Trace) -> bool {
     })
 }
 
-/// Re-read the trace file for the analysis-only args. One sequential
-/// pass with a narrow serde struct; rows are matched to `Trace::acts`
-/// by the byte offset the first parse recorded.
+/// The per-action table of a trace. A trace of a conversion file has it in that file, in
+/// chunks.
+///
+/// Test support: for a trace that [`crate::parse::parse`] read from a trace JSON, as the
+/// fixtures of the tests are, that file is read again for the analysis-only args: one
+/// sequential pass with a narrow serde struct; rows are matched to `Trace::acts` by the
+/// byte offset the first parse recorded. Nothing that the program opens is such a trace.
 ///
 /// A trace that is in no file was not read from one: its table is made while the trace is
 /// (`loading::load`), and asking here is refused in `Extras::source_error`.
@@ -1540,6 +1640,15 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
             load_ms: t0.elapsed().as_millis(),
         }
     };
+    if let Some(file) = tr.conversion() {
+        return file.table(tr, cancel).unwrap_or_else(|error| {
+            failed(
+                vec![EvArgs::default(); n],
+                vec!["other"; n],
+                format!("{error:#}"),
+            )
+        });
+    }
     let mut args: Vec<EvArgs> = vec![EvArgs::default(); n];
     let mut ty: Vec<&'static str> = vec!["other"; n];
     if !tr.rows_are_in_a_file() {
@@ -1687,15 +1796,6 @@ impl<'a> Facts<'a> {
             .copied()
             .unwrap_or("other")
     }
-    #[inline]
-    pub fn why(&self, e: u32) -> Option<&str> {
-        let w = self.act(e).why;
-        if w == NO_STR {
-            None
-        } else {
-            Some(&self.tr.whys[w as usize])
-        }
-    }
 }
 
 // ===================================================================
@@ -1771,22 +1871,16 @@ pub struct OverviewFacts {
 }
 
 pub fn overview_facts(f: &Facts) -> OverviewFacts {
-    let t0r = f.sel.iter().map(|&e| f.ts(e)).min().unwrap_or(0);
-    let t1r = f.sel.iter().map(|&e| f.ts(e) + f.dur(e)).max().unwrap_or(0);
+    let selected = f.tr.selected_summary(f.run.as_deref());
     let (start, end) = run_bounds(&f.x.meta, f.run.as_deref());
-    let nfail = f
-        .sel
-        .iter()
-        .filter(|&&e| f.act(e).flags & F_FAILED != 0)
-        .count();
     OverviewFacts {
         start,
         end,
-        t0: t0r + f.tr.t0_abs,
-        span: t1r - t0r,
+        t0: f.sel.iter().map(|&e| f.ts(e)).min().unwrap_or(0) + f.tr.t0_abs,
+        span: selected.span_us,
         busy: f.sel.iter().map(|&e| f.dur(e)).sum(),
         nwork: f.sel.len(),
-        nfail,
+        nfail: selected.failed,
     }
 }
 
@@ -1797,6 +1891,486 @@ pub struct OverviewRow {
     pub value: String,
     /// `"critical_path" | "stall_audit" | "breakdown"`
     pub link: Option<&'static str>,
+}
+
+/// How a test case ended, in plain words, by the name of its status in a trace's rows.
+pub fn test_status_words(status: &str) -> String {
+    match status {
+        "pass" => "passed",
+        "fail" => "failed",
+        "skip" => "skipped",
+        "timeout" => "timed out",
+        "infra_failure" => "infra failure",
+        "listing_success" => "listing succeeded",
+        "listing_failed" => "listing failed",
+        "not_set" => "not set",
+        other => return other.replace('_', " "),
+    }
+    .to_owned()
+}
+
+/// The statuses that say a test case itself failed.
+const FAILED_TEST_STATUSES: [&str; 3] = ["fail", "fatal", "timeout"];
+
+/// How many test cases ended in each way, in words: "329 passed, 1 failed". `statuses` has
+/// the count of each status under its name, as a trace's rows carry them, and `cases` is how
+/// many test cases were to run: those that have no result are said last.
+pub fn test_counts_text(statuses: &serde_json::Value, cases: i64) -> String {
+    const FIRST: [&str; 6] = ["pass", "fail", "fatal", "timeout", "skip", "omitted"];
+    let counts: Vec<(&str, i64)> = statuses
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(status, n)| Some((status.as_str(), n.as_i64()?)))
+        .collect();
+    let said =
+        |(status, n): &(&str, i64)| format!("{} {}", fmt_n(*n as f64), test_status_words(status));
+    let mut parts: Vec<String> = FIRST
+        .iter()
+        .filter_map(|first| counts.iter().find(|(status, _)| status == first))
+        .map(said)
+        .collect();
+    parts.extend(
+        counts
+            .iter()
+            .filter(|(status, _)| !FIRST.contains(status))
+            .map(said),
+    );
+    let with_a_result: i64 = counts.iter().map(|(_, n)| n).sum();
+    if cases > with_a_result {
+        parts.push(format!(
+            "{} with no result",
+            fmt_n((cases - with_a_result) as f64)
+        ));
+    }
+    parts.join(", ")
+}
+
+/// A count with what is counted, in the singular for one: "1 test case", "330 test cases".
+fn counted(n: i64, one: &str, many: &str) -> String {
+    format!("{} {}", fmt_n(n as f64), if n == 1 { one } else { many })
+}
+
+/// A time for a sentence about tests: seconds to one decimal, and whole seconds from a
+/// thousand up ("70.6s", "10,627s").
+pub(crate) fn about_secs(us: i64) -> String {
+    let secs = us as f64 / 1e6;
+    if secs >= 1000.0 {
+        format!("{}s", crate::humanize::count(secs.round() as u64))
+    } else {
+        format!("{}s", crate::humanize::num1(secs))
+    }
+}
+
+/// What the overview says of the tests of a `buck2 test` command.
+pub struct TestsOverview {
+    /// How many test processes ran how many test cases, with how the cases ended, and how
+    /// many test listings there were: what the `Tests` row starts with.
+    pub ran: String,
+    /// The `Tests` row.
+    pub row: String,
+    /// What the test session is called, which is usually a link to it.
+    pub session: Option<String>,
+    /// How many test cases failed.
+    pub failed: i64,
+    /// What the time from the first start of a test to the last end of one is called, and
+    /// how long it is.
+    pub window: Option<(&'static str, i64)>,
+}
+
+/// What `tests` says for the overview: it is what the footer of a run says of the tests of
+/// its command, and is nothing for a command that ran none. Times are told from `origin`,
+/// the start of the command.
+///
+/// Test processes ran, at once and together, for as long as their own commands executed. A
+/// process's bar on the timeline is longer: it starts with the wait for a slot.
+pub fn tests_overview(tests: Option<&serde_json::Value>, origin: i64) -> Option<TestsOverview> {
+    let tests = tests?;
+    let n = |key: &str| tests.get(key).and_then(serde_json::Value::as_i64);
+    let processes = n("processes").unwrap_or(0);
+    let listings = n("listings").unwrap_or(0);
+    let cases = n("cases").unwrap_or(0);
+    let statuses = tests.get("statuses").unwrap_or(&serde_json::Value::Null);
+
+    let mut ran = if processes == 0 {
+        "No test process ran".to_owned()
+    } else {
+        let counts = test_counts_text(statuses, cases);
+        format!(
+            "{} ran {}{}",
+            counted(processes, "test process", "test processes"),
+            counted(cases, "test case", "test cases"),
+            if counts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({counts})")
+            }
+        )
+    };
+    ran.push_str(&match listings {
+        0 => "; no test listing".to_owned(),
+        n => format!("; {}", counted(n, "test listing", "test listings")),
+    });
+    let mut row = format!("{ran}.");
+    if let Some(cached) = n("cached").filter(|cached| *cached > 0) {
+        row.push_str(&format!(
+            " {} of the processes {} served by a cache and did not run.",
+            fmt_n(cached as f64),
+            if cached == 1 { "was" } else { "were" }
+        ));
+    }
+    let one = processes == 1;
+    // For as long as their commands executed, or else from the first start to the last end.
+    // Where a cache served every process, none ran.
+    let all_cached = n("cached") == Some(processes);
+    let from_to = n("ran_start_us")
+        .zip(n("ran_end_us"))
+        .or_else(|| n("process_start_us").zip(n("process_end_us")))
+        .filter(|_| !all_cached);
+    if let Some((start, end)) = from_to {
+        row.push_str(&format!(
+            " {} ran from +{} to +{}",
+            if one { "It" } else { "Processes" },
+            about_secs(start.saturating_sub(origin).max(0)),
+            about_secs(end.saturating_sub(origin).max(0)),
+        ));
+        if let Some(most) = n("at_once").filter(|_| !one) {
+            row.push_str(&format!(", up to {} at once", fmt_n(most as f64)));
+        }
+        row.push('.');
+    }
+    let took = n("process_us").map(|us| {
+        if one {
+            format!("It took {}", about_secs(us))
+        } else {
+            format!("They took {} together", about_secs(us))
+        }
+    });
+    let cases_took = n("case_us").map(|us| {
+        format!(
+            "the test cases themselves took {} as the test framework reports them",
+            about_secs(us)
+        )
+    });
+    match (took, cases_took) {
+        (Some(took), Some(cases_took)) => row.push_str(&format!(" {took}; {cases_took}.")),
+        (Some(took), None) => row.push_str(&format!(" {took}.")),
+        (None, Some(cases_took)) => row.push_str(&format!(" T{}.", &cases_took[1..])),
+        (None, None) => {}
+    }
+    // how `results` results say that they ended, from the counts under `key`: for one result,
+    // the one word
+    let said = |key: &str, results: i64| {
+        let said = tests
+            .get(key)
+            .and_then(|statuses| Some((statuses, statuses.as_object()?.keys().next()?)));
+        match said {
+            Some((_, status)) if results == 1 => format!(" ({})", test_status_words(status)),
+            Some((statuses, _)) => format!(" ({})", test_counts_text(statuses, 0)),
+            None => String::new(),
+        }
+    };
+    if let Some(lost) = n("unattributed").filter(|lost| *lost > 0) {
+        row.push_str(&format!(
+            " {}{} matched no test process.",
+            counted(lost, "more test result", "more test results"),
+            said("unattributed_statuses", lost)
+        ));
+    }
+    if let Some(whole) = n("whole").filter(|whole| *whole > 0) {
+        let is = if whole == 1 { "is" } else { "are" };
+        row.push_str(&format!(
+            " {}{} {is} of a whole process or listing, not of a test case, and {is} not \
+             counted here.",
+            counted(whole, "result", "results"),
+            said("whole_statuses", whole)
+        ));
+    }
+    if let Some(torn) = n("torn").filter(|torn| *torn > 0) {
+        row.push_str(&format!(
+            " {} left out.",
+            counted(
+                torn,
+                "test with no recorded end (cancelled, or cut short by the log) is",
+                "tests with no recorded end (cancelled, or cut short by the log) are"
+            )
+        ));
+    }
+    Some(TestsOverview {
+        ran,
+        row,
+        session: tests
+            .get("session")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        failed: FAILED_TEST_STATUSES
+            .iter()
+            .filter_map(|status| statuses.get(status)?.as_i64())
+            .sum(),
+        window: n("start_us").zip(n("end_us")).map(|(start, end)| {
+            // which of the two the first test to start is, and the last to end
+            let listing_first = n("process_start_us").is_none_or(|first| start < first);
+            let listing_last = n("process_end_us").is_none_or(|last| last < end);
+            let called = match (listing_first, listing_last) {
+                (true, false) => "first test listing to last test process",
+                (false, false) if one => "the test process",
+                (false, false) => "first to last test process",
+                (true, true) if listings == 1 => "the test listing",
+                (true, true) => "first to last test listing",
+                (false, true) => "first test process to last test listing",
+            };
+            (called, end.saturating_sub(start))
+        }),
+    })
+}
+
+/// The rows that [`tests_overview`] gives an overview: `Tests`, and `Test session` where the
+/// log names one.
+pub fn tests_rows(tests: TestsOverview) -> Vec<OverviewRow> {
+    let row = |key, value| OverviewRow {
+        key,
+        value,
+        link: None,
+    };
+    std::iter::once(row("Tests", tests.row))
+        .chain(tests.session.map(|session| row("Test session", session)))
+        .collect()
+}
+
+/// What the overview says of buck2's memory-pressure scheduler.
+pub struct GuardOverview {
+    /// What the scheduler did, as a sentence with no full stop: how many commands it held
+    /// back, stopped or froze. `None` where it held none.
+    pub did: Option<String>,
+    /// The `Memory holds` row.
+    pub row: String,
+    /// How long commands were held in all, and how much running was discarded.
+    pub held_us: i64,
+    pub discarded_us: i64,
+}
+
+/// What `guard` says for the overview: it is what the footer of a run says of the
+/// scheduler. It is nothing for a log in which the scheduler decided nothing, whether the
+/// log has readings of memory or no event at all: an ordinary command has no such row.
+pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview> {
+    let guard = guard?;
+    let n = |key: &str| {
+        guard
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let decisions = n("decisions");
+    if decisions == 0 {
+        return None;
+    }
+    let (delayed, stopped, frozen) = (n("delayed_start"), n("stopped"), n("frozen"));
+    let (held_us, discarded_us) = (n("held_us"), n("discarded_us"));
+    // what was held: tests, actions, or some of each
+    let (one, many) = match (n("tests") > 0, n("actions") > 0) {
+        (true, false) => ("test process", "test processes"),
+        (false, true) => ("action", "actions"),
+        _ => ("command", "commands"),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    // what the count is of is said once, by the first of the parts
+    let which = |parts: &[String], count: i64| {
+        if parts.is_empty() {
+            counted(count, one, many)
+        } else {
+            fmt_n(count as f64)
+        }
+    };
+    if delayed > 0 {
+        let which = which(&parts, delayed);
+        let they = if delayed == 1 { "it" } else { "they" };
+        parts.push(format!("held back {which} before {they} started"));
+    }
+    if stopped > 0 {
+        let which = which(&parts, stopped);
+        let (were, them) = if stopped == 1 {
+            ("was", "it")
+        } else {
+            ("were", "them")
+        };
+        parts.push(format!(
+            "stopped {which} that {were} running, to start {them} again"
+        ));
+    }
+    if frozen > 0 {
+        let which = which(&parts, frozen);
+        parts.push(format!("froze {which} for {}", about_secs(n("frozen_us"))));
+    }
+    let did = match parts.as_slice() {
+        [] => None,
+        [one] => Some(format!("buck2 {one} (memory pressure)")),
+        // the part about what was stopped has a comma of its own
+        [first, second] if first.contains(',') => {
+            Some(format!("buck2 {first}, and {second} (memory pressure)"))
+        }
+        [first, second] => Some(format!("buck2 {first} and {second} (memory pressure)")),
+        [first, rest @ ..] => Some(format!(
+            "buck2 {first}, {}, and {} (memory pressure)",
+            rest[..rest.len() - 1].join(", "),
+            rest[rest.len() - 1]
+        )),
+    };
+    // Of the decisions that were given to no row: those that name a command that several
+    // rows ran at that time, and those that are about a command with no row at all.
+    let ambiguous = n("ambiguous");
+    let no_row = n("unmatched") - ambiguous;
+    let mut row = match &did {
+        Some(did) => {
+            let they = if n("tests") + n("actions") == 1 {
+                "It was"
+            } else {
+                "They were"
+            };
+            let mut row = format!("{did}. {they} held for {} in all", about_secs(held_us));
+            if discarded_us > 0 {
+                row.push_str(&format!(
+                    "; {} of running was discarded",
+                    about_secs(discarded_us)
+                ));
+            }
+            row + "."
+        }
+        // The scheduler decided something, and none of it made a hold of a row. Where no
+        // decision is about a row at all, the commands it held are ones that this log does
+        // not see end: a log that is cut short has them.
+        None => format!(
+            "buck2's scheduler decided {} to hold back, stop or start a command again{}",
+            counted(decisions, "time", "times"),
+            if no_row == decisions {
+                "; none is about a command that this log sees end."
+            } else {
+                "."
+            }
+        ),
+    };
+    // buck2 sends each decision to every command that is running, so a decision about
+    // another command's action is in this log too, and fits no row
+    let more = if did.is_some() { "more " } else { "" };
+    let about_no_row = (
+        format!(
+            "{more}decision is about a command that this log has no row for: another command \
+             of the same daemon, or one with no recorded end"
+        ),
+        format!(
+            "{more}decisions are about commands that this log has no row for: another \
+             command of the same daemon, or one with no recorded end"
+        ),
+    );
+    let of_several = (
+        format!(
+            "{more}decision names a command that several rows ran at that time, and was \
+             given to none"
+        ),
+        format!(
+            "{more}decisions name a command that several rows ran at that time, and were \
+             given to none"
+        ),
+    );
+    // where every decision is about no row, that is said already
+    let no_row_to_say = if did.is_none() && no_row == decisions {
+        0
+    } else {
+        no_row
+    };
+    for (count, one, many) in [
+        (
+            no_row_to_say,
+            about_no_row.0.as_str(),
+            about_no_row.1.as_str(),
+        ),
+        (ambiguous, of_several.0.as_str(), of_several.1.as_str()),
+        (
+            n("unpaired"),
+            "decision has no counterpart in the log, and made no hold",
+            "decisions have no counterpart in the log, and made no hold",
+        ),
+        (
+            n("other_command"),
+            "event was of another command, and was not read",
+            "events were of another command, and were not read",
+        ),
+        (
+            n("unknown"),
+            "event was of a kind that is not known here",
+            "events were of a kind that is not known here",
+        ),
+    ] {
+        if count > 0 {
+            row.push_str(&format!(" {}.", counted(count, one, many)));
+        }
+    }
+    let bytes = |key: &str| guard.get(key).and_then(serde_json::Value::as_f64);
+    if let Some(peak) = bytes("peak_memory") {
+        // The figure is all that is charged to buck2's control group, and part of it is
+        // file cache that the kernel gives up as soon as memory is short.
+        row.push_str(&format!(
+            " The most memory charged to buck2 and what it ran was {}",
+            fmt_bytes_f(peak)
+        ));
+        if let Some(cache) = bytes("peak_memory_cache") {
+            row.push_str(&format!(
+                ", of which {} was file cache that the kernel can drop",
+                fmt_bytes_f(cache)
+            ));
+        }
+        match n("peak_memory_of") {
+            0 => {}
+            of => row.push_str(&format!(
+                " (the highest of {})",
+                counted(of, "reading", "readings")
+            )),
+        }
+        row.push('.');
+    }
+    if guard.get("suspension").and_then(serde_json::Value::as_str) == Some("disabled") {
+        row.insert_str(
+            0,
+            "buck2's memory-pressure scheduler was switched off for this command. ",
+        );
+    }
+    Some(GuardOverview {
+        did,
+        row,
+        held_us,
+        discarded_us,
+    })
+}
+
+/// What the overview says of the rows of a command's own steps, where a step may have no
+/// row: `steps` is what the footer of the run says of the rows, and `dropped` is how many
+/// spans the command profile, which the rows are made from, did not keep. Nothing where
+/// every step has its row.
+pub fn steps_overview(steps: Option<&serde_json::Value>, dropped: u64) -> Option<String> {
+    let n = |key: &str| {
+        steps
+            .and_then(|steps| steps.get(key))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let (rows, left_out) = (n("rows"), n("left_out"));
+    let mut said = Vec::new();
+    if left_out > 0 {
+        said.push(format!(
+            "The timeline has the {} longest steps of the command, and {} more are left \
+             out: a trace has rows for {} steps at most.",
+            fmt_n(rows as f64),
+            fmt_n(left_out as f64),
+            fmt_n(rows as f64)
+        ));
+    }
+    if dropped > 0 {
+        said.push(format!(
+            "The command profile, which the steps are read from, did not keep {} of what \
+             the command did: a step among them is not on the timeline.",
+            counted(dropped as i64, "span", "spans")
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// `re.sub(r"\.tmp\.\w+\.\w+$", "", p)` — buck2 atomic-save temp names.
@@ -1898,6 +2472,10 @@ pub fn overview_rows(
         }
     };
     let totals = run_totals(meta, f.run.as_deref());
+    let tests = tests_overview(
+        end.and_then(|e| e.args.get("tests")),
+        start.map_or(f.tr.t0_abs, |m| m.ts),
+    );
 
     let mut result;
     let wall;
@@ -1912,11 +2490,28 @@ pub fn overview_rows(
                 Outcome::Unknown => "unknown — no reliable command outcome was recorded".to_owned(),
             };
             wall = match start {
-                Some(st0) if e.ts >= st0.ts => format!(
-                    "{}  (first-to-last action: {}; remaining time is outside that action window)",
-                    fmt_dur(e.ts - st0.ts),
-                    fmt_dur(o.span),
-                ),
+                Some(st0) if e.ts >= st0.ts => match tests.as_ref().and_then(|t| t.window) {
+                    Some((window, us)) if o.nwork == 0 => format!(
+                        "{}  (no action ran; {window}: {}; remaining time is outside that)",
+                        fmt_dur(e.ts - st0.ts),
+                        about_secs(us),
+                    ),
+                    Some((window, us)) => format!(
+                        "{}  (first-to-last action: {}; {window}: {}; remaining time is outside \
+                         both)",
+                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(o.span),
+                        about_secs(us),
+                    ),
+                    // a command with no action and no test has no window of either to say
+                    None if o.nwork == 0 => format!("{}  (no action ran)", fmt_dur(e.ts - st0.ts)),
+                    None => format!(
+                        "{}  (first-to-last action: {}; remaining time is outside that action \
+                         window)",
+                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(o.span),
+                    ),
+                },
                 Some(_) => "unavailable: run_end precedes run_start".to_owned(),
                 None => fmt_dur(o.span),
             };
@@ -1929,6 +2524,9 @@ pub fn overview_rows(
     }
     if o.nfail != 0 {
         result.push_str(&format!("; {} failed action(s)", o.nfail));
+    }
+    if let Some(failed) = tests.as_ref().map(|t| t.failed).filter(|n| *n != 0) {
+        result.push_str(&format!("; {failed} failed test case(s)"));
     }
     let par = if o.span != 0 {
         o.busy as f64 / o.span as f64
@@ -2003,6 +2601,38 @@ pub fn overview_rows(
             link: Some("breakdown"),
         },
     ];
+    // a command that ran no action has no time of actions to sum, and no path through them
+    let no_action = o.nwork == 0;
+    if no_action {
+        rows.retain(|row| row.key != "Action wall sum");
+    }
+    let held = guard_overview(end.and_then(|e| e.args.get("guard"))).map(|held| OverviewRow {
+        key: "Memory holds",
+        value: held.row,
+        link: None,
+    });
+    let run = f.tr.run_named(f.run.as_deref());
+    let dropped = run
+        .and_then(|run| run.command_profile.as_ref())
+        .map_or(0, |profile| profile.dropped_lifecycle);
+    let steps = end.and_then(|e| e.args.get("steps"));
+    let steps = steps_overview(steps, dropped).map(|value| OverviewRow {
+        key: "Command steps",
+        value,
+        link: None,
+    });
+    let after = rows
+        .iter()
+        .position(|r| r.key == "Actions run")
+        .map_or(rows.len(), |i| i + 1);
+    rows.splice(
+        after..after,
+        tests
+            .into_iter()
+            .flat_map(tests_rows)
+            .chain(held)
+            .chain(steps),
+    );
     // What the build was called on the command line. The titlebar shows
     // this (elided); here it is in full, because a 50-target build has no
     // short name and the user still needs to know which targets they are
@@ -2124,25 +2754,27 @@ pub fn overview_rows(
             link: None,
         });
     }
-    rows.push(match cp {
-        Some(c) => OverviewRow {
-            key: "Action model CP",
-            value: format!(
-                "{} over {} steps — longest path over recorded action dependencies and \
+    rows.extend((!no_action).then(|| {
+        match cp {
+            Some(c) => OverviewRow {
+                key: "Action model CP",
+                value: format!(
+                    "{} over {} steps — longest path over recorded action dependencies and \
                  action durations; not the command-wide critical path reported by Buck.",
-                fmt_dur(c.cp_us),
-                c.entries.len(),
-            ),
-            link: Some("critical_path"),
-        },
-        None => OverviewRow {
-            key: "Action model CP",
-            value: "needs the dependency graph (a sibling *-graph.json, or --graph=); \
+                    fmt_dur(c.cp_us),
+                    c.entries.len(),
+                ),
+                link: Some("critical_path"),
+            },
+            None => OverviewRow {
+                key: "Action model CP",
+                value: "needs the dependency graph (recorded with --log-action-graph); \
                     action timestamps alone do not establish dependencies"
-                .to_owned(),
-            link: None,
-        },
-    });
+                    .to_owned(),
+                link: None,
+            },
+        }
+    }));
     // The artifact this window is rendering. It used to be the titlebar,
     // which is where nobody needs a 100-character path; provenance
     // belongs here, next to the rest of the capture's identity.
@@ -2372,7 +3004,7 @@ pub fn rule_sites(f: &Facts, n: usize) -> Vec<RuleSiteRow> {
 }
 
 pub const TOP_MEMORY_COLUMNS: Columns = &[
-    ("peak RSS", 90, 'e'),
+    ("peak memory", 90, 'e'),
     ("target", 280, 'w'),
     ("type", 80, 'w'),
     ("wall", 80, 'e'),
@@ -2962,6 +3594,8 @@ pub struct StallCohort {
     pub t1: i64,
     pub staged_frac: f64,
     pub lost_us: i64,
+    /// members whose record has no stage counters at all
+    pub stageless: usize,
     /// longest member (event index), for click-through
     pub sample: u32,
 }
@@ -3018,6 +3652,7 @@ pub fn stall_audit(f: &Facts) -> StallReport {
                 t1,
                 staged_frac: s as f64 / d.max(1) as f64,
                 lost_us: d - s,
+                stageless: g.iter().filter(|x| f.args(x.0).stages.is_none()).count(),
                 sample,
             }
         })
@@ -3159,13 +3794,397 @@ impl PeerStats {
 
 #[cfg(test)]
 mod tests {
+    /// The figure is the peak memory of a command, as its detail calls it: not a resident
+    /// set size.
+    #[test]
+    fn the_table_of_the_most_memory_calls_the_figure_peak_memory() {
+        assert_eq!(TOP_MEMORY_COLUMNS[0].0, "peak memory");
+    }
+
+    /// What the overview says of buck2's memory-pressure scheduler, for what the footer of
+    /// a run can say of it: what it held, of which kind, and what it decided that made no
+    /// hold of a row.
+    #[test]
+    fn the_overview_says_of_the_steps_of_a_command_only_that_some_have_no_row() {
+        use serde_json::json;
+        // every step has its row: nothing is said
+        assert_eq!(steps_overview(None, 0), None);
+        assert_eq!(
+            steps_overview(Some(&json!({"rows": 14, "left_out": 0})), 0),
+            None
+        );
+        // more steps than a trace has rows for
+        let cut = json!({"rows": 2_000, "left_out": 345});
+        let longest = "The timeline has the 2,000 longest steps of the command, and 345 more \
+                       are left out: a trace has rows for 2,000 steps at most.";
+        assert_eq!(steps_overview(Some(&cut), 0).as_deref(), Some(longest));
+        // A command profile that did not keep all that the command did: a step may be among
+        // what it did not keep, whether the command has a row for a step or none.
+        let dropped = "The command profile, which the steps are read from, did not keep 12 \
+                       spans of what the command did: a step among them is not on the timeline.";
+        let kept = json!({"rows": 3, "left_out": 0});
+        assert_eq!(steps_overview(Some(&kept), 12).as_deref(), Some(dropped));
+        assert_eq!(steps_overview(None, 12).as_deref(), Some(dropped));
+        assert!(
+            steps_overview(None, 1)
+                .unwrap()
+                .contains("did not keep 1 span of what")
+        );
+        // both
+        assert_eq!(
+            steps_overview(Some(&cut), 12),
+            Some(format!("{longest} {dropped}"))
+        );
+    }
+
+    #[test]
+    fn the_overview_of_the_scheduler_has_words_for_tests_for_actions_and_for_both() {
+        use serde_json::json;
+        let said = |guard: serde_json::Value| guard_overview(Some(&guard)).unwrap();
+        const S: i64 = 1_000_000;
+
+        // tests alone: the figures of a real command
+        let tests = said(json!({
+            "decisions": 353,
+            "delayed_start": 233, "stopped": 60, "frozen": 0, "tests": 293, "actions": 0,
+            "held_us": 21_962_100_000i64, "discarded_us": 1_627_800_000i64,
+            "peak_memory": 129_519_992_832u64, "peak_memory_cache": 20_723_168_870u64,
+            "peak_memory_of": 381,
+        }));
+        let did = "buck2 held back 233 test processes before they started and stopped 60 that \
+                   were running, to start them again (memory pressure)";
+        assert_eq!(tests.did.as_deref(), Some(did));
+        assert_eq!(
+            tests.row,
+            format!(
+                "{did}. They were held for 21,962s in all; 1,628s of running was discarded. \
+                 The most memory charged to buck2 and what it ran was 120.6 GiB, of which \
+                 19.3 GiB was file cache that the kernel can drop (the highest of 381 \
+                 readings)."
+            )
+        );
+        assert_eq!(
+            (tests.held_us, tests.discarded_us),
+            (21_962_100_000, 1_627_800_000)
+        );
+
+        // actions alone, and one alone; nothing was discarded, and no memory is read
+        let actions =
+            said(json!({"decisions": 2, "delayed_start": 2, "actions": 2, "held_us": 9 * S}));
+        assert_eq!(
+            actions.row,
+            "buck2 held back 2 actions before they started (memory pressure). They were held \
+             for 9.0s in all."
+        );
+        let one = said(json!({"decisions": 1, "delayed_start": 1, "actions": 1, "held_us": 8 * S}));
+        assert_eq!(
+            one.row,
+            "buck2 held back 1 action before it started (memory pressure). It was held for \
+             8.0s in all."
+        );
+        let one = said(json!({
+            "decisions": 2, "stopped": 1, "tests": 1, "held_us": 20 * S, "discarded_us": S,
+            // one reading, and a figure for the cache that an older footer does not have
+            "peak_memory": 1 << 30, "peak_memory_of": 1,
+        }));
+        assert_eq!(
+            one.row,
+            "buck2 stopped 1 test process that was running, to start it again (memory \
+             pressure). It was held for 20.0s in all; 1.0s of running was discarded. The most \
+             memory charged to buck2 and what it ran was 1.0 GiB (the highest of 1 reading)."
+        );
+
+        // some of each are commands, and what is counted is named once
+        let both = said(json!({
+            "decisions": 10,
+            "stopped": 2, "frozen": 3, "tests": 1, "actions": 4, "held_us": 30 * S,
+            "frozen_us": 12 * S,
+        }));
+        assert_eq!(
+            both.row,
+            "buck2 stopped 2 commands that were running, to start them again, and froze 3 for \
+             12.0s (memory pressure). They were held for 30.0s in all."
+        );
+        let both = said(json!({
+            "decisions": 7,
+            "delayed_start": 5, "frozen": 1, "tests": 1, "actions": 5, "held_us": 30 * S,
+            "frozen_us": 2 * S,
+        }));
+        assert_eq!(
+            both.row,
+            "buck2 held back 5 commands before they started and froze 1 for 2.0s (memory \
+             pressure). They were held for 30.0s in all."
+        );
+        let frozen = said(json!({
+            "decisions": 2, "frozen": 1, "actions": 1, "held_us": 12 * S, "frozen_us": 12 * S,
+        }));
+        assert_eq!(
+            frozen.row,
+            "buck2 froze 1 action for 12.0s (memory pressure). It was held for 12.0s in all."
+        );
+
+        // Readings and no decision: an ordinary command, of which nothing is said. The
+        // footer keeps what was read.
+        let readings = json!({
+            "readings": 110, "decisions": 0, "peak_memory": 127_238_045_696u64,
+            "peak_memory_cache": 86_973_087_744u64, "peak_memory_of": 110,
+        });
+        assert!(guard_overview(Some(&readings)).is_none());
+        // a log with no event of the scheduler: nothing is said
+        assert!(guard_overview(None).is_none());
+    }
+
+    /// A log that is cut short has decisions about commands that have no row in it. The
+    /// overview does not say of such a log that buck2 held no command back, and it does not
+    /// say of a decision that fits no row that something is wrong with the log.
+    #[test]
+    fn decisions_that_made_no_hold_are_said_as_what_they_are() {
+        use serde_json::json;
+        let said = |guard: serde_json::Value| guard_overview(Some(&guard)).unwrap();
+
+        // every decision is about a command that has no row: the figures of a real log
+        // that was cut in half
+        let cut = said(json!({
+            "decisions": 170, "unmatched": 170, "unpaired": 0, "stopped": 0,
+            "peak_memory": 172_973_511_475u64, "peak_memory_cache": 53_687_091_200u64,
+            "peak_memory_of": 190,
+        }));
+        assert_eq!(cut.did, None);
+        assert_eq!(
+            cut.row,
+            "buck2's scheduler decided 170 times to hold back, stop or start a command again; \
+             none is about a command that this log sees end. The most memory charged to buck2 \
+             and what it ran was 161.1 GiB, of which 50.0 GiB was file cache that the kernel \
+             can drop (the highest of 190 readings)."
+        );
+        assert_eq!((cut.held_us, cut.discarded_us), (0, 0));
+        // one decision, and no hold: "1 time"
+        let once = said(json!({"decisions": 1, "unmatched": 1}));
+        assert_eq!(
+            once.row,
+            "buck2's scheduler decided 1 time to hold back, stop or start a command again; \
+             none is about a command that this log sees end."
+        );
+
+        // some are about a row and made no hold of it: one of each kind, and several
+        let odd = said(json!({
+            "decisions": 3, "unmatched": 2, "ambiguous": 1, "unpaired": 1, "other_command": 1,
+            "unknown": 1,
+        }));
+        assert_eq!(
+            odd.row,
+            "buck2's scheduler decided 3 times to hold back, stop or start a command again. 1 \
+             decision is about a command that this log has no row for: another command of the \
+             same daemon, or one with no recorded end. 1 decision names a command that \
+             several rows ran at that time, and was given to none. 1 decision has no \
+             counterpart in the log, and made no hold. 1 event was of another command, and \
+             was not read. 1 event was of a kind that is not known here."
+        );
+        let odd = said(json!({
+            "decisions": 9, "unmatched": 6, "ambiguous": 4, "unpaired": 3, "other_command": 4,
+            "unknown": 5,
+        }));
+        assert_eq!(
+            odd.row,
+            "buck2's scheduler decided 9 times to hold back, stop or start a command again. 2 \
+             decisions are about commands that this log has no row for: another command of \
+             the same daemon, or one with no recorded end. 4 decisions name a command that \
+             several rows ran at that time, and were given to none. 3 decisions have no \
+             counterpart in the log, and made no hold. 4 events were of another command, and \
+             were not read. 5 events were of a kind that is not known here."
+        );
+        // Every decision names a command that several rows ran: their commands do end in
+        // this log, so it is not said that none does.
+        let twins = said(json!({"decisions": 2, "unmatched": 2, "ambiguous": 2}));
+        assert_eq!(
+            twins.row,
+            "buck2's scheduler decided 2 times to hold back, stop or start a command again. 2 \
+             decisions name a command that several rows ran at that time, and were given to \
+             none."
+        );
+
+        // beside commands that were held, the decisions that fit no row are "more"
+        let held = said(json!({
+            "decisions": 5, "unmatched": 3, "ambiguous": 1, "delayed_start": 2, "actions": 2,
+            "held_us": 9_000_000,
+        }));
+        assert_eq!(
+            held.row,
+            "buck2 held back 2 actions before they started (memory pressure). They were held \
+             for 9.0s in all. 2 more decisions are about commands that this log has no row \
+             for: another command of the same daemon, or one with no recorded end. 1 more \
+             decision names a command that several rows ran at that time, and was given to \
+             none."
+        );
+
+        // a daemon whose scheduler is switched off says so first, where it has a row
+        let off = said(json!({"decisions": 1, "unmatched": 1, "suspension": "disabled"}));
+        assert_eq!(
+            off.row,
+            "buck2's memory-pressure scheduler was switched off for this command. buck2's \
+             scheduler decided 1 time to hold back, stop or start a command again; none is \
+             about a command that this log sees end."
+        );
+        let on = said(json!({"decisions": 1, "unmatched": 1, "suspension": "enabled"}));
+        assert!(
+            on.row.starts_with("buck2's scheduler decided"),
+            "{}",
+            on.row
+        );
+    }
+
+    /// What the overview says of tests, for what the footer of a run can say of them: one
+    /// process or none, a log with no stage of a command executing, and what is counted
+    /// beside the test cases.
+    #[test]
+    fn the_overview_of_tests_has_words_for_one_for_none_and_for_what_is_not_counted() {
+        use serde_json::json;
+        const S: i64 = 1_000_000;
+        let said = |tests: serde_json::Value| tests_overview(Some(&tests), 0).unwrap();
+        assert!(tests_overview(None, 0).is_none());
+
+        // one process and no listing
+        let one = said(json!({
+            "processes": 1, "listings": 0, "cases": 1, "statuses": {"pass": 1},
+            "start_us": 5 * S, "end_us": 35 * S,
+            "process_start_us": 5 * S, "process_end_us": 35 * S,
+            "ran_start_us": 6 * S, "ran_end_us": 34 * S, "at_once": 1,
+            "process_us": 28 * S, "case_us": 2 * S,
+            "unattributed": 0, "whole": 0,
+        }));
+        assert_eq!(
+            one.ran,
+            "1 test process ran 1 test case (1 passed); no test listing"
+        );
+        assert_eq!(
+            one.row,
+            "1 test process ran 1 test case (1 passed); no test listing. It ran from +6.0s to \
+             +34.0s. It took 28.0s; the test cases themselves took 2.0s as the test framework \
+             reports them."
+        );
+        assert_eq!(one.window, Some(("the test process", 30 * S)));
+        assert_eq!(one.failed, 0);
+
+        // no process, and one of each of what is counted beside the test cases
+        let none = said(json!({
+            "processes": 0, "listings": 1, "cases": 0, "statuses": {},
+            "start_us": S, "end_us": 4 * S,
+            "unattributed": 1, "whole": 1, "torn": 1,
+        }));
+        assert_eq!(none.ran, "No test process ran; 1 test listing");
+        assert_eq!(
+            none.row,
+            "No test process ran; 1 test listing. 1 more test result matched no test process. \
+             1 result is of a whole process or listing, not of a test case, and is not counted \
+             here. 1 test with no recorded end (cancelled, or cut short by the log) is left out."
+        );
+        assert_eq!(none.window, Some(("the test listing", 3 * S)));
+        // the one result of a whole listing says how it ended, where the footer has it
+        let listed = said(json!({
+            "processes": 0, "listings": 1, "cases": 0, "statuses": {},
+            "start_us": S, "end_us": 4 * S,
+            "unattributed": 0, "whole": 1, "whole_statuses": {"listing_success": 1},
+        }));
+        assert_eq!(
+            listed.row,
+            "No test process ran; 1 test listing. 1 result (listing succeeded) is of a whole \
+             process or listing, not of a test case, and is not counted here."
+        );
+
+        // A log with no stage of a command executing: the processes ran from the start of
+        // the first to the end of the last, and nothing says how long their commands took.
+        let unstaged = said(json!({
+            "processes": 2, "listings": 0, "cases": 3,
+            "statuses": {"pass": 1, "timeout": 1, "fatal": 1},
+            "start_us": 10 * S, "end_us": 50 * S,
+            "process_start_us": 10 * S, "process_end_us": 50 * S,
+            "case_us": 3 * S, "cached": 1,
+            "unattributed": 3, "unattributed_statuses": {"pass": 2, "omitted": 1},
+            "whole": 2, "whole_statuses": {"pass": 1, "listing_success": 1}, "torn": 2,
+        }));
+        assert_eq!(
+            unstaged.row,
+            "2 test processes ran 3 test cases (1 passed, 1 fatal, 1 timed out); no test \
+             listing. 1 of the processes was served by a cache and did not run. Processes ran \
+             from +10.0s to +50.0s. The test cases themselves took 3.0s as the test framework \
+             reports them. 3 more test results (2 passed, 1 omitted) matched no test process. \
+             2 results (1 passed, 1 listing succeeded) are of a whole process or listing, not \
+             of a test case, and are not counted here. 2 tests with no recorded end \
+             (cancelled, or cut short by the log) are left out."
+        );
+        // Where a cache served every process, none ran: nothing is said of when they did.
+        let all_cached = |processes: i64| {
+            said(json!({
+                "processes": processes, "listings": 0, "cases": processes,
+                "statuses": {"pass": processes},
+                "start_us": 32 * S, "end_us": 45 * S,
+                "process_start_us": 32 * S, "process_end_us": 45 * S,
+                "cached": processes, "unattributed": 0, "whole": 0,
+            }))
+            .row
+        };
+        assert_eq!(
+            all_cached(1),
+            "1 test process ran 1 test case (1 passed); no test listing. 1 of the processes \
+             was served by a cache and did not run."
+        );
+        assert_eq!(
+            all_cached(3),
+            "3 test processes ran 3 test cases (3 passed); no test listing. 3 of the processes \
+             were served by a cache and did not run."
+        );
+        assert_eq!(
+            unstaged.window,
+            Some(("first to last test process", 40 * S))
+        );
+        assert_eq!(unstaged.failed, 2);
+
+        // what the time from the first start of a test to the last end of one is called
+        let window = |listings: i64, processes: i64, listing: (i64, i64), process: (i64, i64)| {
+            let tests = json!({
+                "processes": processes, "listings": listings,
+                "start_us": listing.0.min(process.0) * S,
+                "end_us": listing.1.max(process.1) * S,
+                "process_start_us": process.0 * S, "process_end_us": process.1 * S,
+            });
+            said(tests).window.unwrap().0
+        };
+        assert_eq!(
+            window(1, 2, (1, 5), (3, 9)),
+            "first test listing to last test process"
+        );
+        assert_eq!(window(2, 2, (1, 9), (3, 5)), "first to last test listing");
+        assert_eq!(window(1, 2, (1, 9), (3, 5)), "the test listing");
+        assert_eq!(
+            window(1, 2, (4, 9), (3, 5)),
+            "first test process to last test listing"
+        );
+        assert_eq!(window(1, 2, (4, 5), (3, 9)), "first to last test process");
+        assert_eq!(window(1, 1, (4, 5), (3, 9)), "the test process");
+
+        // how a test case ended, in words
+        for (status, words) in [
+            ("pass", "passed"),
+            ("fail", "failed"),
+            ("skip", "skipped"),
+            ("timeout", "timed out"),
+            ("infra_failure", "infra failure"),
+            ("listing_success", "listing succeeded"),
+            ("listing_failed", "listing failed"),
+            ("not_set", "not set"),
+            ("status_12", "status 12"),
+        ] {
+            assert_eq!(test_status_words(status), words);
+        }
+    }
+
     #[test]
     fn stage_presence_tracks_each_valid_counter_without_growing_the_layout() {
         use serde_json::json;
 
         assert_eq!(
             std::mem::size_of::<Stages>(),
-            std::mem::size_of::<([i64; 17], bool)>()
+            std::mem::size_of::<([i64; 19], bool)>()
         );
         for (key, bit) in [
             ("cache_query_us", Stages::CACHE_QUERY),
@@ -3184,6 +4203,8 @@ mod tests {
             ("download_us", Stages::DOWNLOAD),
             ("rtt_us", Stages::RTT),
             ("daemon_us", Stages::DAEMON),
+            ("memory_hold_us", Stages::MEMORY_HOLD),
+            ("discarded_run_us", Stages::DISCARDED_RUN),
         ] {
             for value in [json!(0), json!(7), json!(-1), json!("bad"), json!(null)] {
                 let row = json!({"ph":"X","cat":"recipe","name":"job","ts":0,"dur":100,
@@ -3207,7 +4228,7 @@ mod tests {
             assert!(stages.has_any(Stages::CACHE_QUERY));
             assert!(!stages.has_any(Stages::EXECUTE));
         }
-        assert!(!Stages::default().has_any(u16::MAX));
+        assert!(!Stages::default().has_any(u32::MAX));
         assert!(
             Stages {
                 execute_us: 7,
@@ -3222,6 +4243,46 @@ mod tests {
             }
             .has_any(Stages::QUEUE)
         );
+    }
+
+    #[test]
+    fn the_time_that_the_scheduler_took_is_among_the_recorded_stages_of_an_action() {
+        use serde_json::json;
+        let args = json!({"stages": {
+            "execute_us": 9, "memory_hold_us": 8, "discarded_run_us": 3, "daemon_us": 1,
+        }});
+        let row = json!({"ph":"X","cat":"recipe","name":"job","ts":0,"dur":21,"args":args});
+        let (_, extras) = census_of(&format!("[\n{row}\n]\n"), "held-stages");
+        let stages = extras.args[0].stages.unwrap();
+        assert_eq!((stages.memory_hold_us, stages.discarded_run_us), (8, 3));
+        // recorded, and not what is left over: the residual stays out of the sum
+        assert_eq!(stages.hard_sum(), 20);
+        // an action with a hold and nothing else beside its run has time that is not its run
+        for (held, bit) in [
+            (
+                Stages {
+                    memory_hold_us: 8,
+                    ..Stages::default()
+                },
+                Stages::MEMORY_HOLD,
+            ),
+            (
+                Stages {
+                    discarded_run_us: 3,
+                    ..Stages::default()
+                },
+                Stages::DISCARDED_RUN,
+            ),
+        ] {
+            assert!(held.has_any(bit));
+            assert!(held.has_any(Stages::HARD_NON_EXECUTION));
+            assert!(!held.has_any(Stages::EXECUTE | Stages::DERIVED));
+            assert!(!held.has_any(Stages::HARD_NON_EXECUTION & !bit));
+        }
+        // as the detail of the row reads them
+        let raw = crate::detail::stages_of(&args).unwrap();
+        assert_eq!(raw[crate::detail::STAGE_MEMORY_HOLD_IDX], 8);
+        assert_eq!(raw.iter().sum::<i64>(), 21);
     }
 
     #[test]
@@ -3359,32 +4420,19 @@ mod tests {
         assert_eq!(fmt_bytes(2048), "2.0 KiB");
         assert_eq!(fmt_bytes(500), "500 B");
         assert_eq!(fmt_bytes(3 << 30), "3.0 GiB");
+        // the forms for a float differ only under a millisecond and under a kibibyte
+        assert_eq!(fmt_dur_f(900.0), "900.0us");
+        assert_eq!(fmt_bytes_f(500.0), "500.0 B");
         assert_eq!(fmt_n(1_601_203.9), "1,601,203");
+        assert_eq!(fmt_n(-123_456.9), "-123,456");
         assert_eq!(fmt_secs(5_314_130_400_000.0), "5,314,130.40s (1,476.1h)");
-        assert_eq!(round3(1.0005), 1.0); // half-to-even like Python
-        assert_eq!(round3(1.0015), 1.002);
         assert_eq!(py_float(3.0), "3.0");
         assert_eq!(fmt_when_utc(0), "Thu 1970-01-01 00:00:00 UTC");
+        assert_eq!(fmt_when_utc(i64::MAX), "Sun 294247-01-10 04:00:54 UTC");
         assert_eq!(
             shlex_join(&["buck2".into(), "build".into(), "a b".into()]),
             "buck2 build 'a b'"
         );
-    }
-
-    #[test]
-    fn classify_type_buck_categories() {
-        assert_eq!(classify_type("rustc", "y (rustc emit)"), "object");
-        assert_eq!(classify_type("cxx_link", "z (cxx_link)"), "binary");
-        assert_eq!(classify_type("cxx_link", "libz.so (cxx_link)"), "library");
-        assert_eq!(classify_type("cxx_link", "LIBZ.SO (cxx_link)"), "library");
-        assert_eq!(classify_type("genrule", "w (genrule)"), "generated");
-        // the proto's link-substring bug is fixed: exact table wins
-        assert_eq!(
-            classify_type("symlinked_dir", "out (symlinked_dir)"),
-            "script"
-        );
-        assert_eq!(classify_type("archive", "libx.a (archive)"), "archive");
-        assert_eq!(classify_type("", "mystery"), "other");
     }
 
     #[test]
@@ -3432,8 +4480,9 @@ mod tests {
         assert_eq!(y.stages.unwrap().queue_us, Some(50));
         assert_eq!(y.maxrss, Some(1_000_000));
         assert_eq!(y.bytes_in, 5_000_000);
+        // a link with no more to its category makes a shared library
         let (z, zty) = by_name("z (cxx_link)");
-        assert_eq!(zty, "binary");
+        assert_eq!(zty, "library");
         let c = z.cache.unwrap();
         assert_eq!(c.bytes, Some(2048));
         assert_eq!(c.lookup_us, Some(100));
@@ -3448,8 +4497,8 @@ mod tests {
 
     #[test]
     fn lazy_extras_never_switches_to_a_replacement_file() {
-        let p = crate::temp_path("lazy-generation-trace.json");
-        let replacement = crate::temp_path("lazy-generation-replacement.json");
+        let (p, _scratch) = crate::scratch_path("lazy-generation-trace.json");
+        let replacement = p.with_file_name("lazy-generation-replacement.json");
         let row = |target: &str| {
             format!(
                 "[\n{{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":10,\"args\":{{\"src\":\"{target}\",\"target\":\"{target}\",\"cfg\":\"cfg\"}}}}\n]\n"
@@ -3466,12 +4515,11 @@ mod tests {
         } else {
             assert_eq!(x.srcs, ["old"], "retained handle, never reopened path");
         }
-        std::fs::remove_file(p).ok();
     }
 
     #[test]
     fn lazy_extras_refuses_in_place_mutation() {
-        let p = crate::temp_path("lazy-mutation-trace.json");
+        let (p, _scratch) = crate::scratch_path("lazy-mutation-trace.json");
         let body = "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":10,\"args\":{\"src\":\"old\",\"target\":\"old\"}}\n]\n";
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
@@ -3481,16 +4529,11 @@ mod tests {
         assert_eq!(x.unmatched, tr.acts.len());
         assert!(x.args.iter().all(|a| a.src.is_none()));
         assert!(x.srcs.is_empty() && x.meta.is_empty());
-        std::fs::remove_file(p).ok();
     }
 
     #[test]
     fn extras_survive_an_invalid_utf8_line_between_records() {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "retrace-extras-badutf8-{}.json",
-            std::process::id()
-        ));
+        let (p, _scratch) = crate::scratch_path("retrace-extras-badutf8.json");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"[\n");
         bytes.extend_from_slice(
@@ -3505,7 +4548,6 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         assert_eq!(tr.acts.len(), 2);
         assert_eq!(
             x.unmatched, 0,
@@ -3518,7 +4560,7 @@ mod tests {
     /// whole, priced with the recorded bytes.
     #[test]
     fn upload_bytes_alone_do_not_make_a_capture_instrumented() {
-        let p = crate::temp_path("upload-bytes-only-trace.json");
+        let (p, _scratch) = crate::scratch_path("upload-bytes-only-trace.json");
         std::fs::write(
             &p,
             concat!(
@@ -3530,7 +4572,6 @@ mod tests {
         .unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         let a = &x.args[0];
         assert!(a.iu.is_none(), "no sub-stage counters, so not instrumented");
         assert_eq!(a.iu_bytes_uploaded, Some(5_242_880));
@@ -3576,7 +4617,7 @@ mod tests {
             })
             .collect();
         assert_ne!(edited, smoke);
-        let path = crate::temp_path("smoke-failed-no-exit.json");
+        let (path, _scratch) = crate::scratch_path("smoke-failed-no-exit.json");
         std::fs::write(&path, edited).unwrap();
         let tr = parse::parse(&path.to_string_lossy()).unwrap();
         let x = load_extras(&tr);
@@ -3588,7 +4629,6 @@ mod tests {
             "{}",
             result.value
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3605,13 +4645,12 @@ mod tests {
                     }
                 })
                 .collect();
-            let path = crate::temp_path("smoke-commit.json");
+            let (path, _scratch) = crate::scratch_path("smoke-commit.json");
             std::fs::write(&path, edited).unwrap();
             let tr = parse::parse(&path.to_string_lossy()).unwrap();
             let x = load_extras(&tr);
             let f = Facts::for_run(&tr, &x, None).unwrap();
             let rows = overview_rows(&f, &overview_facts(&f), None, &fmt_when_utc);
-            std::fs::remove_file(path).unwrap();
             let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
             let at = keys.iter().position(|key| *key == "Commit");
             // it goes under the directory it was checked out in
@@ -3684,11 +4723,11 @@ mod tests {
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let b = breakdown(&f);
         let row = |ty: &str| b.iter().find(|r| r.ty == ty).unwrap().clone();
-        assert_eq!(row("binary").total_us, 800);
-        assert_eq!(row("binary").share_pct, 50);
+        assert_eq!(row("library").total_us, 800);
+        assert_eq!(row("library").share_pct, 50);
         assert_eq!(row("object").share_pct, 31); // floor(500*100/1600)
         assert_eq!(row("generated").count, 1);
-        assert_eq!(b[0].ty, "binary"); // longest first
+        assert_eq!(b[0].ty, "library"); // longest first
 
         let rs = rule_sites(&f, 40);
         assert_eq!(rs[0].rule, "cxx_link");
@@ -3761,8 +4800,7 @@ mod tests {
                 1000 + k
             ));
         }
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-stall-{}.json", std::process::id()));
+        let (p, _scratch) = crate::scratch_path("retrace-stall.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
@@ -3772,7 +4810,7 @@ mod tests {
         assert_eq!(r.cohorts[0].n, 30);
         assert_eq!(r.cohorts[0].dur_typ, 40_000_000);
         assert_eq!(r.cohorts[0].staged_frac, 0.0);
-        std::fs::remove_file(&p).ok();
+        assert_eq!(r.cohorts[0].stageless, 30);
     }
 
     #[test]
@@ -3800,12 +4838,10 @@ mod tests {
              \"dur\":700,\"args\":{\"src\":\"rustc\",\"run\":\"r\",\"tries\":2,\
              \"attempts\":[\"nonsense\",{\"status\":\"Cancelled\",\"dur_us\":7}]}},\n",
         );
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-attempts-{}.json", std::process::id()));
+        let (p, _scratch) = crate::scratch_path("retrace-attempts.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
 
         let arg = |n: &str| {
             let i = tr.names.iter().position(|s| s == n).unwrap();
@@ -3860,8 +4896,7 @@ mod tests {
             "{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"g (genrule)\",\"ts\":900,\
              \"dur\":5,\"args\":{\"src\":\"genrule\",\"run\":\"r\"}},\n",
         );
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-peers-{}.json", std::process::id()));
+        let (p, _scratch) = crate::scratch_path("retrace-peers.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
@@ -3882,7 +4917,6 @@ mod tests {
         assert_eq!(t[0].p50_us, 30);
         assert_eq!(t[0].p90_us, 60);
         assert_eq!(t[0].total_us, 210);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -4006,11 +5040,10 @@ mod tests {
     }
 
     fn census_of(body: &str, tag: &str) -> (Trace, Extras) {
-        let p = crate::temp_path(&format!("{tag}-trace.json"));
+        let (p, _scratch) = crate::scratch_path(&format!("{tag}-trace.json"));
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         (tr, x)
     }
 
@@ -4269,14 +5302,10 @@ mod tests {
             body.push_str(&format!("{row},\n"));
         }
         body.push_str("]\n");
-        let p = std::env::temp_dir().join(format!(
-            "retrace-current-execution-{}.json",
-            std::process::id()
-        ));
+        let (p, _scratch) = crate::scratch_path("retrace-current-execution.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         assert!(x.source_error.is_none());
         assert_eq!(x.unmatched, 0);
         for (name, _, _, _, execution, command_execution) in cases {
@@ -4324,7 +5353,7 @@ mod tests {
             (serde_json::json!(-1), None),
             (serde_json::json!("invalid"), None),
         ] {
-            let path = crate::temp_path("local-cache-counter.json");
+            let (path, _scratch) = crate::scratch_path("local-cache-counter.json");
             let row = serde_json::json!({
                 "ph":"X", "cat":"recipe", "name":"cached action", "ts":0, "dur":30_000_000,
                 "args":{"cache":{},"stages":{"local_cache_check_us":counter}}
@@ -4332,7 +5361,6 @@ mod tests {
             std::fs::write(&path, format!("[\n{row}\n]\n")).unwrap();
             let trace = parse::parse(path.to_str().unwrap()).unwrap();
             let extras = load_extras(&trace);
-            std::fs::remove_file(path).unwrap();
             assert!(extras.source_error.is_none(), "{:?}", extras.source_error);
             assert_eq!(
                 extras.args[0].stages.map(|s| s.local_cache_check_us),
@@ -4363,12 +5391,11 @@ mod tests {
                 "hashing_us": 18, "hashing_source": source,
                 "local_finalize_outputs_us": parent, "cas_artifact_us": 3,
             }});
-            let p = crate::temp_path("hash-composition.json");
+            let (p, _scratch) = crate::scratch_path("hash-composition.json");
             let row = json!({"ph": "X", "cat": "recipe", "name": "job", "ts": 0, "dur": 100, "args": args});
             std::fs::write(&p, format!("[\n{row}\n]\n")).unwrap();
             let tr = parse::parse(p.to_str().unwrap()).unwrap();
             let extras = load_extras(&tr);
-            std::fs::remove_file(&p).ok();
             assert!(extras.source_error.is_none(), "{:?}", extras.source_error);
             assert_eq!(extras.unmatched, 0);
             let typed = extras.args[0].stages.unwrap();
@@ -4385,7 +5412,7 @@ mod tests {
                 "hashing_us": i64::MAX, "hashing_source": "local_outputs",
                 "local_finalize_outputs_us": finalize_us, "cas_artifact_us": 3,
             }});
-            let path = crate::temp_path("inclusive-finalize-overflow.json");
+            let (path, _scratch) = crate::scratch_path("inclusive-finalize-overflow.json");
             let row = serde_json::json!({
                 "ph": "X", "cat": "recipe", "name": "job", "ts": 0, "dur": 100,
                 "args": args,
@@ -4393,7 +5420,6 @@ mod tests {
             std::fs::write(&path, format!("[\n{row}\n]\n")).unwrap();
             let trace = parse::parse(path.to_str().unwrap()).unwrap();
             let extras = load_extras(&trace);
-            std::fs::remove_file(path).unwrap();
             assert!(extras.source_error.is_none(), "{:?}", extras.source_error);
             assert_eq!(extras.unmatched, 0);
             assert_eq!(extras.rejected_fields, 0);
@@ -4431,7 +5457,7 @@ mod tests {
                 2,
             ),
         ] {
-            let path = crate::temp_path("poisoned-counters.json");
+            let (path, _scratch) = crate::scratch_path("poisoned-counters.json");
             std::fs::write(
                 &path,
                 format!(
@@ -4459,7 +5485,6 @@ mod tests {
             assert_eq!(action.submit_us, 20);
             assert_eq!(action.bytes_in, 42);
             assert_eq!(action.stages.unwrap().execute_us, 7);
-            std::fs::remove_file(path).unwrap();
         }
     }
 
@@ -4551,7 +5576,7 @@ mod tests {
                 0,
             ),
         ] {
-            let path = crate::temp_path("cache-stage-counters.json");
+            let (path, _scratch) = crate::scratch_path("cache-stage-counters.json");
             std::fs::write(
                 &path,
                 format!(
@@ -4573,7 +5598,6 @@ mod tests {
                     .map(|s| (s.cache_hit_us, s.prepare_us, s.hard_sum())),
                 expected
             );
-            std::fs::remove_file(path).unwrap();
         }
     }
 

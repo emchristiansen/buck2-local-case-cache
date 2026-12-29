@@ -34,7 +34,7 @@ use buck2_error::internal_error;
 use buck2_execute::artifact_utils::ArtifactValueBuilder;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::execute::command_executor::ActionExecutionTimingData;
-use buck2_execute::materialize::materializer::CopiedArtifact;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionSet;
@@ -157,6 +157,7 @@ impl UnregisteredAssembledDirAction {
                     (
                         as_artifact.get_artifact_group()?,
                         ForwardRelativePathBuf::try_from(k.to_owned())
+                            .categorize_input()
                             .buck_error_context("dict key must be a forward relative path")?
                             .into_box(),
                         copy,
@@ -215,6 +216,7 @@ impl UnregisteredAssembledDirAction {
             args.push((
                 as_artifact.get_artifact_group()?,
                 ForwardRelativePathBuf::try_from(k.to_owned())
+                    .categorize_input()
                     .buck_error_context("dict key must be a forward relative path")?
                     .into_box(),
                 mode,
@@ -299,13 +301,11 @@ impl Action for AssembledDirAction {
         ctx: &mut dyn ActionExecutionCtx,
         waiting_data: WaitingData,
     ) -> Result<(ActionOutputs, ActionExecutionMetadata), ExecuteError> {
-        let fs = ctx.fs().fs();
         let temp_output = ctx.fs().resolve_build(
             self.output().get_path(),
             Some(&ContentBasedPathHash::for_output_artifact()),
         )?;
-        let mut builder = ArtifactValueBuilder::new(fs, ctx.digest_config());
-        let mut srcs = Vec::new();
+        let mut builder = ArtifactValueBuilder::new(ctx.digest_config());
         let mut source_files = Vec::new();
 
         for (group, relative_dest, copy) in &self.args {
@@ -348,12 +348,6 @@ impl Action for AssembledDirAction {
                             ));
                         }
                     }
-                    srcs.push((
-                        src,
-                        relative_dest,
-                        dest_entry.map_dir(|d| d.as_immutable()),
-                        *executable_bit_override,
-                    ));
                 }
                 CopyMode::Symlink => {
                     builder.add_symlinked(value, src, temp_dest.as_ref())?;
@@ -373,68 +367,45 @@ impl Action for AssembledDirAction {
             }
             .as_ref(),
         )?;
-        let materializer = ctx.materializer();
-        let execution_kind = if materializer.is_disk_state() {
-            // The output's structure is in its value; copies of buck-out content are nothing to
-            // the core and symlinks copy nothing. Copied source files are not known to be in the
-            // CAS, and the probe a `copy` makes asks about them a file at a time: the files are
-            // action inputs the CAS usually has, while the directory assembled here is in the CAS
-            // only if some action uploaded it in this exact shape. The files the CAS lacks are
-            // made under their own paths, or uploaded, as a write's misses are; the rest is CAS
-            // content.
-            let files: Vec<SourceFile> = source_files
-                .iter()
-                .map(|(src, _, metadata, _)| (src.clone(), metadata.dupe()))
-                .collect();
-            let probed = if files.is_empty() {
-                None
-            } else {
-                cas_probe::missing(ctx, &files).await
-            };
-            let (uploadable, to_make): (bool, Vec<usize>) = match &probed {
-                Some((_, missing)) => (true, missing.clone()),
-                None => (false, (0..source_files.len()).collect()),
-            };
-            let copies: Vec<SourceCopy> = to_make
-                .into_iter()
-                .map(|i| {
-                    let (src, path, metadata, executable_bit_override) = &source_files[i];
-                    SourceCopy {
-                        src: src.clone(),
-                        dest: actual_output.join(path),
-                        value: ArtifactValue::file(metadata.dupe()),
-                        executable_bit_override: *executable_bit_override,
-                    }
-                })
-                .collect();
-            if copies.is_empty() {
-                if probed.is_some() {
-                    ActionExecutionKind::Deferred
-                } else {
-                    ActionExecutionKind::Simple
+        // The output's structure is in its value; the content of copied build artifacts is the
+        // store's or the CAS's already, and symlinks copy nothing. Copied source files are not
+        // known to be in the CAS, and the probe asks about them a file at a time: the files are
+        // action inputs the CAS usually has, while the directory assembled here is in the CAS
+        // only if some action uploaded it in this exact shape. The files the CAS lacks are made
+        // under their own paths, or uploaded, as a write's misses are.
+        let files: Vec<SourceFile> = source_files
+            .iter()
+            .map(|(src, _, metadata, _)| (src.clone(), metadata.dupe()))
+            .collect();
+        let probed = if files.is_empty() {
+            None
+        } else {
+            cas_probe::missing(ctx, &files).await
+        };
+        let (uploadable, to_make): (bool, Vec<usize>) = match &probed {
+            Some(missing) => (true, missing.clone()),
+            None => (false, (0..source_files.len()).collect()),
+        };
+        let copies: Vec<SourceCopy> = to_make
+            .into_iter()
+            .map(|i| {
+                let (src, path, metadata, executable_bit_override) = &source_files[i];
+                SourceCopy {
+                    src: src.clone(),
+                    dest: actual_output.join(path),
+                    value: ArtifactValue::file(metadata.dupe()),
+                    executable_bit_override: *executable_bit_override,
                 }
+            })
+            .collect();
+        let execution_kind = if copies.is_empty() {
+            if probed.is_some() {
+                ActionExecutionKind::Deferred
             } else {
-                produce::produce_copies(ctx, copies, uploadable).await?
+                ActionExecutionKind::Simple
             }
         } else {
-            // The deferred core is declared the copy, made when something needs the directory.
-            let srcs = srcs
-                .into_iter()
-                .map(
-                    |(src, relative_dest, dest_entry, executable_bit_override)| {
-                        CopiedArtifact::new(
-                            src,
-                            actual_output.join(relative_dest),
-                            dest_entry,
-                            executable_bit_override,
-                        )
-                    },
-                )
-                .collect_vec();
-            materializer
-                .declare_copy(actual_output, value.dupe(), srcs)
-                .await?;
-            ActionExecutionKind::Simple
+            produce::produce_copies(ctx, copies, uploadable).await?
         };
         Ok((
             ActionOutputs::from_single(self.output().get_path().dupe(), value),

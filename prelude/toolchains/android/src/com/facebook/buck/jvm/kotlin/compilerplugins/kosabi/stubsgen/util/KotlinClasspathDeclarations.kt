@@ -18,6 +18,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.jar.JarFile
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
@@ -48,6 +49,7 @@ class KotlinClasspathDeclarations(
   private val jarIndexCache = mutableMapOf<String, CachedJarIndex?>()
   private val jarEntriesCache = mutableMapOf<String, Set<String>>()
   private val facadeNamesCache = mutableMapOf<String, Set<String>>()
+  private val facadeTypeAliasCache = mutableMapOf<String, Set<String>>()
 
   /** The open jars by path, least recently read first. */
   private val openJars = LinkedHashMap<String, JarFile>(16, 0.75f, true)
@@ -98,6 +100,54 @@ class KotlinClasspathDeclarations(
     val pkgPath = pkgSegments.joinToString("/")
     return hasClassEntry(pkgPath, name) || hasKotlinTopLevelName(pkgPath, name)
   }
+
+  /**
+   * True when a file facade of package `pkgSegments` on the classpath declares the typealias
+   * [name], which has no class file. Unlike [isProvided], the facade's functions and properties do
+   * not count.
+   */
+  fun hasTypeAlias(pkgSegments: List<String>, name: String): Boolean {
+    if (pkgSegments.isEmpty() || name.isEmpty()) return false
+    val pkgPath = pkgSegments.joinToString("/")
+    // A facade declares only names its `d2` holds.
+    if (!hasKotlinTopLevelName(pkgPath, name)) return false
+    val facades =
+        if (useStaticCache) {
+          jarsByExactPackage[pkgPath].orEmpty().flatMap { (jar, index) ->
+            index.facadesByPackage[pkgPath].orEmpty().map { jar to it }
+          }
+        } else {
+          facadesByPackage[pkgPath].orEmpty()
+        }
+    return facades.any { (jar, facade) -> name in facadeTypeAliasNames(jar, facade) }
+  }
+
+  /**
+   * The typealiases a file facade (metadata kind 2) or a multi-file class part (kind 5) declares,
+   * read from its `d1` and `d2` metadata.
+   */
+  private fun facadeTypeAliasNames(jar: File, entry: String): Set<String> =
+      facadeTypeAliasCache.getOrPut("${jar.path}!$entry") {
+        try {
+          val values = readMetadataValues(
+              readJar(jar) { jarFile ->
+                jarFile.getInputStream(jarFile.getEntry(entry)).use { it.readBytes() }
+              },
+          )
+          val kind = values?.get("k") as? Int
+          val d1 = (values?.get("d1") as? List<*>)?.filterIsInstance<String>()
+          val d2 = (values?.get("d2") as? List<*>)?.filterIsInstance<String>()
+          if ((kind != 2 && kind != 5) || d1 == null || d2 == null) {
+            emptySet()
+          } else {
+            val (resolver, pkg) =
+                JvmProtoBufUtil.readPackageDataFrom(d1.toTypedArray(), d2.toTypedArray())
+            pkg.typeAliasList.mapTo(HashSet()) { resolver.getString(it.name) }
+          }
+        } catch (e: Exception) {
+          emptySet()
+        }
+      }
 
   /**
    * The binary names (`a/b/proto$Event`) of the classpath classes whose qualified name is
@@ -171,43 +221,9 @@ class KotlinClasspathDeclarations(
    */
   fun inheritedNestedNamesOf(binaryName: String): Set<String> =
       inheritedNestedNamesCache.getOrPut(binaryName) {
-        val names = mutableSetOf<String>()
-        val seen = mutableSetOf<String>()
-        val queue = ArrayDeque(listOf(binaryName))
-        while (queue.isNotEmpty()) {
-          val current = queue.removeFirst()
-          if (current == "java/lang/Object" || !seen.add(current)) continue
-          val bytes = classBytes(current) ?: continue
-          ClassReader(bytes)
-              .accept(
-                  object : ClassVisitor(Opcodes.ASM9) {
-                    override fun visit(
-                        version: Int,
-                        access: Int,
-                        name: String?,
-                        signature: String?,
-                        superName: String?,
-                        interfaces: Array<out String>?,
-                    ) {
-                      superName?.let { queue += it }
-                      interfaces?.let { queue += it }
-                    }
-
-                    // The classes directly nested in `current`, as its InnerClasses attribute
-                    // lists them (a nested class also lists its outer class: `outerName` tells).
-                    override fun visitInnerClass(
-                        name: String?,
-                        outerName: String?,
-                        innerName: String?,
-                        access: Int,
-                    ) {
-                      if (outerName == current && innerName != null) names += innerName
-                    }
-                  },
-                  ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
-              )
+        supertypeClosure(binaryName, skipUnreadable = false).flatMapTo(mutableSetOf()) {
+          it.nestedNames
         }
-        names
       }
 
   /** True when a class entry of the classpath lies in package [pkgPath] (`a/b`) or below it. */
@@ -217,6 +233,105 @@ class KotlinClasspathDeclarations(
       } else {
         pkgPath in packageIndex
       }
+
+  /** True when the class [binaryName] (`a/b/Outer$Inner`) has a class entry on the classpath. */
+  fun hasClass(binaryName: String): Boolean = hasClassEntry("$binaryName.class")
+
+  /**
+   * The interface bounds of every class type parameter with two or more bounds that the classpath
+   * class [binaryName] declares, or its classpath superclasses and interfaces declare,
+   * transitively, as the binary names of the bounds mapped to how many type arguments each takes
+   * (the largest one when the attributes disagree). The `Signature` attribute tells an interface
+   * bound from a class bound whether or not the bound's own class file is on the classpath. A class
+   * file that the reader cannot read adds no bounds.
+   */
+  fun multiBoundInterfaceBoundsOf(binaryName: String): Map<String, Int> =
+      multiBoundInterfaceBoundsCache.getOrPut(binaryName) {
+        val bounds = linkedMapOf<String, Int>()
+        for (header in supertypeClosure(binaryName, skipUnreadable = true)) {
+          for (parameter in header.signature?.let(::signatureTypeParameters).orEmpty()) {
+            if (parameter.boundCount < 2) continue
+            for (bound in parameter.interfaceBounds) {
+              bound.binaryName?.let { bounds.merge(it, bound.typeArguments, ::maxOf) }
+            }
+          }
+        }
+        bounds
+      }
+
+  /**
+   * The headers of the classpath class [binaryName] and of its classpath superclasses and
+   * interfaces, transitively, `java/lang/Object` excepted. A class file that the reader cannot read
+   * is skipped when [skipUnreadable] is true; otherwise the reader's error is thrown.
+   */
+  private fun supertypeClosure(binaryName: String, skipUnreadable: Boolean): List<ClassHeader> {
+    val headers = mutableListOf<ClassHeader>()
+    val seen = mutableSetOf<String>()
+    val queue = ArrayDeque(listOf(binaryName))
+    while (queue.isNotEmpty()) {
+      val current = queue.removeFirst()
+      if (current == "java/lang/Object" || !seen.add(current)) continue
+      val header =
+          try {
+            classHeader(current)
+          } catch (e: RuntimeException) {
+            if (!skipUnreadable) throw e
+            null
+          } ?: continue
+      header.superName?.let { queue += it }
+      queue += header.interfaces
+      headers += header
+    }
+    return headers
+  }
+
+  /**
+   * The header of the classpath class [binaryName], read once per class; null when no jar has the
+   * class. Throws what the class reader throws for a class file it cannot read.
+   */
+  private fun classHeader(binaryName: String): ClassHeader? {
+    if (classHeaderCache.containsKey(binaryName)) return classHeaderCache[binaryName]
+    val header = classBytes(binaryName)?.let { readClassHeader(binaryName, it) }
+    classHeaderCache[binaryName] = header
+    return header
+  }
+
+  private fun readClassHeader(binaryName: String, bytes: ByteArray): ClassHeader {
+    var superName: String? = null
+    var interfaces: List<String> = emptyList()
+    var signature: String? = null
+    val nestedNames = mutableListOf<String>()
+    ClassReader(bytes)
+        .accept(
+            object : ClassVisitor(Opcodes.ASM9) {
+              override fun visit(
+                  version: Int,
+                  access: Int,
+                  name: String?,
+                  classSignature: String?,
+                  superClass: String?,
+                  superInterfaces: Array<out String>?,
+              ) {
+                superName = superClass
+                interfaces = superInterfaces?.toList().orEmpty()
+                signature = classSignature
+              }
+
+              // The classes directly nested in the class, as its InnerClasses attribute lists them
+              // (a nested class also lists its outer class: `outerName` tells).
+              override fun visitInnerClass(
+                  name: String?,
+                  outerName: String?,
+                  innerName: String?,
+                  access: Int,
+              ) {
+                if (outerName == binaryName && innerName != null) nestedNames += innerName
+              }
+            },
+            ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
+        )
+    return ClassHeader(superName, interfaces, signature, nestedNames)
+  }
 
   /**
    * Maps each exact package path (`a/b`, or `""` for the default package) to the classpath jars
@@ -274,6 +389,21 @@ class KotlinClasspathDeclarations(
   }
 
   private val inheritedNestedNamesCache = mutableMapOf<String, Set<String>>()
+
+  private val multiBoundInterfaceBoundsCache = mutableMapOf<String, Map<String, Int>>()
+
+  private val classHeaderCache = mutableMapOf<String, ClassHeader?>()
+
+  /**
+   * What the supertype walks read of a classpath class file: its superclass, its interfaces, its
+   * class `Signature` attribute and the simple names of the classes nested directly in it.
+   */
+  private class ClassHeader(
+      val superName: String?,
+      val interfaces: List<String>,
+      val signature: String?,
+      val nestedNames: List<String>,
+  )
 
   private fun classBytes(binaryName: String): ByteArray? {
     val entry = "$binaryName.class"
@@ -404,14 +534,23 @@ class KotlinClasspathDeclarations(
    * pool and the class-level Runtime(In)visibleAnnotations are walked; anything unexpected yields
    * an empty set so stub generation keeps its previous behavior.
    */
-  internal fun readMetadataD2(classBytes: ByteArray): Set<String> {
+  internal fun readMetadataD2(classBytes: ByteArray): Set<String> =
+      (readMetadataValues(classBytes)?.get("d2") as? List<*>)?.filterIsInstance<String>()?.toSet()
+          ?: emptySet()
+
+  /**
+   * The element values of the class's kotlin.Metadata annotation (`k` an [Int], `d1` and `d2`
+   * string lists), or null without one or on anything unexpected.
+   */
+  private fun readMetadataValues(classBytes: ByteArray): Map<String, Any>? {
     try {
       val buf = ByteBuffer.wrap(classBytes).order(ByteOrder.BIG_ENDIAN)
-      if (buf.int != 0xCAFEBABE.toInt()) return emptySet()
+      if (buf.int != 0xCAFEBABE.toInt()) return null
       buf.getShort() // minor
       buf.getShort() // major
       val cpCount = buf.getShort().toInt() and 0xFFFF
       val utf8 = arrayOfNulls<String>(cpCount)
+      val ints = arrayOfNulls<Int>(cpCount)
       var i = 1
       while (i < cpCount) {
         when (val tag = buf.get().toInt() and 0xFF) {
@@ -442,18 +581,19 @@ class KotlinClasspathDeclarations(
           12,
           17,
           18 -> buf.int
-          3,
+          3 -> ints[i] = buf.int
           4 -> buf.int
           5,
           6 -> {
             buf.long
             i++
           }
-          else -> return emptySet()
+          else -> return null
         }
         i++
       }
       fun utf(idx: Int): String? = if (idx in 1 until cpCount) utf8[idx] else null
+      fun int(idx: Int): Int? = if (idx in 1 until cpCount) ints[idx] else null
       buf.getShort() // access_flags
       buf.getShort() // this_class
       buf.getShort() // super_class
@@ -487,29 +627,27 @@ class KotlinClasspathDeclarations(
             val pairs = mutableMapOf<String, Any>()
             repeat(numPairs) {
               val elemName = utf(buf.getShort().toInt() and 0xFFFF) ?: ""
-              pairs[elemName] = readElementValue(buf, ::utf)
+              pairs[elemName] = readElementValue(buf, ::utf, ::int)
             }
-            if (typeName == "Lkotlin/Metadata;") {
-              @Suppress("UNCHECKED_CAST") val d2 = pairs["d2"] as? List<String> ?: emptyList()
-              return d2.toSet()
-            }
+            if (typeName == "Lkotlin/Metadata;") return pairs
           }
         }
         buf.position(end)
       }
     } catch (e: Exception) {
-      return emptySet()
+      return null
     }
-    return emptySet()
+    return null
   }
 
-  private fun readElementValue(buf: ByteBuffer, utf: (Int) -> String?): Any {
+  private fun readElementValue(buf: ByteBuffer, utf: (Int) -> String?, int: (Int) -> Int?): Any {
     return when (val tag = buf.get().toInt().toChar()) {
       's' -> utf(buf.getShort().toInt() and 0xFFFF) ?: ""
       '[' -> {
         val n = buf.getShort().toInt() and 0xFFFF
-        List(n) { readElementValue(buf, utf) }
+        List(n) { readElementValue(buf, utf, int) }
       }
+      'I' -> int(buf.getShort().toInt() and 0xFFFF) ?: ""
       'c' -> utf(buf.getShort().toInt() and 0xFFFF) ?: ""
       'e' -> {
         buf.getShort()
@@ -522,7 +660,7 @@ class KotlinClasspathDeclarations(
         val n = buf.getShort().toInt() and 0xFFFF
         repeat(n) {
           buf.getShort()
-          readElementValue(buf, utf)
+          readElementValue(buf, utf, int)
         }
         ""
       }

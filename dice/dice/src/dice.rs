@@ -368,6 +368,14 @@ impl Dice {
             .map(DiceStorage::storage_context)
     }
 
+    /// Drops the decoded storage rows that restored heaps keep for lazy reads; a later read
+    /// fetches its row again. The rows are freed on the blocking pool.
+    pub fn purge_decoded_rows(&self) {
+        if let Some(storage) = &self.pagable_storage {
+            storage.purge_decoded_rows();
+        }
+    }
+
     /// Pagable storage handle used by serializer-specific debug telemetry.
     #[doc(hidden)]
     pub fn pagable_storage_handle(&self) -> Option<PagableStorageHandle> {
@@ -506,9 +514,9 @@ impl Dice {
     /// paged-out values hydrate back on demand). Used by automatic idle page-out
     /// so it can yield promptly when a new command starts.
     ///
-    /// Returns when the steps of the page-out ended, and no count. Evictions are applied
-    /// asynchronously on the state thread and are not all done when this returns, so read
-    /// [`Dice::paged_out_node_total`] once the queue has drained instead.
+    /// Returns when the steps of the page-out ended, and no count:
+    /// [`Dice::paged_out_node_total`] has it. By then the state thread has recorded every
+    /// row the page-out committed, and the values it evicted are dropped.
     ///
     /// `roots` are values that are not the graph's, for this page-out to write with it: each
     /// as a row of its own, sharing with the graph's values the rows of what they hold in
@@ -720,13 +728,10 @@ impl Dice {
     }
 }
 
-/// Cumulative DataKey page-out / page-in totals. `bytes_*` sum each DataKey's
-/// serialized value payload, a proxy for allocated in-memory bytes moved (not RSS),
-/// so `bytes_out - bytes_in` approximates the bytes currently offloaded.
-///
-/// This is I/O volume, not freed memory: an arc shared with a still-resident value
-/// is serialized without being dropped, so `bytes_out` over-counts under partial
-/// page-out.
+/// Cumulative successful storage operations and serialized-payload I/O bytes,
+/// including repeated reads of the same DataKey. These are neither unique-key
+/// counts nor live memory measurements: decoded rows can be purged and reread,
+/// and serialized arcs can remain shared with resident values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageIoSnapshot {
     pub data_keys_out: u64,

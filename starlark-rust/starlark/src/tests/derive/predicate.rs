@@ -716,10 +716,7 @@ fn test_pagable_round_trip() {
     use pagable::testing::TestingDeserializer;
     use pagable::testing::TestingSerializer;
 
-    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     let ty = StarlarkShape::starlark_type_repr();
     let mut ser = TestingSerializer::new();
@@ -728,12 +725,12 @@ fn test_pagable_round_trip() {
     let mut de = TestingDeserializer::new(&bytes);
     assert_eq!(ty, Ty::pagable_deserialize(&mut de).unwrap());
 
-    let matcher = TypeMatcherBoxAlloc.ty(&ty);
+    let matcher = Matcher::of(&ty);
     let mut ser = TestingSerializer::new();
     matcher.pagable_serialize(&mut ser).unwrap();
     let bytes = ser.finish();
     let mut de = TestingDeserializer::new(&bytes);
-    let matcher = TypeMatcherBox::pagable_deserialize(&mut de).unwrap();
+    let matcher = Matcher::pagable_deserialize(&mut de).unwrap();
     Heap::temp(|heap| {
         assert!(matcher.matches(heap.alloc_simple(Square).to_value()));
         assert!(!matcher.matches(heap.alloc_simple(Blot).to_value()));
@@ -750,10 +747,7 @@ fn test_recursive_type_pagable_round_trip() {
     use pagable::testing::TestingDeserializer;
     use pagable::testing::TestingSerializer;
 
-    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     let ty = StarlarkShapes::starlark_type_repr();
     let mut ser = TestingSerializer::new();
@@ -762,12 +756,12 @@ fn test_recursive_type_pagable_round_trip() {
     let mut de = TestingDeserializer::new(&bytes);
     assert_eq!(ty, Ty::pagable_deserialize(&mut de).unwrap());
 
-    let matcher = TypeMatcherBoxAlloc.ty(&ty);
+    let matcher = Matcher::of(&ty);
     let mut ser = TestingSerializer::new();
     matcher.pagable_serialize(&mut ser).unwrap();
     let bytes = ser.finish();
     let mut de = TestingDeserializer::new(&bytes);
-    let matcher = TypeMatcherBox::pagable_deserialize(&mut de).unwrap();
+    let matcher = Matcher::pagable_deserialize(&mut de).unwrap();
     Heap::temp(|heap| {
         let squares = heap.alloc(AllocList([heap.alloc_simple(Square).to_value()]));
         assert!(matcher.matches(squares.to_value()));
@@ -939,7 +933,8 @@ fn test_recursive_type_is_not_stable() {
         assert!(shapes.try_get().is_ok());
         ListData::from_value_mut(list.to_value())
             .unwrap()
-            .push(heap.alloc_simple(Blot).to_value(), heap);
+            .push(heap.alloc_simple(Blot).to_value(), heap)
+            .unwrap();
         assert!(shapes.try_get().is_err());
     });
 }

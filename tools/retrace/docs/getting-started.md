@@ -12,7 +12,7 @@ table of the checkout's recent commands.
 - **Latest invocation** opens the newest command the list has, and says which
   that is.
 - **Local log or trace file…** opens a file dialog, for an event log or a
-  trace. It starts in the checkout's log directory.
+  conversion (`.retrace`). It starts in the checkout's log directory.
 - Click a row to open that command.
 - Type in the box above the table to narrow it, by command line or Command ID.
 - The box also opens what is not in the table: paste a Command ID, a link with
@@ -30,10 +30,17 @@ buck2 records when the command is run with `--log-action-graph`.
 
 The big panel is the timeline. Time runs from left to right, and each bar is
 one action. A bar's colour is the action's class, which the chips on the menu
-bar name.
+bar name: the kind of thing that the action builds, or `cache` where a cache
+served the action. [The honesty contract](contract.md#what-kind-an-action-is)
+says which kind an action is of, in its section "What kind an action is". A
+`buck2 test` command also has a bar for each test listing and each test
+process, after its build, in the lanes that the build leaves free. What the
+command itself did has bars there too: a wait for another command, a sync of
+the file watcher, the sending of a file to a device.
 
 - Click a bar for the action's details: its target, how long it took and the
-  stages its time went to.
+  stages its time went to. A test's details also name its test cases, with how
+  each ended and how long it took.
 - **Critical path** opens the longest chain of actions that each had to wait
   for the one before. Start there to see what made a command slow. While the
   dependency graph of a large build is still being read, it shows the path

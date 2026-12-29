@@ -482,7 +482,8 @@ mod tests {
                 ))?;
                 updater
                     .set_file_system_baseline(FileSystemBaseline::Revision(Arc::from("base")))?;
-                let out = ProjectRelativePathBuf::try_from(format!("buck-out/{isolation}"))?;
+                let out =
+                    ProjectRelativePathBuf::try_from(format!("buck-out/{isolation}")).unwrap();
                 updater.set_buck_out_path(Some(out.clone()))?;
                 updater.set_isolation_dir(fs.path().resolve(&out))?;
                 let expected = fs.path().resolve(&out).to_string();
@@ -546,7 +547,7 @@ mod tests {
             let mut updater = second.unsafe_dice().updater(*root);
             let mut changes = FileChangeTracker::new();
             changes.file_contents_changed(IProjectRelativePath::intern_directly(
-                ProjectRelativePath::new("f")?,
+                ProjectRelativePath::new("f").unwrap(),
             ));
             changes.write_to_dice(&mut updater)?;
             let tx = updater.commit().await;
@@ -571,8 +572,10 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         })
         .unwrap()
     }
@@ -679,8 +682,10 @@ mod tests {
             eviction_policy,
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         })
         .unwrap()
     }
@@ -917,8 +922,10 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         })?;
         let (manager, _) = provider.create(configuration, DiceData::new()).await?;
         assert!(path.is_dir());

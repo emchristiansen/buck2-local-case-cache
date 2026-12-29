@@ -23,6 +23,7 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
@@ -77,7 +78,7 @@ fn make_writable(path: &AbsNormPath) -> buck2_error::Result<()> {
                 buck2_fs::error::IoError::new_with_path("read_dir", path, e).categorize_internal()
             })?;
             let name = entry.file_name();
-            make_writable(&path.join(ForwardRelativePath::new(&name)?))?;
+            make_writable(&path.join(ForwardRelativePath::new(&name).categorize_input()?))?;
         }
     } else if file_type.is_file() {
         if shared(&metadata) {
@@ -147,18 +148,22 @@ mod tests {
         let temp = ProjectRootTemp::new()?;
         let fs = temp.path();
         let dir = rel("buck-out/v2/gen/dir");
-        fs.write_file(dir.join(ForwardRelativePath::new("a")?), "a", false)?;
-        fs.write_file(dir.join(ForwardRelativePath::new("sub/b")?), "b", true)?;
+        fs.write_file(dir.join(ForwardRelativePath::new("a").unwrap()), "a", false)?;
+        fs.write_file(
+            dir.join(ForwardRelativePath::new("sub/b").unwrap()),
+            "b",
+            true,
+        )?;
         let mut builder = ActionDirectoryBuilder::empty_exhaustive();
         builder
             .insert(
-                ForwardRelativePath::new("a")?,
+                ForwardRelativePath::new("a").unwrap(),
                 DirectoryEntry::Leaf(file("a", false)),
             )
             .unwrap();
         builder
             .insert(
-                ForwardRelativePath::new("sub/b")?,
+                ForwardRelativePath::new("sub/b").unwrap(),
                 DirectoryEntry::Leaf(file("b", true)),
             )
             .unwrap();
@@ -208,7 +213,7 @@ mod tests {
         fs_util::hard_link(&a, &b)?;
         fs_util::write(&alone, b"alone")?;
         let alone_inode = fs_util::metadata(&alone)?.ino();
-        // As the disk-state core leaves tracked files.
+        // As the materializer leaves tracked files.
         for file in [&a, &alone] {
             fs_util::set_writable(file, false)?;
         }

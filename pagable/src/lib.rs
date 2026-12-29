@@ -45,6 +45,7 @@ pub use typetag::PagableRegisteredFor;
 pub use typetag::PagableTagged;
 pub use typetag::PagableTypeTag;
 
+pub mod alloc_counters;
 pub mod arc_erase;
 pub mod context;
 mod deferred_value;
@@ -54,6 +55,7 @@ mod hashers;
 mod impls;
 mod pagable_arc;
 pub mod pagable_slot;
+pub mod page_in_by_type;
 mod partial_pagable_arc;
 #[cfg(feature = "tokio")]
 pub mod prepare;
@@ -66,6 +68,7 @@ pub mod traits;
 pub mod typetag;
 pub mod value_serialize;
 
+pub use deferred_value::DeferredFieldReadsEnabled;
 pub use deferred_value::DeferredValue;
 pub use deser_recipe::PagableDeserializerRecipe;
 pub use deser_recipe::PagableDeserializerRecipeImpl;

@@ -341,6 +341,31 @@ async fn test_incremental_build_after_page_out_True(buck: &Buck) -> anyhow::Resu
     incremental_build_after_page_out(buck, true).await
 }
 
+/// With `hydration.time_page_in_by_type`, `status` lists the types that page-in built.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_status_lists_what_page_in_built_by_type(buck: &Buck) -> anyhow::Result<()> {
+    // A count, two times in milliseconds, and the name of a type.
+    static BUILT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^ +\d+ +\d+\.\d +\d+\.\d  \S").unwrap());
+
+    hydration_settings(buck, &[("time_page_in_by_type", Bool(true))])?;
+    write_src(buck, "content-0\n")?;
+    build(buck).await?;
+    let out = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert!(!BUILT.is_match(&out), "nothing was paged in yet:\n{out}");
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert!(paged_in_count(&build(buck).await?)? > 0);
+    let out = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert!(out.contains("type built by page-in"), "{out}");
+    assert!(BUILT.is_match(&out), "no type is listed:\n{out}");
+    Ok(())
+}
+
 /// The actions the last command ran, each as its category and identifier, sorted.
 async fn actions_run(buck: &Buck) -> anyhow::Result<Vec<String>> {
     let actions = filter_events(
@@ -888,6 +913,45 @@ async fn test_config_change_after_page_out_analysis_validation(buck: &Buck) -> a
     Ok(())
 }
 
+/// The DICE version the last command ran at.
+async fn dice_version(buck: &Buck) -> anyhow::Result<Value> {
+    let versions = filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "SpanStart",
+            "data",
+            "CommandCritical",
+            "dice_version",
+        ],
+    )
+    .await?;
+    versions
+        .into_iter()
+        .next()
+        .context("The command did not enter DICE")
+}
+
+#[buck_test(data_dir = "paging")]
+async fn test_page_out_leaves_the_configuration_of_the_graph(buck: &Buck) -> anyhow::Result<()> {
+    // The client sends a page-out none of its invocation's configuration, of which this
+    // setting is a part that DICE tracks. Were the page-out to put its own in place of the
+    // build's, the next build would check the dependencies of everything the setting reaches.
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    let build = [
+        "//:mysrcrule",
+        "--setting",
+        "starlark.max_callstack_size=200",
+    ];
+    buck.build(&build).await?;
+    let version = dice_version(buck).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+    buck.build(&build).await?;
+    assert_eq!(dice_version(buck).await?, version);
+    Ok(())
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_page_out_frozen_value_into_already_paged_out_heap(buck: &Buck) -> anyhow::Result<()> {
     hydration_settings(buck, &[])?;
@@ -977,6 +1041,63 @@ async fn test_builtin_providers_with_none_fields_are_read_back_from_a_page(
     assert!(
         paged_in_count_for_key_type(&paged_in, "AnalysisKey")? >= 2,
         "the analysis of both targets should come from its page"
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    meta_only = "Decoded Starlark rows are reloadable only in Meta's build; OSS recipes retain their bytes"
+)]
+async fn test_command_end_purges_decoded_rows(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("defer_field_reads", Bool(true)),
+        ],
+    )?;
+    // Deferred providers are read from their analysis row on first access, so
+    // the two commands read different providers of one restored analysis.
+    for (name, read) in [
+        ("my_info", "providers[MyInfo].value"),
+        (
+            "default_info",
+            "len(providers[DefaultInfo].default_outputs)",
+        ),
+    ] {
+        std::fs::write(
+            buck.cwd().join(format!("read_{name}.bxl")),
+            format!(
+                "load(\":rules.bzl\", \"MyInfo\")\n\
+                 def _main(ctx):\n\
+                 \x20   providers = ctx.analysis(ctx.configured_targets(\"root//:analysis_leaf\")).providers()\n\
+                 \x20   ctx.output.print({read})\n\
+                 main = bxl_main(impl = _main, cli_args = {{}})\n"
+            ),
+        )?;
+    }
+
+    buck.build(&["//:analysis_leaf"]).await?;
+    page_out(buck).await?;
+    let first = buck.bxl(&["root//:read_my_info.bxl:main"]).await?;
+    assert_eq!(first.stdout.trim(), "0");
+    assert!(
+        paged_in_count(&first)? > 0,
+        "the first command should restore the analysis"
+    );
+    let second = buck.bxl(&["root//:read_default_info.bxl:main"]).await?;
+    assert_eq!(second.stdout.trim(), "0");
+    assert_eq!(
+        paged_in_count(&second)?,
+        0,
+        "the second command should reuse the resident analysis, not restore a DICE value"
+    );
+    assert!(
+        count_or_zero(&second.invocation_record()?["paging_data_keys_in"])? > 0,
+        "the first command's end should purge the analysis row, so reading a \
+         provider it left unread fetches the row again"
     );
     Ok(())
 }
@@ -1497,12 +1618,6 @@ async fn test_data_key_io_in_invocation_record(buck: &Buck) -> anyhow::Result<()
         "record running total {} is behind the page-out's {page_out_daemon_bytes_out}",
         cumulative["data_key_bytes_out"]
     );
-    // DataKeys are content-addressed, so nothing can be read that was not written
-    // first: net offloaded bytes are never negative.
-    assert!(
-        cumulative["data_key_bytes_out"] >= cumulative["data_key_bytes_in"],
-        "paged-in bytes exceed paged-out bytes in the running totals: {cumulative:?}"
-    );
     // DataKey accounting is a superset of the per-DICE-value page-in bytes, which
     // miss nested PagableArc sub-values. Both are deltas for this same command.
     let page_in_bytes = count_or_zero(&rebuild.invocation_record()?["page_in_bytes"])?;
@@ -1652,6 +1767,57 @@ async fn test_page_out_command_reports_summary(buck: &Buck) -> anyhow::Result<()
             "nothing asked the page-out to stop: {summary}"
         );
     }
+    Ok(())
+}
+
+/// With `hydration.long_row_files`, the store keeps its long rows in files of their own, and a
+/// build reads back what was paged out.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_reads_back_from_long_row_files(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("defer_field_reads", Bool(false)),
+            ("long_row_files", Bool(true)),
+        ],
+    )?;
+    let storage_dir = buck.cwd().join("paging-storage");
+    let build = || {
+        buck.build(&["//:many_actions"])
+            .env("BUCK2_DICE_DB_PATH", &storage_dir)
+    };
+    write_src(buck, "before eviction\n")?;
+    assert_eq!(
+        target_output(&build().await?, "many_actions")?,
+        "before eviction\n"
+    );
+    assert!(count(&page_out(buck).await?["paged_out_count"])? > 0);
+
+    // The analysis of `many_actions` registers 2,000 actions, which makes rows too long for
+    // a page.
+    let mut long_rows = 0;
+    for entry in std::fs::read_dir(&storage_dir)? {
+        let path = entry?.path();
+        if path.to_str().is_some_and(|path| path.ends_with(".long.db")) {
+            long_rows += rusqlite::Connection::open(&path)?.query_row(
+                "SELECT COUNT(*) FROM pagable_data",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+    }
+    assert!(long_rows > 0, "expected rows in the store's long-row files");
+
+    write_src(buck, "after eviction\n")?;
+    let changed = build().await?;
+    assert_eq!(target_output(&changed, "many_actions")?, "after eviction\n");
+    assert_eq!(changed.invocation_record()?["analysis_count"], 0);
+    assert!(paged_in_count(&changed)? > 0);
     Ok(())
 }
 

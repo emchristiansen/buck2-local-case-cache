@@ -301,6 +301,15 @@ ActionError {
     # Optional list of error categorizations provided by an error handler which is invoked
     # in the event of a failed action, or an error message if the error handler failed.
     error_diagnostics: Optional[ActionErrorDiagnostics],
+
+    # Present when the last command failed with a NativeLink google.rpc.ErrorInfo.
+    # These values come directly from the remote status and are never truncated.
+    re_error_info: Optional[ReErrorInfo],
+}
+
+ReErrorInfo {
+    domain: str,  # "nativelink.com"
+    reason: str,  # e.g. "ACTION_OOM_KILLED"
 }
 
 ActionKey {

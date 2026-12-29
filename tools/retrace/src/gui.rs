@@ -55,6 +55,7 @@ use crate::detail;
 use crate::graph;
 use crate::humanize;
 use crate::ingest;
+use crate::loading;
 use crate::parse;
 use crate::quality;
 use crate::sim;
@@ -62,6 +63,7 @@ use crate::types::CLASS_NAMES;
 use crate::types::F_CACHE_HIT;
 use crate::types::F_FAILED;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_TEST;
 use crate::types::Trace;
 
 /// Dropping a request cancels its work without joining on the UI thread.
@@ -69,6 +71,10 @@ pub struct Worker<T> {
     rx: mpsc::Receiver<T>,
     cancel: Arc<AtomicBool>,
 }
+
+/// What [`Worker::poll`] says of work whose thread ended and sent nothing, as a panic on it
+/// leaves it.
+pub struct Gone;
 
 impl<T> Worker<T> {
     /// A request for work that another thread does: what that thread sends its result
@@ -87,8 +93,49 @@ impl<T> Worker<T> {
         )
     }
 
+    /// Starts `work` on a thread called `name`. The work is handed what to send its results
+    /// with, and the flag that is set once nobody waits for them any more.
+    pub fn spawn<F>(name: &str, work: F) -> std::io::Result<Self>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mpsc::Sender<T>, &AtomicBool) + Send + 'static,
+    {
+        let (tx, worker, cancel) = Self::channel();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || work(&tx, &cancel))?;
+        Ok(worker)
+    }
+
+    /// A request for work that is done already: `sent` is what it has to give.
+    pub fn done(sent: T) -> Self {
+        let (tx, worker, _) = Self::channel();
+        // `worker` holds the other end, so there is somewhere for it to go
+        drop(tx.send(sent));
+        worker
+    }
+
     pub fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// What the work sent, once it has sent it, or that its thread is [`Gone`]. `None` while
+    /// the work is still under way: nothing else wakes the window when it ends, so the window
+    /// is asked to draw again after `again`.
+    pub fn poll(&self, ctx: &egui::Context, again: std::time::Duration) -> Option<Result<T, Gone>> {
+        match self.rx.try_recv() {
+            Ok(sent) => Some(Ok(sent)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Gone)),
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(again);
+                None
+            }
+        }
+    }
+
+    /// Asks the work to stop, and goes on waiting for what it still sends.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -625,10 +672,6 @@ pub struct Panels {
     pub glossary: bool,
 }
 
-/// Opens one Analysis-menu panel. Every menu entry carries its own
-/// opener, so an entry cannot be written for a panel that does not exist.
-type PanelOpener = fn(&mut Ready);
-
 /// One or more live overrides on the critical path. The walker keeps a
 /// stack of them rather than a single slot: two steps on the same chain
 /// each showing "saves 66s" do not save 132s together, so the only way
@@ -836,10 +879,12 @@ pub struct Ready {
     pub minimap: Option<egui::TextureHandle>,
     pub conc: Vec<u32>,
     pub conc_max: u32,
+    /// The stretch of the timeline that [`Self::conc`] is spread over.
+    pub conc_window: (i64, i64),
     /// act index -> its stage array (None = record has no stages)
     pub stage_cache: HashMap<usize, Option<[i64; crate::detail::STAGE_N]>>,
     /// Compact positioned coverage; stage counters never acquire timestamps.
-    pub activity_cache: HashMap<usize, Vec<(i64, i64, bool)>>,
+    pub activity_cache: HashMap<usize, Vec<(i64, i64, crate::activity::Stretch)>>,
     pub activity_state: Vec<u8>,
     pub activity_cache_intervals: usize,
     /// per act, the recorded `stages.cache_query_us`: `None` when the
@@ -896,7 +941,6 @@ pub struct Ready {
     /// and how many those are is `canvas_h / row_h`.
     pub canvas_h: f32,
     pub gstate: GState,
-    graph_explicit: bool,
     pub graph_warning: Option<String>,
     pub native_popups: bool,
     /// The Open menu's own state. It only ever records what was asked
@@ -952,83 +996,61 @@ pub struct Ready {
 }
 
 impl Ready {
+    /// Test support: the window over `tr`, the trace of a fixture. The graph of the fixture
+    /// that goes with it by its name is read on a thread of its own, as the graph of a
+    /// build reaches the window after its trace. Nothing that the program opens comes this
+    /// way: a build that the window loads brings its graph with it (`Ready::from_loaded`).
     pub fn new(tr: Trace, run_id: Option<String>) -> Self {
-        Self::new_with_graph(tr, run_id, None)
+        // a conversion file holds its own graph: there is none to look for by its name
+        let beside = match tr.conversion() {
+            Some(_) => None,
+            None => graph::sibling_graph_path(&tr.path),
+        };
+        let reading = beside.map(|path| {
+            // the window can close while a worker is still running, so
+            // a closed channel is an ordinary outcome and not an error
+            Worker::spawn("retrace-graph", move |tx, _| {
+                drop(tx.send(graph::load_graph(&path)))
+            })
+        });
+        match reading.transpose() {
+            Ok(reading) => Self::new_with_pending_graph(tr, run_id, reading),
+            Err(e) => {
+                let mut ready = Self::new_with_pending_graph(tr, run_id, None);
+                ready.gstate = GState::Failed(format!("cannot start graph worker: {e}"));
+                ready
+            }
+        }
     }
 
-    fn new_with_graph(tr: Trace, run_id: Option<String>, graph_path: Option<String>) -> Self {
-        Self::new_with_pending_graph(tr, run_id, graph_path, None, parse::DEFAULT_MAX_INPUT_BYTES)
-    }
-
-    fn from_loaded(
-        loaded: LoadedTrace,
-        run_sel: Option<&str>,
-        graph_path: Option<String>,
-    ) -> anyhow::Result<Self> {
-        // Invalid run selection drops the request-owned preload before it
-        // can be adopted. The existing pair gate still runs in poll_graph.
+    fn from_loaded(loaded: LoadedTrace, run_sel: Option<&str>) -> anyhow::Result<Self> {
+        // A run that the trace does not hold is refused before the window is made of it.
+        // Whether the graph is that run's is judged in poll_graph.
         let run_id = parse::select_trace_run(&loaded.tr, run_sel)?;
-        Ok(Self::from_validated_load(loaded, run_id, graph_path))
+        Ok(Self::from_validated_load(loaded, run_id))
     }
 
-    fn from_validated_load(
-        mut loaded: LoadedTrace,
-        run_id: Option<String>,
-        graph_path: Option<String>,
-    ) -> Self {
+    fn from_validated_load(mut loaded: LoadedTrace, run_id: Option<String>) -> Self {
         let notices = std::mem::take(&mut loaded.notices);
         let viewing = loaded.viewing.take();
         let toast = loaded.toast.take();
-        let (tr, pending, max_input_bytes) = loaded.into_parts();
-        let mut ready =
-            Self::new_with_pending_graph(tr, run_id, graph_path, pending, max_input_bytes);
+        let (tr, pending) = loaded.into_parts();
+        let mut ready = Self::new_with_pending_graph(tr, run_id, pending);
         ready.open_warnings = notices;
         ready.viewing = viewing;
         ready.toast = toast.map(|said| (said, Instant::now()));
         ready
     }
 
+    /// The window over `tr`. `pending` is what its graph comes from, where it has one.
     fn new_with_pending_graph(
         tr: Trace,
         run_id: Option<String>,
-        graph_path: Option<String>,
         pending: Option<Worker<anyhow::Result<graph::Graph>>>,
-        max_input_bytes: u64,
     ) -> Self {
-        let graph_explicit = graph_path.is_some();
-        let gstate = if let Some(rx) = pending {
-            GState::Loading(rx)
-        } else {
-            match graph_path.or_else(|| graph::sibling_graph_path(&tr.path)) {
-                Some(gp) => {
-                    let (tx, rx, cancel) = Worker::channel();
-                    let started = std::thread::Builder::new()
-                        .name("retrace-graph".into())
-                        .spawn(move || {
-                            // the window can close while a worker is still running, so
-                            // a closed channel is an ordinary outcome and not an error
-                            let result = graph::load_graph_cancellable_with_workers_and_limit(
-                                &gp,
-                                &cancel,
-                                crate::parallelism::graph_workers(),
-                                max_input_bytes,
-                            );
-                            if let Ok(g) = &result {
-                                graph::dropped_line_notice(
-                                    &gp,
-                                    g.dropped_lines,
-                                    g.dropped_interior,
-                                );
-                            }
-                            drop(tx.send(result));
-                        });
-                    match started {
-                        Ok(_) => GState::Loading(rx),
-                        Err(e) => GState::Failed(format!("cannot start graph worker: {e}")),
-                    }
-                }
-                None => GState::Absent,
-            }
+        let gstate = match pending {
+            Some(rx) => GState::Loading(rx),
+            None => GState::Absent,
         };
         let recipes = tr
             .acts
@@ -1041,7 +1063,10 @@ impl Ready {
         let nhits = tr
             .acts
             .iter()
-            .filter(|a| a.flags & F_CACHE_HIT != 0 && tr.action_in_run(a, run_id.as_deref()))
+            .filter(|a| {
+                a.flags & (F_CACHE_HIT | F_TEST) == F_CACHE_HIT
+                    && tr.action_in_run(a, run_id.as_deref())
+            })
             .count() as i64;
         let restored: f64 = tr
             .acts
@@ -1075,7 +1100,9 @@ impl Ready {
             .acts
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.flags & F_FAILED != 0 && tr.action_in_run(a, run_id.as_deref()))
+            .filter(|(_, a)| {
+                a.flags & (F_FAILED | F_TEST) == F_FAILED && tr.action_in_run(a, run_id.as_deref())
+            })
             .map(|(i, _)| i)
             .collect();
         Ready {
@@ -1110,6 +1137,7 @@ impl Ready {
             minimap: None,
             conc: Vec::new(),
             conc_max: 1,
+            conc_window: (0, 0),
             stage_cache: HashMap::new(),
             activity_cache: HashMap::new(),
             activity_state: vec![0; n_acts],
@@ -1142,7 +1170,6 @@ impl Ready {
             canvas_y0: 0.0,
             canvas_h: canvas::DEFAULT_CANVAS_H,
             gstate,
-            graph_explicit,
             graph_warning: None,
             native_popups: config::native_popups(),
             open: open::OpenState::default(),
@@ -1328,7 +1355,7 @@ impl Ready {
         let mut flags = vec![false; self.tr.acts.len()];
         let mut list = Vec::new();
         for (i, a) in self.tr.acts.iter().enumerate() {
-            if a.flags & F_NOT_RECIPE != 0 || !self.tr.action_in_run(a, self.run_id.as_deref()) {
+            if a.is_bookkeeping() || !self.tr.action_in_run(a, self.run_id.as_deref()) {
                 continue;
             }
             let name = &self.tr.names[a.name as usize];
@@ -1354,13 +1381,10 @@ impl Ready {
             return;
         }
         let tr = self.tr.clone();
-        let (tx, worker, cancel) = Worker::channel();
-        match std::thread::Builder::new()
-            .name("retrace-digests".into())
-            .spawn(move || {
-                drop(tx.send(load_digest_index(&tr, &cancel)));
-            }) {
-            Ok(_) => self.digest_running = Some(worker),
+        match Worker::spawn("retrace-digests", move |tx, cancel| {
+            drop(tx.send(load_digest_index(&tr, cancel)));
+        }) {
+            Ok(worker) => self.digest_running = Some(worker),
             Err(e) => self.digest_error = Some(format!("cannot start digest index: {e}")),
         }
     }
@@ -1369,22 +1393,18 @@ impl Ready {
         let Some(worker) = &self.digest_running else {
             return;
         };
-        match worker.try_recv() {
+        let Some(done) = worker.poll(ctx, std::time::Duration::from_millis(100)) else {
+            return;
+        };
+        self.digest_running = None;
+        match done {
             Ok(Ok(index)) => {
                 self.digest_ix = Some(index);
-                self.digest_running = None;
                 self.apply_filter();
             }
-            Ok(Err(e)) => {
-                self.digest_error = Some(format!("cannot index digests: {e:#}"));
-                self.digest_running = None;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
+            Ok(Err(e)) => self.digest_error = Some(format!("cannot index digests: {e:#}")),
+            Err(Gone) => {
                 self.digest_error = Some("digest index worker stopped; see stderr".into());
-                self.digest_running = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100))
             }
         }
     }
@@ -1419,7 +1439,6 @@ impl Ready {
             return;
         }
         self.an_error = None;
-        let (tx, rx, cancel) = Worker::channel();
         let tr = self.tr.clone();
         let run_id = self.run_id.clone();
         let (g, bundle) = match &self.gstate {
@@ -1427,25 +1446,23 @@ impl Ready {
             _ => (None, None),
         };
         self.an_lacks_graph = g.is_none();
-        let started = std::thread::Builder::new()
-            .name("retrace-analysis".into())
-            .spawn(move || {
-                drop(
-                    tx.send(
-                        compute_analysis_cancellable(
-                            &tr,
-                            g.as_deref(),
-                            bundle.as_deref(),
-                            run_id.as_deref(),
-                            reports,
-                            &|| cancel.load(Ordering::Relaxed),
-                        )
-                        .map(Box::new),
-                    ),
-                );
-            });
+        let started = Worker::spawn("retrace-analysis", move |tx, cancel| {
+            drop(
+                tx.send(
+                    compute_analysis_cancellable(
+                        &tr,
+                        g.as_deref(),
+                        bundle.as_deref(),
+                        run_id.as_deref(),
+                        reports,
+                        &|| cancel.load(Ordering::Relaxed),
+                    )
+                    .map(Box::new),
+                ),
+            );
+        });
         match started {
-            Ok(_) => self.an_running = Some(rx),
+            Ok(rx) => self.an_running = Some(rx),
             Err(e) => self.an_error = Some(format!("cannot start analysis worker: {e}")),
         }
     }
@@ -1592,70 +1609,65 @@ impl Ready {
         } else {
             None
         };
-        let (tx, rx, cancel) = Worker::channel();
-        self.cp_sim_rx = Some(rx);
-        let started = std::thread::Builder::new()
-            .name("retrace-scenario".into())
-            .spawn(move || {
-                let canceled = || cancel.load(Ordering::Relaxed);
-                if canceled() {
-                    return;
-                }
-                let base = admission
-                    .as_ref()
-                    .map_or_else(|| b.dag.weight_us.clone(), |a| a.weights.clone());
-                let acts: Vec<(usize, i64)> = want.iter().map(|&(_, act, w)| (act, w)).collect();
-                let Some(sc) = sim::stack_overrides_cancellable(&b, base, &acts, &label, &canceled)
+        let started = Worker::spawn("retrace-scenario", move |tx, cancel| {
+            let canceled = || cancel.load(Ordering::Relaxed);
+            if canceled() {
+                return;
+            }
+            let base = admission
+                .as_ref()
+                .map_or_else(|| b.dag.weight_us.clone(), |a| a.weights.clone());
+            let acts: Vec<(usize, i64)> = want.iter().map(|&(_, act, w)| (act, w)).collect();
+            let Some(sc) = sim::stack_overrides_cancellable(&b, base, &acts, &label, &canceled)
+            else {
+                return;
+            };
+            let mut w = sc.w;
+            let s = sc.sim;
+            let w_us = s.path.iter().map(|&n| w[n as usize]).collect();
+            let path = s
+                .path
+                .iter()
+                .map(|&n| b.dag.act_of_node[n as usize] as usize)
+                .collect();
+            let cp_us = s.cp_us;
+            if tx
+                .send(CpSimMsg::View(CpSimView {
+                    act,
+                    label: s.label,
+                    base_cp_us: s.base_cp_us,
+                    cp_us,
+                    path,
+                    w_us,
+                }))
+                .is_err()
+            {
+                return;
+            }
+            // N more replays, one per row. That is what a marginal costs;
+            // they stream so the scenario's own numbers never wait on them.
+            for (g, &(k, _, _)) in sc.groups.iter().zip(&want) {
+                let Some(m) = sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, g, &canceled)
                 else {
                     return;
                 };
-                let mut w = sc.w;
-                let s = sc.sim;
-                let w_us = s.path.iter().map(|&n| w[n as usize]).collect();
-                let path = s
-                    .path
-                    .iter()
-                    .map(|&n| b.dag.act_of_node[n as usize] as usize)
-                    .collect();
-                let cp_us = s.cp_us;
-                if tx
-                    .send(CpSimMsg::View(CpSimView {
-                        act,
-                        label: s.label,
-                        base_cp_us: s.base_cp_us,
-                        cp_us,
-                        path,
-                        w_us,
-                    }))
-                    .is_err()
-                {
+                if tx.send(CpSimMsg::Margin(k, m)).is_err() {
                     return;
                 }
-                // N more replays, one per row. That is what a marginal costs;
-                // they stream so the scenario's own numbers never wait on them.
-                for (g, &(k, _, _)) in sc.groups.iter().zip(&want) {
-                    let Some(m) = sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, g, &canceled)
-                    else {
-                        return;
-                    };
-                    if tx.send(CpSimMsg::Margin(k, m)).is_err() {
-                        return;
-                    }
-                }
-                if let Some(k) = free_row {
-                    let g = sim::whole_graph_group(&b.dag.weight_us, &w, &sc.edits);
-                    let Some(m) =
-                        sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, &g, &canceled)
-                    else {
-                        return;
-                    };
-                    drop(tx.send(CpSimMsg::Margin(k, m)));
-                }
-                tx.send(CpSimMsg::Complete).ok();
-            });
-        if let Err(e) = started {
-            self.cp_sim_rx = None;
-            self.cp_sim_error = Some(format!("cannot start scenario worker: {e}"));
+            }
+            if let Some(k) = free_row {
+                let g = sim::whole_graph_group(&b.dag.weight_us, &w, &sc.edits);
+                let Some(m) = sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, &g, &canceled)
+                else {
+                    return;
+                };
+                drop(tx.send(CpSimMsg::Margin(k, m)));
+            }
+            tx.send(CpSimMsg::Complete).ok();
+        });
+        match started {
+            Ok(rx) => self.cp_sim_rx = Some(rx),
+            Err(e) => self.cp_sim_error = Some(format!("cannot start scenario worker: {e}")),
         }
     }
 
@@ -1706,14 +1718,12 @@ impl Ready {
             self.cp_savings_combined = combined_top_savings(&b, &self.cp_savings);
             return;
         }
-        let (tx, rx, cancel) = Worker::channel();
-        self.cp_savings_rx = Some(rx);
-        let started = std::thread::Builder::new()
-            .name("retrace-cp-savings".into())
-            .spawn(move || send_step_savings(&b, &tx, &|| cancel.load(Ordering::Relaxed)));
-        if let Err(e) = started {
-            self.cp_savings_rx = None;
-            self.cp_savings_error = Some(format!("cannot start savings worker: {e}"));
+        let started = Worker::spawn("retrace-cp-savings", move |tx, cancel| {
+            send_step_savings(&b, tx, &|| cancel.load(Ordering::Relaxed))
+        });
+        match started {
+            Ok(rx) => self.cp_savings_rx = Some(rx),
+            Err(e) => self.cp_savings_error = Some(format!("cannot start savings worker: {e}")),
         }
     }
 
@@ -1743,26 +1753,23 @@ impl Ready {
                                 return;
                             }
                             let g = Arc::new(g);
-                            let (tx, rx2, cancel) = Worker::channel();
                             let tr = self.tr.clone();
                             let g2 = g.clone();
                             let run_id = self.run_id.clone();
-                            let started = std::thread::Builder::new()
-                                .name("retrace-stitch".into())
-                                .spawn(move || {
-                                    let Ok(d) = dag::build_full_cancellable(
-                                        &tr,
-                                        &g2,
-                                        run_id.as_deref(),
-                                        &cancel,
-                                    ) else {
-                                        return;
-                                    };
-                                    let d = d.map(|(b, st)| (Arc::new(b), st));
-                                    drop(tx.send((g2, d)));
-                                });
+                            let started = Worker::spawn("retrace-stitch", move |tx, cancel| {
+                                let Ok(d) = dag::build_full_cancellable(
+                                    &tr,
+                                    &g2,
+                                    run_id.as_deref(),
+                                    cancel,
+                                ) else {
+                                    return;
+                                };
+                                let d = d.map(|(b, st)| (Arc::new(b), st));
+                                drop(tx.send((g2, d)));
+                            });
                             match started {
-                                Ok(_) => self.gstate = GState::Building(rx2),
+                                Ok(rx2) => self.gstate = GState::Building(rx2),
                                 Err(e) => {
                                     self.reject_graph(format!("cannot start stitch worker: {e}"))
                                 }
@@ -1821,15 +1828,11 @@ impl Ready {
     }
 
     fn reject_graph(&mut self, error: String) {
-        if self.graph_explicit {
-            self.gstate = GState::Failed(error);
-        } else {
-            let warning = format!("ignoring the graph beside this trace: {error}");
-            eprintln!("warning: {warning}");
-            self.toast = Some((warning.clone(), Instant::now()));
-            self.graph_warning = Some(warning);
-            self.gstate = GState::Absent;
-        }
+        let warning = format!("ignoring the graph beside this trace: {error}");
+        eprintln!("warning: {warning}");
+        self.toast = Some((warning.clone(), Instant::now()));
+        self.graph_warning = Some(warning);
+        self.gstate = GState::Absent;
         if self.analysis_requested {
             self.ensure_analysis();
         }
@@ -1845,9 +1848,8 @@ pub enum State {
         since: Instant,
         path: String,
         converting: Arc<AtomicBool>,
-        /// Candidate selectors are committed only after the load is accepted.
+        /// The candidate selector is committed only after the load is accepted.
         run_sel: Option<String>,
-        graph_path: Option<String>,
         /// the build that was on screen when this load started, held so a
         /// failure can put it back
         prev: Option<Box<Ready>>,
@@ -1866,9 +1868,7 @@ pub struct App {
     pub state: State,
     /// the raw `--run` selector; resolved once the parse lands
     pub run_sel: Option<String>,
-    /// Explicit CLI graph applies to the initial trace, not later Opens.
-    pub graph_path: Option<String>,
-    /// The decode limits the first load ran under, kept so the Open menu
+    /// The limits the first load ran under, kept so the Open menu
     /// reads a second build the same way.
     pub opts: parse::LoadOpts,
     pub ingest_out: Option<std::path::PathBuf>,
@@ -1882,7 +1882,6 @@ impl App {
         source: Option<open::Request>,
         run_sel: Option<String>,
         opts: &parse::LoadOpts,
-        graph_path: Option<String>,
         ingest_out: Option<std::path::PathBuf>,
         ingest_phases: bool,
     ) -> Self {
@@ -1894,7 +1893,6 @@ impl App {
                     opts: opts.clone(),
                     out: ingest_out.clone().unwrap_or_else(ingest::default_out_dir),
                     phases: ingest_phases,
-                    graph: graph_path.clone(),
                     // whoever started the window named what it opens on
                     by_program: false,
                 };
@@ -1905,7 +1903,6 @@ impl App {
         Self {
             state,
             run_sel,
-            graph_path,
             opts: opts.clone(),
             ingest_out,
             ingest_phases,
@@ -1936,11 +1933,6 @@ impl App {
                 .clone()
                 .unwrap_or_else(ingest::default_out_dir),
             phases: self.ingest_phases,
-            graph: if reload {
-                self.graph_path.clone()
-            } else {
-                None
-            },
             by_program,
         };
         spawn_load(request, self.take_ready(), load)
@@ -1962,20 +1954,19 @@ impl App {
         }
     }
 
-    /// Accept a completed request atomically with its selectors. A rejected
-    /// parse or run must not change how the restored command is reloaded.
+    /// Accept a completed request atomically with its selector. A rejected
+    /// load or run must not change how the restored command is reloaded.
     ///
     /// `guess` is [`State::Loading`]'s: a guessed command that ran no actions is not opened.
     fn finish_load(
         &mut self,
         loaded: anyhow::Result<LoadedTrace>,
         run_sel: Option<String>,
-        graph_path: Option<String>,
         prev: Option<Box<Ready>>,
         guess: bool,
     ) -> State {
-        match loaded.and_then(|tr| Ready::from_loaded(tr, run_sel.as_deref(), graph_path.clone())) {
-            Ok(ready) if guess && ready.command_view.actions.is_none() => {
+        match loaded.and_then(|tr| Ready::from_loaded(tr, run_sel.as_deref())) {
+            Ok(ready) if guess && !ready.command_view.has_timeline() => {
                 // a guessed command comes from one log, so its trace holds that one command
                 let command_id = match ready.tr.runs.as_slice() {
                     [run] if !run.run.is_empty() => Some(run.run.clone()),
@@ -1989,7 +1980,6 @@ impl App {
                 let start_screen = std::mem::take(&mut self.empty);
                 ready.open.inherit(start_screen, prev.map(|prev| prev.open));
                 self.run_sel = run_sel;
-                self.graph_path = graph_path;
                 State::Ready(Box::new(ready))
             }
             Err(error) => restore(prev, format!("{error:#}")),
@@ -2018,7 +2008,6 @@ struct LoadRequest {
     opts: parse::LoadOpts,
     out: std::path::PathBuf,
     phases: bool,
-    graph: Option<String>,
     /// The load began while the window was in the hands of a program that drives it. A
     /// program may cause nothing that acts outside the window, however long after its press
     /// the load gets to it: such a load fetches no log that is not on this machine.
@@ -2038,10 +2027,8 @@ fn spawn_load(
     + Send
     + 'static,
 ) -> State {
-    let (tx, rx, cancel) = Worker::channel();
     let label = request.source.label();
     let run_sel = request.run_sel.clone();
-    let graph_path = request.graph.clone();
     let guess = prev.is_none()
         && matches!(
             request.source,
@@ -2052,22 +2039,19 @@ fn spawn_load(
         open::Request::Ingest(..)
     )));
     let phase = converting.clone();
-    let started = std::thread::Builder::new()
-        .name("retrace-open".into())
-        .spawn(move || {
-            let result = loader(request, &cancel, &phase);
-            if !cancel.load(Ordering::Relaxed) {
-                drop(tx.send(result));
-            }
-        });
+    let started = Worker::spawn("retrace-open", move |tx, cancel| {
+        let result = loader(request, cancel, &phase);
+        if !cancel.load(Ordering::Relaxed) {
+            drop(tx.send(result));
+        }
+    });
     match started {
-        Ok(_) => State::Loading {
+        Ok(rx) => State::Loading {
             rx,
             since: Instant::now(),
             path: label,
             converting,
             run_sel,
-            graph_path,
             prev,
             guess,
         },
@@ -2075,7 +2059,7 @@ fn spawn_load(
     }
 }
 
-/// Resolve and parse on the loader thread, keeping conversion off the UI thread.
+/// Resolve and load on the loader thread, keeping conversion off the UI thread.
 fn load(
     request: LoadRequest,
     cancel: &AtomicBool,
@@ -2090,66 +2074,72 @@ fn load_trimming(
     request: LoadRequest,
     cancel: &AtomicBool,
     converting: &AtomicBool,
-    keep_under: impl FnOnce(u64, &std::path::Path) -> Option<ingest::store::Removed>,
+    keep_under: impl Fn(u64, &std::path::Path) -> Option<ingest::store::Removed>,
 ) -> anyhow::Result<LoadedTrace> {
-    let mut warnings = Vec::new();
-    let mut opened_into_cache = false;
-    // The command is held from here on, so that no retrace removes it while it loads.
-    let (path, viewing) = match request.source {
-        // a trace opened by its path has had no conversion to hold it
-        open::Request::Trace(p) => {
-            let viewing = ingest::store::Viewing::of_trace(&p);
-            (p, viewing)
-        }
-        open::Request::Ingest(src, from) => {
-            let fetch = if request.by_program {
+    // Through the door that the command line comes through: an event log is converted, or
+    // its conversion found, and a conversion file is read as it is. Any other file is
+    // refused there. The command is held from there on, so that no retrace removes it while
+    // it loads.
+    let input = match &request.source {
+        open::Request::Trace(path) => loading::Input::Trace(
+            path.to_str()
+                .ok_or_else(|| anyhow::anyhow!("{}: path is not utf-8", path.display()))?,
+        ),
+        open::Request::Ingest(source, from) => loading::Input::Log {
+            source,
+            from,
+            cache: &request.out,
+            phases: request.phases,
+            // this load sees to the limit itself, once the conversion is in the cache
+            cache_limit: None,
+            fetch: if request.by_program {
                 ingest::Fetch::LocalOnly
             } else {
                 ingest::Fetch::Allowed
-            };
-            let output = ingest::run_cached_cancellable(
-                &src,
-                &request.out,
-                &from,
-                request.phases,
-                fetch,
-                cancel,
-            )?;
-            for status in &output.status_lines {
-                eprintln!("{status}");
-            }
-            warnings = output.warnings;
-            opened_into_cache = true;
-            // the conversion took the hold before it let go of its own lock
-            (output.trace_path, output.viewing)
-        }
+            },
+        },
     };
-    // Opening a command into the cache is when the cache is brought back under its limit,
-    // whoever opened it. The limit is the person's, and what a program opens fills the disk
-    // as what a person opens does.
+    let mut warnings = Vec::new();
     let mut toast = None;
-    if opened_into_cache
-        && let Some(limit) = config::cache_limit()
-        && let Some(removed) = keep_under(limit, &path)
-    {
-        toast = Some(ingest::store::trimmed_note(removed, limit));
-    }
-    let path = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("{}: path is not utf-8", path.display()))?;
+    let read = loading::read(
+        &loading::Request {
+            input,
+            graph: loading::GraphFrom::Beside,
+            extras: false,
+            run: request.run_sel.as_deref(),
+            repair_cycles: false,
+            limits: &request.opts,
+            cancel: Some(cancel),
+            // a conversion that is found is read, which is what the window then says it does
+            found: Some(&|reading| converting.store(!reading, Ordering::Relaxed)),
+        },
+        &mut |note| match note {
+            loading::Note::Status(status) => eprintln!("{status}"),
+            loading::Note::Warning(warning) => warnings.push(warning),
+        },
+        // Opening a command into the cache is when the cache is brought back under its
+        // limit, whoever opened it, and whether or not its build is then read: the
+        // conversion is in the cache by now. The limit is the person's, and what a
+        // program opens fills the disk as what a person opens does.
+        &mut |conversion| {
+            if let Some(limit) = config::cache_limit()
+                && let Some(removed) = keep_under(limit, conversion)
+            {
+                toast = Some(ingest::store::trimmed_note(removed, limit));
+            }
+        },
+    );
+    let read = match read {
+        Ok(read) => read,
+        Err(loading::LoadError::Cancelled) => anyhow::bail!("load canceled"),
+        Err(loading::LoadError::Refused(why)) => return Err(why),
+    };
     converting.store(false, Ordering::Relaxed);
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "load canceled");
-    let mut loaded = load_pipeline::load_cancellable(
-        path,
-        &request.opts,
-        request.graph.as_deref(),
-        true,
-        cancel,
-    )?;
+    let mut loaded = LoadedTrace::read(read.trace, read.graph);
     loaded.notices = warnings;
-    loaded.viewing = viewing;
+    loaded.viewing = read.viewing;
     loaded.toast = toast;
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "load canceled");
     Ok(loaded)
 }
 
@@ -2207,7 +2197,6 @@ impl App {
                 path,
                 converting,
                 run_sel,
-                graph_path,
                 prev,
                 guess,
             } => {
@@ -2223,9 +2212,8 @@ impl App {
                     Ok(res) => {
                         let prev = prev.take();
                         let run_sel = run_sel.take();
-                        let graph_path = graph_path.take();
                         let guess = *guess;
-                        self.state = self.finish_load(res, run_sel, graph_path, prev, guess);
+                        self.state = self.finish_load(res, run_sel, prev, guess);
                         let capture = match &self.state {
                             // the parse is what knows the command's ID and its name
                             State::Ready(r) => Some(Some(capture_name(&r.tr, r.run_id.as_deref()))),
@@ -2433,7 +2421,7 @@ fn show_find(app: &mut Ready, ctx: &egui::Context) {
 pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     open::poll(app);
     open::error_window(app, &root.ctx().clone());
-    if app.command_view.actions.is_some() {
+    if app.command_view.has_timeline() {
         show_find(app, &root.ctx().clone());
     }
     {
@@ -2487,21 +2475,20 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     }
     app.poll_graph();
     reported_path::give_way(app, ctx);
-    app.cascade.poll();
-    if app.cascade.is_running() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    }
+    app.cascade.poll(ctx);
     if matches!(app.gstate, GState::Loading(_) | GState::Building(_)) {
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
-    if let Some(rx) = &app.an_running {
-        match rx.try_recv() {
+    if let Some(rx) = &app.an_running
+        && let Some(done) = rx.poll(ctx, std::time::Duration::from_millis(100))
+    {
+        app.an_running = None;
+        match done {
             Ok(Ok(mut an)) => {
                 if let Some(previous) = app.an.as_deref_mut() {
                     an.retain_completed_reports(previous);
                 }
                 app.an = Some(an);
-                app.an_running = None;
                 // A panel opened while this worker ran may need another
                 // report. Preserve completed reports and launch only that gap.
                 app.ensure_analysis();
@@ -2509,76 +2496,52 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
                     app.respawn_cp_sim();
                 }
             }
-            Ok(Err(e)) => {
-                app.an_error = Some(format!("{e:#}"));
-                app.an_running = None;
-            }
+            Ok(Err(e)) => app.an_error = Some(format!("{e:#}")),
             // a worker that panicked drops its sender without a send;
             // swallowing that would leave every panel spinning forever
             // behind a busy repaint loop
-            Err(mpsc::TryRecvError::Disconnected) => {
+            Err(Gone) => {
                 app.an_error = Some("the analysis worker panicked; see stderr".to_owned());
-                app.an_running = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
     }
-    if let Some(rx) = &app.cp_sim_rx {
-        loop {
-            match rx.try_recv() {
-                Ok(CpSimMsg::View(sim)) => app.cp_sim = Some(sim),
-                // the worker addresses rows by position and the receiver
-                // is replaced on every mutation, so a margin can only
-                // belong to the list that is on screen
-                Ok(CpSimMsg::Margin(k, m)) => {
-                    if let Some(slot) = app.cp_margins.get_mut(k) {
-                        *slot = Some(m);
-                    }
+    while let Some(rx) = &app.cp_sim_rx
+        && let Some(sent) = rx.poll(ctx, std::time::Duration::from_millis(100))
+    {
+        match sent {
+            Ok(CpSimMsg::View(sim)) => app.cp_sim = Some(sim),
+            // the worker addresses rows by position and the receiver
+            // is replaced on every mutation, so a margin can only
+            // belong to the list that is on screen
+            Ok(CpSimMsg::Margin(k, m)) => {
+                if let Some(slot) = app.cp_margins.get_mut(k) {
+                    *slot = Some(m);
                 }
-                Ok(CpSimMsg::Complete) => {
-                    app.cp_sim_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    app.cp_sim_error = Some(
-                        "Scenario worker stopped before all results completed; see stderr.".into(),
-                    );
-                    app.cp_sim_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                    break;
-                }
+            }
+            Ok(CpSimMsg::Complete) => app.cp_sim_rx = None,
+            Err(Gone) => {
+                app.cp_sim_error = Some(
+                    "Scenario worker stopped before all results completed; see stderr.".into(),
+                );
+                app.cp_sim_rx = None;
             }
         }
     }
-    if let Some(rx) = &app.cp_savings_rx {
-        loop {
-            match rx.try_recv() {
-                Ok(CpSavingsMsg::One(act, save)) => {
-                    app.cp_savings.insert(act, save);
-                }
-                Ok(CpSavingsMsg::Combined(sum, together)) => {
-                    app.cp_savings_combined = Some((sum, together));
-                }
-                Ok(CpSavingsMsg::Complete) => {
-                    app.cp_savings_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    app.cp_savings_error = Some(
-                        "Savings worker stopped before all results completed; see stderr.".into(),
-                    );
-                    app.cp_savings_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
-                    break;
-                }
+    while let Some(rx) = &app.cp_savings_rx
+        && let Some(sent) = rx.poll(ctx, std::time::Duration::from_millis(150))
+    {
+        match sent {
+            Ok(CpSavingsMsg::One(act, save)) => {
+                app.cp_savings.insert(act, save);
+            }
+            Ok(CpSavingsMsg::Combined(sum, together)) => {
+                app.cp_savings_combined = Some((sum, together));
+            }
+            Ok(CpSavingsMsg::Complete) => app.cp_savings_rx = None,
+            Err(Gone) => {
+                app.cp_savings_error =
+                    Some("Savings worker stopped before all results completed; see stderr.".into());
+                app.cp_savings_rx = None;
             }
         }
     }
@@ -2611,13 +2574,14 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
             });
     }
 
-    if app.command_view.actions.is_some() && app.minimap.is_none() {
+    if app.command_view.has_timeline() && app.minimap.is_none() {
         canvas::build_minimap(app, ctx);
     }
-    if app.command_view.actions.is_some() && app.conc.is_empty() {
+    if app.command_view.has_timeline() && app.conc.is_empty() {
         let (c, m) = canvas::build_concurrency(&app.tr);
         app.conc = c;
         app.conc_max = m;
+        app.conc_window = canvas::actions_window(&app.tr);
     }
 
     menu_bar(app, root, ctx);
@@ -2636,7 +2600,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
             chooser.take_up(ctx, &applied);
         }
     }
-    if app.command_view.actions.is_none() {
+    if !app.command_view.has_timeline() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
         return;
@@ -2682,6 +2646,21 @@ fn show_toast(app: &mut Ready, ctx: &egui::Context) {
     }
 }
 
+/// Whether the command is offered a critical path: it ran actions, or it has a timeline and
+/// its log has the path that buck2 reports.
+fn offers_critical_path(app: &Ready) -> bool {
+    app.command_view.actions.is_some()
+        || (app.command_view.has_timeline() && reported_path::available(app))
+}
+
+/// The critical path's button for a command that is offered none: disabled, saying why.
+fn no_critical_path_button(ui: &mut egui::Ui, label: &str) {
+    ui.add_enabled(false, egui::Button::new(label))
+        .on_disabled_hover_text(
+            "Not applicable: no completed actions are attributed to this command.",
+        );
+}
+
 /// A button that opens the critical path: the walker over the recorded dependency graph when the
 /// command has one, otherwise the path buck2 reported in its log. Disabled, saying why, when the
 /// command has neither. Returns whether it was clicked.
@@ -2721,60 +2700,52 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.menu_button("Open", |ui| open::menu(app, ui));
             ui.menu_button("Analysis", |ui| {
-                if app.command_view.actions.is_none() {
+                let timeline = app.command_view.has_timeline();
+                let actions = app.command_view.actions.is_some();
+                // the path that buck2 reports has the steps of a command's tests too
+                let path = offers_critical_path(app);
+                if timeline {
+                    if ui.button("Build Overview").clicked() {
+                        panels::OVERVIEW.open(app, ctx);
+                        app.ensure_analysis();
+                        ui.close();
+                    }
+                } else {
                     ui.label("Command profile is shown in the main window");
-                    ui.add_enabled(false, egui::Button::new("Critical Path"))
-                        .on_disabled_hover_text(
-                            "Not applicable: no completed actions are attributed to this command.",
-                        );
+                }
+                if path && critical_path_button(app, ui, ctx, "Critical Path") {
+                    ui.close();
+                }
+                if timeline && ui.button("Build Timeline").clicked() {
+                    app.panels.command = true;
+                    popup_raise(ctx, "Build timeline");
+                    ui.close();
+                }
+                if !actions {
+                    // What is worked out from the actions of a command is not offered for one
+                    // that ran none, whether or not it ran tests.
+                    if timeline {
+                        ui.separator();
+                    }
+                    if !path {
+                        no_critical_path_button(ui, "Critical Path");
+                    }
                     ui.add_enabled(false, egui::Button::new("Simulation"))
                         .on_disabled_hover_text(
                             "Simulation requires a recorded action dependency graph.",
                         );
                     return;
                 }
-                if ui.button("Build Overview").clicked() {
-                    app.panels.overview = true;
-                    popup_raise(ctx, "Build overview");
-                    app.ensure_analysis();
-                    ui.close();
-                }
-                if critical_path_button(app, ui, ctx, "Critical Path") {
-                    ui.close();
-                }
-                if ui.button("Build Timeline").clicked() {
-                    app.panels.command = true;
-                    popup_raise(ctx, "Build timeline");
-                    ui.close();
-                }
                 ui.separator();
-                let analyses: [(&str, PanelOpener); 9] = [
-                    ("Build breakdown by type", |r| r.panels.breakdown = true),
-                    ("Busiest categories", |r| r.panels.rule_sites = true),
-                    ("Exec-peer percentiles", |r| r.panels.peers = true),
-                    ("Top memory (peak RSS)", |r| r.panels.top_mem = true),
-                    ("What-if: CP-replay scenarios", |r| {
-                        r.panels.whatif = true;
-                    }),
-                    ("Ranked findings", |r| {
-                        r.panels.findings = true;
-                    }),
-                    ("Blast radius (recorded descendant cost)", |r| {
-                        r.panels.blast = true;
-                    }),
-                    ("Upload breakdown (inputs lane)", |r| r.panels.upload = true),
-                    ("Unaccounted time (stall audit)", |r| r.panels.stall = true),
-                ];
-                for (label, open) in analyses {
-                    if ui.button(label).clicked() {
-                        open(app);
-                        popup_raise(ctx, label);
+                for panel in panels::ANALYSES {
+                    if ui.button(panel.title).clicked() {
+                        panel.open(app, ctx);
                         app.ensure_analysis();
                         ui.close();
                     }
                 }
                 ui.separator();
-                if ui.button("Longest actions").clicked() {
+                if ui.button(panels::LONGEST.title).clicked() {
                     if app.longest.is_empty() {
                         let mut idx: Vec<usize> = (0..app.tr.acts.len())
                             .filter(|&i| {
@@ -2794,19 +2765,15 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                             .collect();
                         app.longest = idx;
                     }
-                    app.panels.longest = true;
-                    popup_raise(ctx, "Longest actions");
+                    panels::LONGEST.open(app, ctx);
                     ui.close();
                 }
+                let entry = format!("{} ({})", panels::FAILED.title, app.failed_list.len());
                 if ui
-                    .add_enabled(
-                        !app.failed_list.is_empty(),
-                        egui::Button::new(format!("Failed actions ({})", app.failed_list.len())),
-                    )
+                    .add_enabled(!app.failed_list.is_empty(), egui::Button::new(entry))
                     .clicked()
                 {
-                    app.panels.failed = true;
-                    popup_raise(ctx, "Failed actions");
+                    panels::FAILED.open(app, ctx);
                     ui.close();
                 }
                 {
@@ -2816,12 +2783,9 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         .and_then(|a| a.retries.as_ref())
                         .map(|(c, _)| c.actions)
                         .unwrap_or(0);
-                    if ui
-                        .add_enabled(n > 0, egui::Button::new(format!("Retried actions ({n})")))
-                        .clicked()
-                    {
-                        app.panels.retried = true;
-                        popup_raise(ctx, "Retried actions");
+                    let entry = format!("{} ({n})", panels::RETRIED.title);
+                    if ui.add_enabled(n > 0, egui::Button::new(entry)).clicked() {
+                        panels::RETRIED.open(app, ctx);
                         ui.close();
                     }
                 }
@@ -2835,7 +2799,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     if ui
                         .add_enabled(
                             n > 0,
-                            egui::Button::new(format!("Cancelled attempts ({n})")),
+                            egui::Button::new(format!("{} ({n})", panels::CANCELLED.title)),
                         )
                         .on_hover_text(
                             "Actions where buck2 raced a local and a remote attempt and \
@@ -2843,8 +2807,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         )
                         .clicked()
                     {
-                        app.panels.cancelled = true;
-                        popup_raise(ctx, "Cancelled attempts");
+                        panels::CANCELLED.open(app, ctx);
                         ui.close();
                     }
                 }
@@ -2878,7 +2841,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 } else {
                     "Ctrl+F"
                 };
-                let timeline = app.command_view.actions.is_some();
+                let timeline = app.command_view.has_timeline();
                 // A key beside an item is in the ink of the item's name: the fainter ink that
                 // a menu gives it by default is hard to read.
                 let ink = ui.visuals().widgets.inactive.text_color();
@@ -2941,7 +2904,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 ui.separator();
                 prefs_ui::menu_item(ui);
             });
-            if app.command_view.actions.is_none() {
+            if !app.command_view.has_timeline() {
                 ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
                 ui.label("Command profile · no attributed completed actions");
                 if let Some(warning) = &app.graph_warning {
@@ -2953,7 +2916,11 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 help_menu::bar_end(ui);
                 return;
             }
-            critical_path_button(app, ui, ctx, "Critical path");
+            if offers_critical_path(app) {
+                critical_path_button(app, ui, ctx, "Critical path");
+            } else {
+                no_critical_path_button(ui, "Critical path");
+            }
             if ui
                 .button("Build timeline")
                 .on_hover_text("Startup, analysis, actions and installation on one recorded clock")
@@ -3073,8 +3040,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     .on_hover_text("click for capture health detail")
                     .clicked()
                 {
-                    app.panels.health = true;
-                    popup_raise(ctx, "Capture health");
+                    panels::HEALTH.open(app, ctx);
                     app.ensure_analysis();
                 }
             }
@@ -3149,38 +3115,12 @@ fn title(capture: Option<&str>) -> String {
     }
 }
 
-/// The GUI entry point: spawn the parse on a worker thread so the
-/// window opens instantly, then hand the channel to eframe. This is the
-/// only code in the crate that opens a window.
-pub fn run(path: String, run_sel: Option<String>, opts: &parse::LoadOpts) -> anyhow::Result<()> {
-    run_with_graph(path, run_sel, opts, None, None, false)
-}
-
-pub fn run_with_graph(
-    path: String,
-    run_sel: Option<String>,
-    opts: &parse::LoadOpts,
-    graph_path: Option<String>,
-    ingest_out: Option<std::path::PathBuf>,
-    ingest_phases: bool,
-) -> anyhow::Result<()> {
-    run_request(
-        Some(open::Request::Trace(path.into())),
-        run_sel,
-        opts,
-        graph_path,
-        ingest_out,
-        ingest_phases,
-    )
-}
-
 /// Open the window on an unresolved CLI source without blocking on ingestion, or on the empty
 /// window when there is no source.
 pub fn run_request(
     request: Option<open::Request>,
     run_sel: Option<String>,
     opts: &parse::LoadOpts,
-    graph_path: Option<String>,
     ingest_out: Option<std::path::PathBuf>,
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
@@ -3188,14 +3128,7 @@ pub fn run_request(
     crate::remote::allow();
     // Until the command is read, the window is titled for what was asked for.
     let title = title(request.as_ref().map(open::Request::label).as_deref());
-    let app = App::initial(
-        request,
-        run_sel,
-        opts,
-        graph_path,
-        ingest_out,
-        ingest_phases,
-    );
+    let app = App::initial(request, run_sel, opts, ingest_out, ingest_phases);
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]),
         // wgpu (Metal on macOS, Vulkan/GL elsewhere), NOT the default
@@ -3289,8 +3222,7 @@ mod tests {
     #[test]
     fn a_build_read_in_one_pass_gives_back_only_the_row_it_kept() {
         use crate::loading;
-        let dir = crate::temp_path("gui-one-pass");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         let source = crate::ingest::Source::Path(log);
         let limits = parse::LoadOpts::default();
@@ -3308,6 +3240,7 @@ mod tests {
                 repair_cycles: false,
                 limits: &limits,
                 cancel: None,
+                found: None,
             };
             loading::load(&request, &mut |_| {}).unwrap().trace
         };
@@ -3335,7 +3268,6 @@ mod tests {
         assert_eq!(rows[0]["name"], name.as_str());
         // no record was made of what the action ran, and its row does not point into one
         assert!(crate::execution::load(&kept, &rows[0]).unwrap().is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3369,33 +3301,26 @@ mod tests {
 
     #[test]
     fn rejected_graph_finishes_pending_scenario_with_an_unavailable_status() {
-        for explicit in [false, true] {
-            for disconnected in [false, true] {
-                let trace = parse::parse(&crate::testdata("smoke-trace.json")).unwrap();
-                let mut app = Ready::new(trace, None);
-                let (tx, rx, _) = Worker::channel();
-                app.gstate = GState::Loading(rx);
-                app.graph_explicit = explicit;
-                app.set_cp_override(0, 0, "removed".into());
-                assert!(app.cp_sim_error.as_deref().unwrap().contains("Waiting for"));
-                if disconnected {
-                    drop(tx);
-                } else {
-                    tx.send(Err(anyhow::anyhow!("test graph refusal"))).unwrap();
-                }
-                app.poll_graph();
-                assert!(if explicit {
-                    matches!(app.gstate, GState::Failed(_))
-                } else {
-                    matches!(app.gstate, GState::Absent)
-                });
-                assert_eq!(
-                    app.cp_sim_error.as_deref(),
-                    Some("No action dependency graph is available for scenario replay.")
-                );
-                assert!(app.cp_sim.is_none() && app.cp_sim_rx.is_none());
-                assert_eq!(app.cp_overrides.len(), 1);
+        for disconnected in [false, true] {
+            let trace = parse::parse(&crate::testdata("smoke-trace.json")).unwrap();
+            let mut app = Ready::new(trace, None);
+            let (tx, rx, _) = Worker::channel();
+            app.gstate = GState::Loading(rx);
+            app.set_cp_override(0, 0, "removed".into());
+            assert!(app.cp_sim_error.as_deref().unwrap().contains("Waiting for"));
+            if disconnected {
+                drop(tx);
+            } else {
+                tx.send(Err(anyhow::anyhow!("test graph refusal"))).unwrap();
             }
+            app.poll_graph();
+            assert!(matches!(app.gstate, GState::Absent));
+            assert_eq!(
+                app.cp_sim_error.as_deref(),
+                Some("No action dependency graph is available for scenario replay.")
+            );
+            assert!(app.cp_sim.is_none() && app.cp_sim_rx.is_none());
+            assert_eq!(app.cp_overrides.len(), 1);
         }
     }
 
@@ -3424,7 +3349,7 @@ mod tests {
 
     #[test]
     fn no_initial_source_opens_the_empty_window_without_loading() {
-        let app = App::initial(None, None, &parse::LoadOpts::default(), None, None, false);
+        let app = App::initial(None, None, &parse::LoadOpts::default(), None, false);
         assert!(
             matches!(app.state, State::Empty(None)),
             "with nothing to open, the window offers a choice and no error"
@@ -3437,19 +3362,16 @@ mod tests {
             threads: 1,
             ..Default::default()
         };
-        let out = crate::temp_path("initial-open-cache");
+        let (dir, _scratch) = crate::scratch_dir();
+        let out = dir.join("initial-open-cache");
         let app = App::initial(
-            Some(open::Request::Trace(crate::temp_path(
-                "missing-initial-trace.json",
-            ))),
+            Some(open::Request::Trace(dir.join("missing-initial.retrace"))),
             Some("chosen-run".into()),
             &opts,
-            Some("chosen-graph.json".into()),
             Some(out.clone()),
             true,
         );
         assert_eq!(app.run_sel.as_deref(), Some("chosen-run"));
-        assert_eq!(app.graph_path.as_deref(), Some("chosen-graph.json"));
         assert_eq!(app.ingest_out.as_ref(), Some(&out));
         assert!(app.ingest_phases);
         assert_eq!(app.opts.threads, 1);
@@ -3483,7 +3405,6 @@ mod tests {
             },
             out: "chosen-cache".into(),
             phases: true,
-            graph: Some("chosen-graph.json".into()),
             by_program: false,
         };
         let state = spawn_load(request, None, move |request, cancel, converting| {
@@ -3495,7 +3416,6 @@ mod tests {
             assert_eq!(request.opts.threads, 1);
             assert_eq!(request.out, std::path::PathBuf::from("chosen-cache"));
             assert!(request.phases);
-            assert_eq!(request.graph.as_deref(), Some("chosen-graph.json"));
             entered_tx.send(()).unwrap();
             advance_rx.recv_timeout(timeout).unwrap();
             converting.store(false, Ordering::Relaxed);
@@ -3539,7 +3459,6 @@ mod tests {
         App {
             state: State::Ready(Box::new(one_bar_app(10))),
             run_sel: Some("old-run".into()),
-            graph_path: Some("old-explicit-graph.json".into()),
             opts: parse::LoadOpts {
                 threads: 1,
                 ..Default::default()
@@ -3552,55 +3471,40 @@ mod tests {
 
     fn assert_reload_retains_selectors(app: &mut App) {
         assert_eq!(app.run_sel.as_deref(), Some("old-run"));
-        assert_eq!(app.graph_path.as_deref(), Some("old-explicit-graph.json"));
         let State::Ready(ready) = &app.state else {
             panic!("the previous command must be restored")
         };
         let path = std::path::PathBuf::from(&ready.tr.path);
         let reload = app.begin(open::Request::Trace(path), false);
-        let State::Loading {
-            run_sel,
-            graph_path,
-            ..
-        } = &reload
-        else {
+        let State::Loading { run_sel, .. } = &reload else {
             panic!("reload should start with the restored command's selectors")
         };
         assert_eq!(run_sel.as_deref(), Some("old-run"));
-        assert_eq!(graph_path.as_deref(), Some("old-explicit-graph.json"));
     }
 
     #[test]
     fn failed_new_open_preserves_previous_reload_selectors() {
         let mut app = app_with_reload_selectors();
-        let pending = app.begin(
-            open::Request::Trace(crate::temp_path("missing-next-trace.json")),
-            false,
-        );
+        let (missing, _scratch) = crate::scratch_path("missing-next.retrace");
+        let pending = app.begin(open::Request::Trace(missing), false);
         let State::Loading {
-            rx,
-            run_sel,
-            graph_path,
-            prev,
-            ..
+            rx, run_sel, prev, ..
         } = pending
         else {
             panic!("new Open must start asynchronously")
         };
-        assert!(run_sel.is_none() && graph_path.is_none());
+        assert!(run_sel.is_none());
         let result = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert!(result.is_err());
-        app.state = app.finish_load(result, run_sel, graph_path, prev, false);
+        app.state = app.finish_load(result, run_sel, prev, false);
         assert_reload_retains_selectors(&mut app);
     }
 
     #[test]
     fn canceled_new_open_preserves_previous_reload_selectors() {
         let mut app = app_with_reload_selectors();
-        let pending = app.begin(
-            open::Request::Trace(crate::temp_path("cancel-next-trace.json")),
-            false,
-        );
+        let (missing, _scratch) = crate::scratch_path("cancel-next.retrace");
+        let pending = app.begin(open::Request::Trace(missing), false);
         let State::Loading { prev, .. } = pending else {
             panic!("new Open must start asynchronously")
         };
@@ -3616,11 +3520,10 @@ mod tests {
         let (dialog, picking) = std::sync::mpsc::channel();
         app.empty.picking = Some(picking);
         let path = crate::testdata("smoke-trace.json");
-        let loaded = load_pipeline::load(&path, &app.opts, None, false);
+        let loaded = loaded_fixture(&path);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, Some("missing-run".into()), None, previous, false);
+        app.state = app.finish_load(loaded, Some("missing-run".into()), previous, false);
         assert_eq!(app.run_sel.as_deref(), Some("old-run"));
-        assert_eq!(app.graph_path.as_deref(), Some("old-explicit-graph.json"));
         let State::Ready(ready) = &app.state else {
             panic!("invalid run selection must restore the previous command")
         };
@@ -3631,15 +3534,15 @@ mod tests {
             "a load that fails leaves the dialog with the start screen"
         );
 
-        let loaded = load_pipeline::load(&path, &app.opts, None, false);
+        let loaded = loaded_fixture(&path);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, None, None, previous, false);
+        app.state = app.finish_load(loaded, None, previous, false);
         assert!(matches!(app.state, State::Ready(_)));
-        assert!(app.run_sel.is_none() && app.graph_path.is_none());
+        assert!(app.run_sel.is_none());
         assert!(app.empty.text.is_empty());
 
         // The dialog went with the window: what is picked in it opens over the command.
-        let picked = std::path::PathBuf::from("/tmp/picked-later-trace.json");
+        let picked = std::path::PathBuf::from("/tmp/picked-later.retrace");
         dialog.send(Some(picked.clone())).unwrap();
         let State::Ready(ready) = &mut app.state else {
             panic!("the command should be open")
@@ -3654,10 +3557,10 @@ mod tests {
         let (dialog, picking) = std::sync::mpsc::channel();
         ready.open.req = None;
         ready.open.picking = Some(picking);
-        let loaded = load_pipeline::load(&path, &app.opts, None, false);
+        let loaded = loaded_fixture(&path);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, None, None, previous, false);
-        let picked = std::path::PathBuf::from("/tmp/picked-over-the-next-trace.json");
+        app.state = app.finish_load(loaded, None, previous, false);
+        let picked = std::path::PathBuf::from("/tmp/picked-over-the-next.retrace");
         dialog
             .send(Some(picked.clone()))
             .expect("the dialog should still have a window to tell what was picked");
@@ -3674,10 +3577,11 @@ mod tests {
     #[test]
     fn a_guessed_command_that_ran_no_actions_gives_way_to_the_command_list() {
         let opts = parse::LoadOpts::default();
-        let load = |name: &str| load_pipeline::load(&crate::testdata(name), &opts, None, false);
-        let mut app = App::initial(None, None, &opts, None, None, false);
+        let load = |name: &str| loaded_fixture(&crate::testdata(name));
+        let load_at = |path: &std::path::Path| loaded_fixture(path.to_str().unwrap());
+        let mut app = App::initial(None, None, &opts, None, false);
 
-        app.state = app.finish_load(load("command-only-trace.json"), None, None, None, true);
+        app.state = app.finish_load(load("command-only-trace.json"), None, None, true);
         let State::Empty(Some(open::Notice::NothingToShow { command_id })) = &app.state else {
             panic!("`--last` should not open on a command with no timeline")
         };
@@ -3687,7 +3591,7 @@ mod tests {
             "the notice should name the command that was not opened"
         );
 
-        app.state = app.finish_load(load("command-only-trace.json"), None, None, None, false);
+        app.state = app.finish_load(load("command-only-trace.json"), None, None, false);
         let State::Ready(ready) = &app.state else {
             panic!("the same command chosen on purpose should open")
         };
@@ -3701,10 +3605,34 @@ mod tests {
             "the notice should name the command by its Command ID"
         );
 
-        app.state = app.finish_load(load("smoke-trace.json"), None, None, None, true);
+        app.state = app.finish_load(load("smoke-trace.json"), None, None, true);
         assert!(
             matches!(&app.state, State::Ready(r) if r.command_view.actions.is_some()),
             "a guessed command with actions should open as before"
+        );
+
+        // What the command itself did makes no timeline: a command that waited for another
+        // and ran no action and no test gives way too.
+        let (path, _scratch) = crate::scratch_path("steps-alone.json");
+        let waited = "[\n{\"ph\":\"X\",\"cat\":\"command\",\
+                      \"name\":\"waited for another command\",\"ts\":0,\"dur\":5000000},\n";
+        std::fs::write(&path, waited).unwrap();
+        app.state = app.finish_load(load_at(&path), None, None, true);
+        assert!(
+            matches!(
+                &app.state,
+                State::Empty(Some(open::Notice::NothingToShow { .. }))
+            ),
+            "`--last` should not open on a command with steps of its own alone"
+        );
+        app.state = app.finish_load(load_at(&path), None, None, false);
+        let State::Ready(ready) = &app.state else {
+            panic!("the same command chosen on purpose should open")
+        };
+        assert!(ready.command_view.steps.is_some());
+        assert!(
+            !ready.command_view.has_timeline(),
+            "a command with steps of its own alone should open on its command profile"
         );
     }
 
@@ -3717,14 +3645,12 @@ mod tests {
         use crate::drive::Reply;
         use crate::drive::Request;
 
-        let dir = crate::temp_path("driven-open");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let ctx = egui::Context::default();
         let driver = driver::Driver::install(&ctx);
         let mut app = App {
             state: State::Ready(Box::new(one_bar_app(10))),
             run_sel: None,
-            graph_path: None,
             opts: parse::LoadOpts {
                 threads: 1,
                 ..Default::default()
@@ -3747,7 +3673,14 @@ mod tests {
             }
         };
 
-        let trace = crate::testdata("smoke-trace.json");
+        let json = crate::testdata("smoke-trace.json");
+        let trace = crate::ingest::testlog::conversion_of(
+            json.as_ref(),
+            Some(crate::testdata("smoke-graph.jsonl").as_ref()),
+            None,
+            &dir.join("smoke.retrace"),
+        );
+        let trace = trace.display().to_string();
         let reply = ask(Request::Open {
             what: trace.clone(),
         });
@@ -3764,6 +3697,10 @@ mod tests {
             why.starts_with("what names nothing names nothing to open"),
             "{why}"
         );
+
+        // a trace JSON is no file that the window opens: it says what it opens
+        let reply = ask(Request::Open { what: json.clone() });
+        assert_eq!(reply.error, Some(loading::not_opened(&json)));
 
         // a Command ID that has no log on this machine
         let reply = ask(Request::Open {
@@ -3784,7 +3721,6 @@ mod tests {
         let mut empty = App {
             state: State::Empty(None),
             run_sel: None,
-            graph_path: None,
             opts: parse::LoadOpts {
                 threads: 1,
                 ..Default::default()
@@ -3808,7 +3744,6 @@ mod tests {
             why.ends_with(&Refused(Outside::FetchLog).to_string()),
             "{why}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A program may cause nothing that acts outside the window, however long after its press
@@ -3821,7 +3756,7 @@ mod tests {
         use crate::drive::Refused;
         use crate::ingest::testlog;
 
-        let dir = crate::temp_path("by-program");
+        let (dir, _scratch) = crate::scratch_dir();
         let cache = dir.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let request = |id: &str, by_program| LoadRequest {
@@ -3834,7 +3769,6 @@ mod tests {
             },
             out: cache.clone(),
             phases: false,
-            graph: None,
             by_program,
         };
         let (cancel, converting) = (AtomicBool::new(false), AtomicBool::new(true));
@@ -3885,7 +3819,123 @@ mod tests {
         let loaded = load_trimming(request(testlog::RUN_ID, false), &cancel, &converting, trim);
         assert!(loaded.is_ok(), "{:?}", loaded.err());
         assert_eq!(trimmed.get(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A load that is refused once its log is converted leaves the conversion in the cache:
+    /// the cache is brought back under its limit then too.
+    #[test]
+    fn a_load_that_is_refused_once_its_log_is_converted_keeps_the_cache_under_its_limit() {
+        use crate::ingest::testlog;
+
+        let (dir, _scratch) = crate::scratch_dir();
+        let cache = dir.join("cache");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let conversion = cache.join(format!("{}.retrace", testlog::RUN_ID));
+        let (cancel, converting) = (AtomicBool::new(false), AtomicBool::new(true));
+        let trimmed = std::cell::Cell::new(0);
+        let trim = |_: u64, opened: &std::path::Path| {
+            assert_eq!(opened, conversion);
+            trimmed.set(trimmed.get() + 1);
+            None
+        };
+        // a run that the log does not hold, and rows over the limit on the size of an input
+        for (run, max_input_bytes, said) in [
+            (Some("no-such-run"), 0, "no-such-run"),
+            (None, 16, "over the 16 byte input cap"),
+        ] {
+            let request = LoadRequest {
+                source: open::Request::Ingest(ingest::Source::Path(log.clone()), dir.clone()),
+                run_sel: run.map(str::to_owned),
+                opts: parse::LoadOpts {
+                    max_input_bytes,
+                    ..Default::default()
+                },
+                out: cache.clone(),
+                phases: false,
+                by_program: false,
+            };
+            let Err(refused) = load_trimming(request, &cancel, &converting, trim) else {
+                panic!("{said}: the load should be refused");
+            };
+            assert!(format!("{refused:#}").contains(said), "{refused:#}");
+            assert!(conversion.is_file(), "{said}: the conversion is kept");
+        }
+        assert_eq!(trimmed.get(), 2, "each load saw to the limit");
+    }
+
+    /// A log, and the conversion that its first open keeps, reach the window the same way: as
+    /// a build that was read whole, with its own graph. A trace JSON does not reach it.
+    #[test]
+    fn a_log_and_its_conversion_reach_the_window_with_their_own_graph() {
+        use crate::ingest::testlog;
+
+        let (dir, _scratch) = crate::scratch_dir();
+        let cache = dir.join("cache");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let conversion = cache.join(format!("{}.retrace", testlog::RUN_ID));
+        let (cancel, converting) = (AtomicBool::new(false), AtomicBool::new(true));
+        // whether the window still says that it converts, at the end of the load
+        let said_to_convert = std::cell::Cell::new(false);
+        let trim = |_: u64, _: &std::path::Path| {
+            said_to_convert.set(converting.load(Ordering::Relaxed));
+            None
+        };
+        let load = |source: open::Request| {
+            converting.store(true, Ordering::Relaxed);
+            let request = LoadRequest {
+                source,
+                run_sel: None,
+                opts: parse::LoadOpts::default(),
+                out: cache.clone(),
+                phases: false,
+                by_program: false,
+            };
+            load_trimming(request, &cancel, &converting, trim)
+        };
+        // the rows and the edges of the graph that the window has once it has taken it
+        let graph_of = |source: open::Request| {
+            let loaded = load(source).expect("should load the build");
+            let mut ready = Ready::from_loaded(loaded, None).expect("should settle the run");
+            assert_eq!(ready.tr.path, conversion.display().to_string());
+            assert!(
+                matches!(ready.gstate, GState::Loading(_)),
+                "the graph came with the build"
+            );
+            let started = Instant::now();
+            loop {
+                ready.poll_graph();
+                match &ready.gstate {
+                    GState::Ready { g, .. } => return (g.n_rows, g.n_edges),
+                    GState::Loading(_) | GState::Building(_) => {
+                        assert!(started.elapsed().as_secs() < 60, "the graph never came");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    GState::Absent | GState::Failed(_) => panic!("the graph was left out"),
+                }
+            }
+        };
+        let by_log = || open::Request::Ingest(ingest::Source::Path(log.clone()), dir.clone());
+        let own = graph_of(by_log());
+        assert!(own.1 > 0, "{own:?}");
+        assert!(said_to_convert.get(), "the log was converted");
+
+        // the log again: its conversion is found
+        assert_eq!(graph_of(by_log()), own);
+        assert!(
+            !said_to_convert.get(),
+            "the conversion was found: the window says that it loads, not that it converts"
+        );
+
+        // the conversion by its path: no log is looked for
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(graph_of(open::Request::Trace(conversion.clone())), own);
+
+        // a trace JSON is not opened, and the load says what is
+        let json = crate::testdata("smoke-trace.json");
+        let Err(refused) = load(open::Request::Trace(json.clone().into())) else {
+            panic!("a trace JSON should not be loaded");
+        };
+        assert_eq!(format!("{refused:#}"), loading::not_opened(&json));
     }
 
     /// A window that is covered by another window or minimized is not drawn, and a program
@@ -3897,7 +3947,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let driver = Driver::install(&ctx);
-        let mut app = App::initial(None, None, &parse::LoadOpts::default(), None, None, false);
+        let mut app = App::initial(None, None, &parse::LoadOpts::default(), None, false);
         let mut frame = eframe::Frame::_new_kittest();
         // As eframe has it for such a window: no frame is drawn, and the window is told
         // what the window system says of it.
@@ -3933,10 +3983,9 @@ mod tests {
     #[test]
     fn conversion_warnings_reach_the_window() {
         let path = crate::testdata("smoke-trace.json");
-        let mut loaded = load_pipeline::load(&path, &parse::LoadOpts::default(), None, false)
-            .expect("should load the smoke trace");
+        let mut loaded = loaded_fixture(&path).expect("should load the smoke trace");
         loaded.notices = vec!["only the readable prefix is shown".to_owned()];
-        let ready = Ready::from_loaded(loaded, None, None).expect("should select the only run");
+        let ready = Ready::from_loaded(loaded, None).expect("should select the only run");
         assert_eq!(ready.open_warnings, ["only the readable prefix is shown"]);
     }
 
@@ -3955,28 +4004,65 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_panel_sets_its_flag_and_brings_its_popup_to_the_front() {
+        let mut app = one_bar_app(10);
+        let ctx = egui::Context::default();
+        panels::HEALTH.open(&mut app, &ctx);
+        assert!(app.panels.health);
+        let popup = egui::ViewportId::from_hash_of(("popup", "Capture health", 0u64));
+        let asked = ctx.viewport_for(popup, |popup| popup.commands.clone());
+        assert_eq!(asked, [egui::ViewportCommand::Focus]);
+    }
+
+    #[test]
+    fn a_worker_is_polled_until_it_has_sent_or_its_thread_is_gone() {
+        let ctx = egui::Context::default();
+        let woken = Arc::new(AtomicBool::new(false));
+        let wakes = woken.clone();
+        ctx.set_request_repaint_callback(move |_| wakes.store(true, Ordering::Relaxed));
+        let again = std::time::Duration::from_millis(100);
+        let (go, held) = mpsc::channel::<()>();
+        let worker = Worker::spawn("retrace-test-worker", move |tx, _| {
+            held.recv().unwrap();
+            drop(tx.send(std::thread::current().name().map(str::to_owned)));
+        })
+        .unwrap();
+        assert!(worker.poll(&ctx, again).is_none(), "the work is under way");
+        assert!(
+            woken.load(Ordering::Relaxed),
+            "nothing else wakes the window when the work ends"
+        );
+
+        go.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut polled = Vec::new();
+        while polled.len() < 2 {
+            polled.extend(worker.poll(&ctx, again));
+            assert!(Instant::now() < deadline, "the worker did not end");
+            std::thread::yield_now();
+        }
+        let [Ok(Some(name)), Err(Gone)] = polled.as_slice() else {
+            panic!("a worker sends what it has, and then its thread is gone")
+        };
+        assert_eq!(name, "retrace-test-worker");
+    }
+
+    #[test]
     fn graph_pairing_is_checked_before_gui_stitching_for_action_only_traces() {
         let (tp, gp) = (
             crate::testdata("review-trace.json"),
             crate::testdata("review-mismatched-run-graph.jsonl"),
         );
-        for explicit in [false, true] {
-            let tr = parse::parse(&tp).unwrap();
-            assert!(tr.runs.is_empty());
-            let mut app = Ready::new(tr, None);
-            app.graph_explicit = explicit;
-            let (tx, rx, _) = Worker::channel();
-            tx.send(graph::load_graph(&gp)).unwrap();
-            app.gstate = GState::Loading(rx);
-            app.poll_graph();
-            assert!(app.cp_set.is_none());
-            if explicit {
-                assert!(matches!(app.gstate, GState::Failed(_)));
-            } else {
-                assert!(matches!(app.gstate, GState::Absent));
-                assert!(app.graph_warning.as_ref().unwrap().contains("ignoring"));
-            }
-        }
+        let tr = parse::parse(&tp).unwrap();
+        assert!(tr.runs.is_empty());
+        let mut app = Ready::new(tr, None);
+        let (tx, rx, _) = Worker::channel();
+        tx.send(graph::load_graph(&gp)).unwrap();
+        app.gstate = GState::Loading(rx);
+        app.poll_graph();
+        assert!(app.cp_set.is_none());
+        assert!(matches!(app.gstate, GState::Absent));
+        assert!(app.graph_warning.as_ref().unwrap().contains("ignoring"));
     }
 
     #[test]
@@ -4045,8 +4131,48 @@ mod tests {
 
     use super::*;
 
-    fn one_bar_app(dur: i64) -> Ready {
-        let path = crate::temp_path(&format!("fit-{dur}.json"));
+    /// The fixture at `path` as a load hands a build over: its trace, with the graph of the
+    /// fixture that goes with it by its name.
+    fn loaded_fixture(path: &str) -> anyhow::Result<LoadedTrace> {
+        let graph = graph::sibling_graph_path(path).map(|graph| graph::load_graph(&graph));
+        Ok(LoadedTrace::read(parse::parse(path)?, graph))
+    }
+
+    /// The readers of a trace JSON and of a graph JSON are for the fixtures of the tests:
+    /// the window reads no such file of a build. The one place of its code that names them
+    /// is [`Ready::new`], the door of the tests, which looks for the graph fixture that goes
+    /// with a trace fixture.
+    #[test]
+    fn the_window_reads_no_json_of_a_build_but_for_the_door_of_the_tests() {
+        let readers = [
+            "parse::parse(",
+            "load_graph(",
+            "load_graph_opts(",
+            "sibling_graph_path(",
+        ];
+        let found: Vec<(&str, &str, usize)> = readers
+            .iter()
+            .flat_map(|reader| {
+                // no file is left out: this one is counted too
+                scanned::written_outside("", reader)
+                    .into_iter()
+                    .map(|(file, times)| (file, *reader, times))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("gui.rs", "load_graph(", 1),
+                ("gui.rs", "sibling_graph_path(", 1),
+            ],
+            "The window's code reads a trace JSON or a graph JSON here, or `Ready::new` no \
+             longer does. Those readers are test support: a build that the window opens \
+             comes through `loading::read`, from an event log or a conversion file."
+        );
+    }
+
+    pub(super) fn one_bar_app(dur: i64) -> Ready {
+        let (path, _scratch) = crate::scratch_path(&format!("fit-{dur}.json"));
         std::fs::write(
             &path,
             format!(
@@ -4056,8 +4182,33 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         Ready::new(tr, None)
+    }
+
+    #[test]
+    fn a_test_is_not_counted_among_the_actions_that_failed_or_that_a_cache_served() {
+        let row = |cat: &str, name: &str, ts: i64, args: &str| {
+            format!(
+                "{{\"ph\":\"X\",\"cat\":\"{cat}\",\"name\":\"{name}\",\"ts\":{ts},\
+                 \"dur\":10,\"args\":{{{args}}}}},\n"
+            )
+        };
+        // an action that a cache served, a test listing that one served, and a test process
+        // that failed
+        let rows = [
+            row("recipe", "a", 0, "\"cache\":{\"bytes\":5}"),
+            row("test", "t (test listing)", 20, "\"cache\":{\"bytes\":0}"),
+            row("test", "t (test: x)", 40, "\"failed\":true"),
+        ];
+        let (path, _scratch) = crate::scratch_path("tests-and-an-action.json");
+        std::fs::write(&path, format!("[\n{}", rows.concat())).unwrap();
+        let app = Ready::new(parse::parse(path.to_str().unwrap()).unwrap(), None);
+        assert!(app.summary.starts_with("1 actions | "), "{}", app.summary);
+        assert!(app.summary.contains(" | 1 cache hits, "), "{}", app.summary);
+        assert!(app.failed_list.is_empty());
+        // the three are on the timeline
+        assert_eq!(app.tr.acts.len(), 3);
+        assert!(app.command_view.has_timeline());
     }
 
     #[test]
@@ -4192,26 +4343,20 @@ mod tests {
         assert_eq!(result.err().unwrap().to_string(), "analysis canceled");
     }
 
-    struct AnalysisSource(std::path::PathBuf);
-    impl Drop for AnalysisSource {
-        fn drop(&mut self) {
-            std::fs::remove_file(&self.0).ok();
-        }
-    }
-    fn analysis_app() -> (Ready, AnalysisSource) {
-        let path = crate::temp_path("gui-analysis.json");
+    fn analysis_app() -> (Ready, tempfile::TempDir) {
+        let (path, source) = crate::scratch_path("gui-analysis.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":600}\n]\n",
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        (Ready::new(tr, None), AnalysisSource(path))
+        (Ready::new(tr, None), source)
     }
 
     #[test]
     fn cancelled_attempts_and_the_uploads_beside_them_open_their_actions() {
-        let path = crate::temp_path("gui-cancelled.json");
+        let (path, _scratch) = crate::scratch_path("gui-cancelled.json");
         std::fs::write(
             &path,
             concat!(
@@ -4222,7 +4367,7 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        let (app, _source) = (Ready::new(tr, None), AnalysisSource(path));
+        let app = Ready::new(tr, None);
         let an = compute_analysis_cancellable(
             &app.tr,
             None,
@@ -4245,10 +4390,9 @@ mod tests {
 
     #[test]
     fn overview_uses_the_displayed_chain_when_longest_paths_tie() {
-        let trace_path = crate::temp_path("overview-tied-chain.json");
-        let graph_path = crate::temp_path("overview-tied-chain.jsonl");
-        let _trace_source = AnalysisSource(trace_path.clone());
-        let _graph_source = AnalysisSource(graph_path.clone());
+        let (dir, _scratch) = crate::scratch_dir();
+        let trace_path = dir.join("overview-tied-chain.json");
+        let graph_path = dir.join("overview-tied-chain.jsonl");
         std::fs::write(
             &trace_path,
             concat!(
@@ -4519,11 +4663,11 @@ mod tests {
 
     /// Degenerate inputs (empty trace, zero/near-zero span) must never
     /// panic in the viewport math: `f64::clamp` aborts when the
-    /// data-derived max falls below the fixed min (seen live when a
-    /// graph sidecar was passed as the trace).
+    /// data-derived max falls below the fixed min (seen live with an
+    /// empty trace).
     #[test]
     fn viewport_clamps_survive_degenerate_span() {
-        let path = crate::temp_path("gui-degenerate.json");
+        let (path, _scratch) = crate::scratch_path("gui-degenerate.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\
@@ -4531,7 +4675,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         let mut app = Ready::new(tr, None);
         app.clamp_view(1434.0, 800.0);
         app.zoom_at(2.0, 700.0);
@@ -4545,9 +4688,9 @@ mod tests {
     /// only place it can still surface.
     #[test]
     fn titlebar_names_the_build_and_falls_back_to_the_path() {
-        let dir = std::env::temp_dir();
+        let (dir, _scratch) = crate::scratch_dir();
         let write = |stem: &str, args: &str| -> Trace {
-            let path = dir.join(format!("retrace-title-{}-{stem}.json", std::process::id()));
+            let path = dir.join(format!("retrace-title-{stem}.json"));
             std::fs::write(
                 &path,
                 format!(
@@ -4555,9 +4698,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            let tr = parse::parse(path.to_str().unwrap()).unwrap();
-            std::fs::remove_file(&path).unwrap();
-            tr
+            parse::parse(path.to_str().unwrap()).unwrap()
         };
 
         // recorded outright by the ingester
@@ -4615,8 +4756,8 @@ mod tests {
     /// A trace can hold several commands: the title names the one on screen.
     #[test]
     fn the_title_names_the_run_that_was_asked_for() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("retrace-title-{}-runs.json", std::process::id()));
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = dir.join("retrace-title-runs.json");
         let run = |id: &str, target: &str| {
             format!(
                 "{{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
@@ -4629,7 +4770,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(capture_name(&tr, None), "first \u{2014} //a:a");
         assert_eq!(capture_name(&tr, Some("second")), "second \u{2014} //b:b");
         assert_eq!(
@@ -4639,7 +4779,7 @@ mod tests {
         );
 
         // A trace can know a run by its actions alone, with no record of the run itself.
-        let path = dir.join(format!("retrace-title-{}-actions.json", std::process::id()));
+        let path = dir.join("retrace-title-actions.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a (rustc)\",\"ts\":1000,\"dur\":10,\
@@ -4647,7 +4787,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert!(tr.runs.is_empty(), "the trace has no record of a run");
         assert_eq!(
             capture_name(&tr, Some("only-on-actions")),
@@ -4660,7 +4799,7 @@ mod tests {
         );
 
         // A run whose record gives no ID has none to show.
-        let path = dir.join(format!("retrace-title-{}-unnamed.json", std::process::id()));
+        let path = dir.join("retrace-title-unnamed.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
@@ -4668,7 +4807,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(capture_name(&tr, None), "//a:a");
     }
 
@@ -4806,24 +4944,25 @@ mod tests {
     /// JSON unescaping with `\u{fffd}` and `\u{000c}`, `ingest` writes
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
-    /// `help` prints to the terminal, `colors` and `looks` name colours and
+    /// `cli` prints to the terminal, `colors` and `looks` name colours and
     /// draw nothing, `picture` writes an image file, `offscreen` draws
     /// what the others put out and words nothing of its own for the window,
-    /// `pair` reads files for the output modes that have no window, and
-    /// `loading` hands what it has to say to its caller, which is the
-    /// command line.
+    /// `pair` reads files for the output modes that have no window,
+    /// `conversion` reads and writes the file of a conversion and hands its
+    /// refusals to its caller, and `loading` hands what it has to say to its
+    /// caller, which is the command line.
     const NO_DRAWN_TEXT: &[&str] = &[
         "build_id",
+        "cli",
         "colors",
         "config",
+        "conversion",
         "graph",
-        "help",
         "ingest",
         "interrupt",
         "loading",
         "looks",
         "offscreen",
-        "pair",
         "picture",
     ];
 

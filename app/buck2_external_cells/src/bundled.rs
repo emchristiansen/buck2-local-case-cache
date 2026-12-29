@@ -59,6 +59,7 @@ use buck2_external_cells_bundled::BundledFile;
 use buck2_external_cells_bundled::get_bundled_data;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -394,6 +395,7 @@ fn get_file_ops_delegate_impl(
     let source_digest_config = digest_config.cas_digest_config().source_files_config();
     for file in data.files {
         let path = ForwardRelativePath::new(file.path)
+            .categorize_internal()
             .internal_error("non-forward relative bundled path")?;
         let metadata = FileMetadata {
             digest: TrackedFileDigest::from_content(file.contents, source_digest_config),
@@ -442,42 +444,19 @@ async fn declare_all_source_artifacts(
         });
     }
 
-    let paths: Vec<ProjectRelativePathBuf> = requests.iter().map(|r| r.path.clone()).collect();
-    let materializer = ctx.per_transaction_data().get_materializer();
-    let values = if materializer.is_disk_state() {
-        // On disk now, found where a previous build left them.
-        let blocking_executor = ctx.get_blocking_executor();
-        let mut values = Vec::with_capacity(requests.len());
-        for request in requests {
-            let (value, _) = write_locally(
-                materializer,
-                blocking_executor,
-                artifact_fs.fs(),
-                ops.digest_config,
-                request,
-            )
-            .await?;
-            values.push(value);
-        }
-        values
-    } else {
-        materializer
-            .declare_write(Box::new(move || Ok(requests)))
-            .await?
-    };
     // Sources are read off disk by everything that reads sources, so the cell's files go there
-    // now rather than when something asks the materializer for them.
-    let re_use_case = invocation_re_use_case(ctx);
-    let response = materializer
-        .materialize(MaterializeRequest {
-            artifacts: paths.into_iter().zip(values).collect(),
-            outputs: Vec::new(),
-            purpose: MaterializationPurpose::IntermediateOnly,
-            re_use_case,
-        })
+    // now, or are found where a previous build left them.
+    let materializer = ctx.per_transaction_data().get_materializer();
+    let blocking_executor = ctx.get_blocking_executor();
+    for request in requests {
+        write_locally(
+            materializer,
+            blocking_executor,
+            artifact_fs.fs(),
+            ops.digest_config,
+            request,
+        )
         .await?;
-    for result in response.results {
-        result?;
     }
     Ok(())
 }

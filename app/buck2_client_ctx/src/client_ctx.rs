@@ -48,6 +48,7 @@ use crate::agent_context::AgentContext;
 use crate::agent_context::coding_agent_metadata_env;
 use crate::agent_invocation_info::AgentInvocationInfo;
 use crate::client_metadata::ClientMetadata;
+use crate::command_origin::command_origin_of_this_process;
 use crate::common::BuckArgMatches;
 use crate::common::CommonEventLogOptions;
 use crate::common::ExitWhen;
@@ -482,6 +483,8 @@ impl<'a> ClientCommandContext<'a> {
             reuse_current_config: false,
             reuse_current_config_implicitly: false,
             daemon_uuid: get_possibly_nested_invocation_daemon_uuid(),
+            // Intentionally don't use `buck2_env!` because we don't want this showing up in help output
+            daemon_tenant_instance_id: std::env::var("BUCK2_DAEMON_TENANT_INSTANCE_ID").ok(),
             sanitized_argv: Vec::new(),
             argfiles: Vec::new(),
             buck2_hard_error: buck2_hard_error_env()?.unwrap_or_default().to_owned(),
@@ -516,6 +519,7 @@ impl<'a> ClientCommandContext<'a> {
             },
             dice_settings: None,
             coding_agent_metadata: coding_agent_metadata_env()?.map(str::to_owned),
+            command_origin: command_origin_of_this_process()?.into(),
         })
     }
 

@@ -697,6 +697,10 @@ apple_library = prelude_rule(
                     "config//build_mode/constraints:distributed-thin-lto[enabled]": True,
                 })
             ),
+            "enable_internal_swift_objc_header": attrs.bool(
+                default = False,
+                doc = "For mixed Swift/Objective-C WMO libraries, expose public and internal declarations through `<Module>-Swift-Internal.h` in the owning Objective-C sources and Clang-only private headers. Use it instead of the public `<Module>-Swift.h` in a translation unit. Neither generated header may be imported by the target's internal bridging header, directly or transitively.",
+            ),
             "enable_library_evolution": attrs.option(attrs.bool(), default = None),
             "exported_lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "exported_post_linker_flags": attrs.list(attrs.arg(), default = []),
@@ -1599,7 +1603,6 @@ apple_tools = prelude_rule(
         "assemble_bundle": attrs.exec_dep(providers = [RunInfo]),
         "bundle_telemetry_logger": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
         "codesign_manifest_tree_postprocessor": attrs.exec_dep(providers = [RunInfo]),
-        "dedupe_swift_module_map": attrs.exec_dep(providers = [RunInfo]),
         "dry_codesign_tool": attrs.exec_dep(providers = [RunInfo]),
         "framework_sanitizer": attrs.exec_dep(providers = [RunInfo]),
         "info_plist_processor": attrs.exec_dep(providers = [RunInfo]),

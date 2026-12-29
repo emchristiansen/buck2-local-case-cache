@@ -15,6 +15,7 @@ load(
     "@prelude//cxx:link_groups_types.bzl",
     "LinkGroupDefinitions",
     "LinkGroupInfo",
+    "LinkGroupMapDatabaseInfo",
     "LinkGroupsDebugLinkInfo",
     "LinkGroupsDebugLinkableEntry",
     "LinkGroupsDebugLinkableEntryExtras",
@@ -316,6 +317,10 @@ BuildLinkGroupsContext = record(
     prefer_stripped = field(bool, False),
     prefer_optimized = field(bool, False),
     transformation_spec_context = field(TransformationSpecContext | None, None),
+    # The `LinkGroupLinkInfo` of every target linked so far, for the link groups
+    # built with this context to share. Keyed by the group's `prefer_compile_flavor`,
+    # the target's, the output style and the target.
+    target_links = field(dict | None, None),
 )
 
 def _transitively_update_shared_linkage(
@@ -405,7 +410,8 @@ def create_debug_linkable_entries(
         )
         entries.append(root_entry)
 
-    for key, link_info in labels_to_links_map.items():
+    for key in labels_to_links_map:
+        link_info = labels_to_links_map[key]
         cache_key = (link_info.link_name, link_info.output_style, prefer_compile_flavor)
         entry = entry_cache.get(cache_key)
         if entry == None:
@@ -504,6 +510,47 @@ def collect_linkables(
 def _should_fixup_link_order(link_strategy: LinkStrategy) -> bool:
     return link_strategy == LinkStrategy("shared")
 
+def _link_info_for_target(
+    build_context: BuildLinkGroupsContext,
+    target: Label,
+    output_style: LibOutputStyle,
+    prefer_compile_flavor: TransformationKind | None,
+    target_prefer_compile_flavor: TransformationKind | None,
+) -> LinkInfo:
+    """
+    The `LinkInfo` a link group links `target` with.
+
+    Args:
+      prefer_compile_flavor: The `prefer_compile_flavor` of the link group.
+      target_prefer_compile_flavor: Overrides the link group's preference when set.
+    """
+    infos = build_context.linkable_graph.nodes[target].link_infos[output_style]
+    transformation_kind_match = None
+
+    transformation_spec = build_context.transformation_spec_context
+    if transformation_spec and not transformation_spec.provider.is_empty:
+        transformation_kind_match = transformation_spec.provider.determine_transformation(target, transformation_spec.graph_info)
+        if transformation_kind_match:
+            transformation_link_info = get_link_info_for_kind(infos, transformation_kind_match)
+            if transformation_link_info:
+                return transformation_link_info
+
+    if transformation_kind_match:
+        # target matched a transformation, so do not continue to use the link group's prefer_compile_flavor
+        prefer_compile_flavor_to_use = None
+    elif target_prefer_compile_flavor != None:
+        # A target claimed by another link group uses that group's preference,
+        # so the target is built for a single flavor for all groups.
+        prefer_compile_flavor_to_use = target_prefer_compile_flavor
+    else:
+        prefer_compile_flavor_to_use = prefer_compile_flavor
+
+    if prefer_compile_flavor == TransformationKind("optimized") and output_style == LibOutputStyle("shared_lib"):
+        # disable the prefer_compile_flavor because optimized is only relevant for static libs
+        prefer_compile_flavor_to_use = None
+
+    return get_link_info_from_link_infos(infos, build_context.prefer_stripped, prefer_compile_flavor_to_use)
+
 def get_filtered_labels_to_links_map(
     link_group: str | None,
     linkables: list[Label],
@@ -544,6 +591,10 @@ def get_filtered_labels_to_links_map(
     link_group_added = set()
     group_srcs = {}
 
+    target_links = build_context.target_links
+    if target_links == None:
+        target_links = {}
+
     def add_link(target: Label, output_style: LibOutputStyle, target_prefer_compile_flavor: TransformationKind | None = None):
         """
         Args:
@@ -555,40 +606,16 @@ def get_filtered_labels_to_links_map(
             everywhere. Otherwise, this will be None and the link group's
             preference will be used.
         """
-        infos = build_context.linkable_graph.nodes[target].link_infos[output_style]
-
-        def link_info_for_target() -> LinkInfo:
-            transformation_kind_match = None
-
-            transformation_spec = build_context.transformation_spec_context
-            if transformation_spec and not transformation_spec.provider.is_empty:
-                transformation_kind_match = transformation_spec.provider.determine_transformation(target, transformation_spec.graph_info)
-                if transformation_kind_match:
-                    transformation_link_info = get_link_info_for_kind(infos, transformation_kind_match)
-                    if transformation_link_info:
-                        return transformation_link_info
-
-            if transformation_kind_match:
-                # target matched a transformation, so do not continue to use the link group's prefer_compile_flavor
-                prefer_compile_flavor_to_use = None
-            elif target_prefer_compile_flavor != None:
-                # A target claimed by another link group uses that group's preference,
-                # so the target is built for a single flavor for all groups.
-                prefer_compile_flavor_to_use = target_prefer_compile_flavor
-            else:
-                prefer_compile_flavor_to_use = prefer_compile_flavor
-
-            if prefer_compile_flavor == TransformationKind("optimized") and output_style == LibOutputStyle("shared_lib"):
-                # disable the prefer_compile_flavor because optimized is only relevant for static libs
-                prefer_compile_flavor_to_use = None
-
-            return get_link_info_from_link_infos(infos, build_context.prefer_stripped, prefer_compile_flavor_to_use)
-
-        linkable_map[target] = LinkGroupLinkInfo(
-            link_info = link_info_for_target(),
-            output_style = output_style,
-            link_name = target,
-        )
+        key = (prefer_compile_flavor, target_prefer_compile_flavor, output_style, target)
+        link = target_links.get(key)
+        if link == None:
+            link = LinkGroupLinkInfo(
+                link_info = _link_info_for_target(build_context, target, output_style, prefer_compile_flavor, target_prefer_compile_flavor),
+                output_style = output_style,
+                link_name = target,
+            )
+            target_links[key] = link
+        linkable_map[target] = link
 
     def add_link_group(target: Label, target_group: str):
         link_group_spec = build_context.link_groups.get(target_group, None)
@@ -641,11 +668,13 @@ def get_filtered_labels_to_links_map(
     # Pre-compute which MATCH_DIRECT_DEPS targets should be included in this link group.
     # A MATCH_DIRECT_DEPS target is included only if there's a target in the current
     # link group which has a direct dependency on that MATCH_DIRECT_DEPS target.
+    # Executable-owned NO_MATCH targets count as parents for executable links.
     match_direct_deps_for_current_group = set()
     if build_context.may_have_match_direct_deps:
         for target in linkables:
             target_link_group = build_context.link_group_mappings.get(target)
-            if target_link_group == link_group or target_link_group == MATCH_ALL_LABEL:
+            is_exe_owned_no_match = is_executable_link and target_link_group == NO_MATCH_LABEL
+            if target_link_group == link_group or target_link_group == MATCH_ALL_LABEL or is_exe_owned_no_match:
                 node = build_context.linkable_graph.nodes[target]
                 for dep in node.deps + node.exported_deps:
                     dep_link_group = build_context.link_group_mappings.get(dep)
@@ -755,8 +784,7 @@ def get_public_link_group_nodes(
             return False
 
         if new_group == NO_MATCH_LABEL:
-            # Using NO_MATCH with an explicitly defined root_link_group is undefined behavior
-            expect(root_link_group == None or root_link_group == NO_MATCH_LABEL)
+            # NO_MATCH targets belong to the executable and never cross into a group.
             return False
 
         # private node in link group
@@ -812,27 +840,26 @@ def get_filtered_links(labels_to_links_map: dict[Label, LinkGroupLinkInfo], publ
     if public_link_group_nodes == None:
         return [link_group_info.link_info for link_group_info in labels_to_links_map.values()]
     infos = []
-    for label, link_group_info in labels_to_links_map.items():
-        info = link_group_info.link_info
+    for label in labels_to_links_map:
+        info = labels_to_links_map[label].link_info
         if label in public_link_group_nodes:
             infos.append(set_link_info_link_whole(info))
         else:
             infos.append(info)
     return infos
 
-def get_filtered_targets(labels_to_links_map: dict[Label, LinkGroupLinkInfo]) -> set[TargetLabel]:
-    # labels_to_links_map will include entries for shared link group libraries
-    # as well as libraries being statically linked into this link unit.
-    statically_linked_targets = set()
-    for label, info in labels_to_links_map.items():
-        if info.output_style != LibOutputStyle("shared_lib"):
-            statically_linked_targets.add(label.raw_target())
+def get_linked_labels(labels_to_links_map: dict[Label, LinkGroupLinkInfo]) -> set[Label]:
+    # labels_to_links_map also has entries for shared link group libraries; keep
+    # the ones chosen to be linked into this link unit.
+    return set([label for label, info in labels_to_links_map.items() if info.output_style != LibOutputStyle("shared_lib")])
 
-    return statically_linked_targets
-
-def get_link_group_map_json(ctx: AnalysisContext, targets: set[TargetLabel]) -> DefaultInfo:
+def get_link_group_map_providers(ctx: AnalysisContext, labels: set[Label]) -> list[Provider]:
+    targets = set([label.raw_target() for label in labels])
     json_map = ctx.actions.write_json(LINK_GROUP_MAP_DATABASE_FILENAME, sorted(targets), pretty = True, has_content_based_path = False)
-    return DefaultInfo(default_output = json_map)
+    return [
+        DefaultInfo(default_output = json_map),
+        LinkGroupMapDatabaseInfo(linked_labels = labels),
+    ]
 
 def get_link_groups_info_json(ctx: AnalysisContext, labels_to_links_map: dict[Label, LinkGroupLinkInfo], with_extras: bool) -> DefaultInfo:
     """
@@ -927,7 +954,8 @@ def find_relevant_roots(
 
         if node_link_group == MATCH_ALL_LABEL:
             roots.append(node_target)
-        elif node_link_group == link_group:
+        elif node_link_group == link_group or node_link_group == NO_MATCH_LABEL:
+            # NO_MATCH nodes belong to the executable.
             roots.append(node_target)
 
             # For MATCH_DIRECT_DEPS support: if this node has a direct dep on a MATCH_DIRECT_DEPS target,
@@ -1300,6 +1328,7 @@ def create_link_groups(
         may_have_match_direct_deps = may_have_match_direct_deps,
         prefer_stripped = prefer_stripped_objects,
         transformation_spec_context = transformation_spec_context,
+        target_links = {},
     )
 
     create_link_group_params = _CreateLinkGroupParams(
@@ -1347,8 +1376,9 @@ def create_link_groups(
             ),
         )
 
-        for linked_target, link_info in created_link_group.labels_to_links.map.items():
-            if link_info.output_style != LibOutputStyle("shared_lib"):
+        labels_to_links_map = created_link_group.labels_to_links.map
+        for linked_target in labels_to_links_map:
+            if labels_to_links_map[linked_target].output_style != LibOutputStyle("shared_lib"):
                 # Remember all targets that were statically linked into link group
                 targets_consumed_by_link_groups[linked_target] = link_group_spec.group.name
 

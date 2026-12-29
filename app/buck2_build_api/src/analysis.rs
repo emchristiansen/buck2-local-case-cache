@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_build_signals::env::WaitingData;
-use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_events::span::SpanId;
 use buck2_hash::BuckFixedSortedMap;
@@ -21,10 +20,7 @@ use buck2_interpreter::starlark_profiler::data::StarlarkProfileDataAndStats;
 use buck2_node::rule_type::RuleType;
 use buck2_util::time_span::TimeSpan;
 use pagable::DeferredValue;
-use pagable::PagableDeserialize;
-use pagable::PagableDeserializer;
 use smallvec::SmallVec;
-use starlark::pagable::DeferredFieldReadsEnabled;
 use starlark::values::FrozenValueTyped;
 use starlark::values::OwnedFrozen;
 use starlark::values::ValueTyped;
@@ -100,29 +96,12 @@ pub struct AnalysisResult {
     pub num_declared_artifacts: u64,
     /// `None` means there are no `ValidationInfo` providers in transitive dependencies.
     pub validations: Option<TransitiveValidations>,
-    /// The anon targets requested (and therefore analyzed) during this analysis, deduplicated,
-    /// in first-request order. Always `BaseDeferredKey::AnonTarget` entries holding the key
-    /// allocation DICE shares between every requester of the same anon target.
-    requested_anon_targets: Arc<[BaseDeferredKey]>,
 }
 
-#[derive(Debug, Clone, Allocative, pagable::PagableSerialize)]
+#[derive(Debug, Clone, Allocative, pagable::Pagable)]
 struct DeferredAnalysisValues(DeferredValue<Arc<RecordedAnalysisValues>>);
 
 impl Dupe for DeferredAnalysisValues {}
-
-impl<'de> PagableDeserialize<'de> for DeferredAnalysisValues {
-    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        let enabled = deserializer
-            .storage()
-            .storage_context()
-            .get::<DeferredFieldReadsEnabled>()
-            .is_some();
-        Ok(Self(DeferredValue::deserialize_arc(deserializer, enabled)?))
-    }
-}
 
 impl AnalysisResult {
     /// Create a new AnalysisResult
@@ -133,7 +112,6 @@ impl AnalysisResult {
         num_declared_actions: u64,
         num_declared_artifacts: u64,
         validations: Option<TransitiveValidations>,
-        requested_anon_targets: Vec<BaseDeferredKey>,
         rule_type: RuleType,
     ) -> buck2_error::Result<Self> {
         let provider_collection = analysis_values
@@ -148,12 +126,7 @@ impl AnalysisResult {
             num_declared_actions,
             num_declared_artifacts,
             validations,
-            requested_anon_targets: requested_anon_targets.into(),
         })
-    }
-
-    pub fn requested_anon_targets(&self) -> &[BaseDeferredKey] {
-        &self.requested_anon_targets
     }
 
     pub fn rule_type(&self) -> &RuleType {

@@ -204,6 +204,9 @@ pub struct InvocationRecorder {
     /// How much of the event log the daemon had written when it sent the command's result,
     /// if the daemon writes the log.
     daemon_event_log_size_bytes: Option<u64>,
+    /// The most bytes of events that waited at one time for the daemon to write them to the
+    /// event log, if the daemon writes the log.
+    daemon_event_log_peak_queued_bytes: Option<u64>,
     bxl_ensure_artifacts_duration: Option<prost_types::Duration>,
     install_duration: Option<prost_types::Duration>,
     install_device_metadata: Vec<buck2_data::DeviceMetadata>,
@@ -254,6 +257,7 @@ pub struct InvocationRecorder {
     has_new_buckconfigs: bool,
     external_config_selection: Option<buck2_data::ExternalConfigSelection>,
     peak_used_disk_space_bytes: Option<u64>,
+    peak_buck_out_root_physical_bytes: Option<u64>,
     peak_normalized_system_load1: Option<f64>,
     peak_normalized_system_load5: Option<f64>,
     peak_blob_store_entries: Option<u64>,
@@ -388,6 +392,7 @@ impl InvocationRecorder {
             has_end_of_stream: false,
             compressed_event_log_size_bytes: None,
             daemon_event_log_size_bytes: None,
+            daemon_event_log_peak_queued_bytes: None,
             bxl_ensure_artifacts_duration: None,
             install_duration: None,
             install_device_metadata: Vec::new(),
@@ -443,6 +448,7 @@ impl InvocationRecorder {
             has_new_buckconfigs: false,
             external_config_selection: None,
             peak_used_disk_space_bytes: None,
+            peak_buck_out_root_physical_bytes: None,
             peak_normalized_system_load1: None,
             peak_normalized_system_load5: None,
             peak_blob_store_entries: None,
@@ -541,9 +547,7 @@ impl InvocationRecorder {
 
     #[cfg(fbcode_build)]
     pub(crate) fn log_artillery_trace(&self, result: &mut ExitResult) {
-        if result.exit_code().is_none() && self.command_name != Some("run")
-            || self.should_restart && !result.is_success() && !crate::stdio::has_written_to_stdout()
-        {
+        if self.should_restart && !result.is_success() && !crate::stdio::has_written_to_stdout() {
             return;
         }
         art_cli_lite_rs_native::trace_cli("cli.buck2");
@@ -1271,10 +1275,12 @@ impl InvocationRecorder {
             event_log_manifold_ttl_s: manifold_event_log_ttl().ok().map(|t| t.as_secs()),
             total_disk_space_bytes: self.system_info.total_disk_space_bytes.take(),
             peak_used_disk_space_bytes: self.peak_used_disk_space_bytes.take(),
+            peak_buck_out_root_physical_bytes: self.peak_buck_out_root_physical_bytes.take(),
             peak_normalized_system_load1: self.peak_normalized_system_load1.take(),
             peak_normalized_system_load5: self.peak_normalized_system_load5.take(),
             peak_blob_store_entries: self.peak_blob_store_entries.take(),
             peak_blob_store_logical_bytes: self.peak_blob_store_logical_bytes.take(),
+            event_log_peak_queued_bytes: self.daemon_event_log_peak_queued_bytes,
             zdb_download_queries,
             zdb_download_bytes,
             zdb_upload_queries,
@@ -1826,6 +1832,10 @@ impl InvocationRecorder {
         Ok(())
     }
 
+    pub(crate) fn record_client_tag(&mut self, tag: &'static str) {
+        self.tags.push(tag.to_owned());
+    }
+
     fn handle_tag(&mut self, tag: &buck2_data::TagEvent) -> buck2_error::Result<()> {
         self.tags.extend(tag.tags.iter().cloned());
         Ok(())
@@ -2083,6 +2093,10 @@ impl InvocationRecorder {
         self.peak_blob_store_logical_bytes = max(
             self.peak_blob_store_logical_bytes,
             Some(update.blob_store_bytes),
+        );
+        self.peak_buck_out_root_physical_bytes = max(
+            self.peak_buck_out_root_physical_bytes,
+            update.buck_out_root_physical_bytes,
         );
 
         if let Some(ref unix_stats) = update.unix_system_stats {
@@ -2431,6 +2445,7 @@ impl EventSubscriber for InvocationRecorder {
     ) -> buck2_error::Result<()> {
         self.has_command_result = true;
         self.daemon_event_log_size_bytes = result.event_log_size_bytes;
+        self.daemon_event_log_peak_queued_bytes = result.event_log_peak_queued_bytes;
         match &result.result {
             Some(command_result::Result::BuildResponse(res)) => {
                 // Append per-BuildTarget rule type names from the build
@@ -3002,5 +3017,54 @@ mod tests {
 
         let record = record_after_lookups(4, 10).await;
         assert_eq!(record.re_average_local_cache_lookup_microseconds, Some(2.5));
+    }
+
+    #[tokio::test]
+    async fn test_peak_buck_out_root_physical_bytes() {
+        let trace_id = TraceId::new();
+        let start = SystemTime::now();
+        let mut recorder = InvocationRecorder::new(trace_id.clone(), None, start, vec![]);
+        for (i, bytes) in [None, Some(100), Some(350), Some(200), None]
+            .into_iter()
+            .enumerate()
+        {
+            let snapshot = buck2_data::Snapshot {
+                buck_out_root_physical_bytes: bytes,
+                ..Default::default()
+            };
+            recorder
+                .handle_events(&[Arc::new(BuckEvent::new(
+                    start + Duration::from_secs(i as u64),
+                    trace_id.clone(),
+                    None,
+                    None,
+                    buck2_data::buck_event::Data::Instant(buck2_data::InstantEvent {
+                        data: Some(buck2_data::instant_event::Data::Snapshot(Box::new(
+                            snapshot,
+                        ))),
+                    }),
+                ))])
+                .await
+                .unwrap();
+        }
+        let record = record_of(&recorder.create_record_event());
+        assert_eq!(record.peak_buck_out_root_physical_bytes, Some(350));
+
+        // Absent on every snapshot stays absent on the record.
+        let mut empty_recorder = InvocationRecorder::new(trace_id.clone(), None, start, vec![]);
+        empty_recorder
+            .handle_events(&[Arc::new(BuckEvent::new(
+                start,
+                trace_id,
+                None,
+                None,
+                buck2_data::buck_event::Data::Instant(buck2_data::InstantEvent {
+                    data: Some(buck2_data::instant_event::Data::Snapshot(Box::default())),
+                }),
+            ))])
+            .await
+            .unwrap();
+        let empty_record = record_of(&empty_recorder.create_record_event());
+        assert_eq!(empty_record.peak_buck_out_root_physical_bytes, None);
     }
 }

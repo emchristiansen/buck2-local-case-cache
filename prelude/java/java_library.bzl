@@ -56,7 +56,7 @@ load(
     "get_java_version_attributes",
     "to_java_version",
 )
-load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
 load("@prelude//jvm:cd_jar_creator_util.bzl", "postprocess_jar")
 load("@prelude//jvm:nullsafe.bzl", "get_nullsafe_info")
 load("@prelude//linking:shared_libraries.bzl", "SharedLibraryInfo")
@@ -404,8 +404,6 @@ def compile_to_jar(
     if not source_only_abi_deps:
         source_only_abi_deps = []
 
-    # TODO(cjhopman): Should verify that source_only_abi_deps are contained within the normal classpath.
-
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
     if not source_level:
         source_level = to_java_version(java_toolchain.source_level)
@@ -551,7 +549,9 @@ def _create_jar_artifact(
 
     abi = (
         None
-        if (not srcs and not additional_compiled_srcs) or abi_generation_mode == AbiGenerationMode("none") or java_toolchain.is_bootstrap_toolchain
+        if (not srcs and not additional_compiled_srcs and not resources)
+        or abi_generation_mode == AbiGenerationMode("none")
+        or java_toolchain.is_bootstrap_toolchain
         else create_abi(ctx.actions, java_toolchain.class_abi_generator, jar_out, getattr(ctx.attrs, "keep_synthetics_in_class_abi", False) or False)
     )
 
@@ -1079,6 +1079,7 @@ java_library = prelude_rule(
             "_dex_toolchain": toolchains_common.dex(),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": is_building_android_binary_attr(),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_toolchain": toolchains_common.java(),
         }
         | buck.licenses_arg()

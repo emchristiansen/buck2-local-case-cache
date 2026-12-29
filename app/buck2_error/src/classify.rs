@@ -152,7 +152,7 @@ impl ErrorTagExtra for ErrorTag {
         let tag_name = self.as_str_name();
         if tag_name.starts_with("IO_EDEN") {
             ErrorSourceArea::Eden
-        } else if tag_name.starts_with("RE") {
+        } else if tag_name.starts_with("RE_") {
             ErrorSourceArea::Re
         } else if tag_name.starts_with("WATCHMAN") {
             ErrorSourceArea::Watchman
@@ -189,6 +189,9 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ServerSigterm => rank!(environment),
         ErrorTag::IoMaterializerFileBusy => rank!(environment),
         ErrorTag::IoEdenDaemonRestarted => rank!(environment),
+        // EdenFS is not running or not reachable from where buck2 runs, such as a container
+        // that has the mount but not the socket.
+        ErrorTag::IoEdenUnreachable => rank!(environment),
         ErrorTag::IoClientBrokenPipe => rank!(environment)
             .exit_code(ExitCode::ClientIoBrokenPipe)
             .root_cause(),
@@ -198,6 +201,9 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ServerTransportError => rank!(environment),
         ErrorTag::ServerMemoryPressure => rank!(environment),
         ErrorTag::DaemonOomKilled => rank!(environment)
+            .exit_code(ExitCode::FatalOom)
+            .root_cause(),
+        ErrorTag::ServerAllocationFailed => rank!(environment)
             .exit_code(ExitCode::FatalOom)
             .root_cause(),
         // Note: This is only true internally due to buckwrapper
@@ -313,8 +319,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::Hyper => rank!(tier0),
         ErrorTag::Nix => rank!(tier0),
         ErrorTag::Prost => rank!(tier0),
-        ErrorTag::Regex => rank!(tier0),
-        ErrorTag::RelativePath => rank!(tier0),
         ErrorTag::Rusqlite => rank!(tier0),
         ErrorTag::Uuid => rank!(tier0),
         ErrorTag::SerdeJson => rank!(tier0),
@@ -476,6 +480,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Input errors
         ErrorTag::AgentAdviceBlocked => rank!(input),
         ErrorTag::ClapMatch => rank!(input),
+        // Buck2's own regexes are constants, so a malformed one came from the user.
+        ErrorTag::Regex => rank!(input),
         ErrorTag::CopyOutputs => rank!(input),
         ErrorTag::ReFailedPrecondition => rank!(input),
         // FIXME(JakobDegen): Make this bad experience once that's available. Usually when this
@@ -543,6 +549,10 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // - Something that isn't actually an error.
         // - A phase of the build.
         // By default these are generic (excluded from category keys)
+        //
+        // A malformed path is the user's mistake only when it came from them, which the `Input`
+        // tag of the error says. Without it the path is one buck2 assembled.
+        ErrorTag::RelativePath => rank!(unspecified).generic(false),
         ErrorTag::ClientGrpc => rank!(unspecified),
         ErrorTag::ClientGrpcStream => rank!(unspecified),
         ErrorTag::CompatibilityError => rank!(unspecified),
@@ -688,6 +698,28 @@ mod tests {
             Some(ErrorTag::ServerSigkill),
             best_tag([ErrorTag::ServerSigkill, ErrorTag::DaemonDisconnect])
         );
+        for how_it_died in [ErrorTag::ServerSigabrt, ErrorTag::DaemonDisconnect] {
+            assert_eq!(
+                Some(ErrorTag::ServerAllocationFailed),
+                best_tag([how_it_died, ErrorTag::ServerAllocationFailed])
+            );
+        }
+        assert_eq!(
+            Some(ErrorTag::DaemonOomKilled),
+            best_tag([ErrorTag::ServerAllocationFailed, ErrorTag::DaemonOomKilled])
+        );
+    }
+
+    #[test]
+    fn test_daemon_out_of_memory_exit_code() {
+        for tag in [ErrorTag::DaemonOomKilled, ErrorTag::ServerAllocationFailed] {
+            assert_eq!(error_tag_category(tag), Some(Tier::Environment));
+            assert_eq!(
+                tag.exit_code().exit_code(),
+                ExitCode::FatalOom.exit_code(),
+                "Callers tell a daemon that ran out of memory by this exit code"
+            );
+        }
     }
 
     #[test]
@@ -781,6 +813,28 @@ mod tests {
     }
 
     #[test]
+    fn test_malformed_path_tier_follows_input_tag() {
+        let report = |tags: &[ErrorTag]| ErrorReport {
+            tags: tags.iter().map(|tag| *tag as i32).collect(),
+            ..ErrorReport::default()
+        };
+
+        assert_eq!(
+            report(&[ErrorTag::Input, ErrorTag::RelativePath]).category(),
+            Tier::Input
+        );
+        assert_eq!(report(&[ErrorTag::RelativePath]).category(), Tier::Tier0);
+        assert_eq!(
+            best_tag([ErrorTag::IoNotFound, ErrorTag::RelativePath]),
+            Some(ErrorTag::RelativePath)
+        );
+        assert!(
+            !tag_is_generic(&ErrorTag::RelativePath),
+            "`RELATIVE_PATH` is the category key of these errors"
+        );
+    }
+
+    #[test]
     fn test_source_area() {
         assert_eq!(
             ErrorTag::DaemonDisconnect.source_area(),
@@ -799,5 +853,13 @@ mod tests {
             ErrorTag::TestExecutor.source_area(),
             ErrorSourceArea::TestExecutor
         );
+        for tag in [ErrorTag::Regex, ErrorTag::RelativePath] {
+            assert_eq!(
+                tag.source_area(),
+                ErrorSourceArea::Buck2,
+                "`{}` only shares a prefix with the Remote Execution tags",
+                tag.as_str_name()
+            );
+        }
     }
 }

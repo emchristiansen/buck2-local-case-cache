@@ -63,6 +63,16 @@ python_unittest(
     ],
 )
 
+# The templates below run this and nothing else. It has no dependencies of its
+# own, so it's public and a BXL test needs no visibility change here.
+python_library(
+    name = "bxl_runner",
+    srcs = ["bxl_runner.py"],
+    visibility = [
+        "PUBLIC",
+    ],
+)
+
 export_file(name = "test_bxl_template.py")
 
 export_file(name = "test_bxl_check_dependencies_template.py")
@@ -76,8 +86,7 @@ python_library(
     ],
     typing = True,
     deps = [
-        "//buck2/tests/e2e_util:utilities",
-        "//buck2/tests/e2e_util/api:api",
+        ":bxl_runner",
     ],
 )
 
@@ -100,4 +109,11 @@ python_unittest(
     srcs = ["tests/test_buck_result.py"],
     network_access = network_access_utils.none(),
     deps = ["//buck2/tests/e2e_util/api:api"],
+)
+
+python_unittest(
+    name = "bxl_runner_test",
+    srcs = ["tests/test_bxl_runner.py"],
+    network_access = network_access_utils.none(),
+    deps = [":bxl_runner"],
 )

@@ -29,25 +29,31 @@ async fn test_exit_code_build_fail(buck: &Buck) {
         .assert_exit_code(ExitCode::UserError);
 }
 
-// FIXME: A malformed target pattern is a mistake on the command line, not an infra error.
 #[buck_test]
 async fn test_exit_code_malformed_target_pattern(buck: &Buck) {
     buck.build(&["//foo//bar:baz"])
         .await
         .expect_failure()
         .assert_stderr_matches("Relative path contains an empty path component")
-        .assert_exit_code(ExitCode::InfraError);
+        .assert_exit_code(ExitCode::UserError);
 }
 
-// FIXME: A target label where a buck-out path belongs is a mistake on the command line, not an
-// infra error.
 #[buck_test]
 async fn test_exit_code_audit_output_of_target_label(buck: &Buck) {
     buck.audit_output(&["root//:build_success"])
         .await
         .expect_failure()
-        .assert_stderr_matches("Relative path contains an empty path component")
-        .assert_exit_code(ExitCode::InfraError);
+        .assert_stderr_matches("Not a buck-out path")
+        .assert_exit_code(ExitCode::UserError);
+}
+
+#[buck_test]
+async fn test_exit_code_malformed_regex(buck: &Buck) {
+    buck.uquery(&["filter('(', //:build_success)"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Opening parenthesis without closing parenthesis")
+        .assert_exit_code(ExitCode::UserError);
 }
 
 // Deliberately cause a daemon connection failure.

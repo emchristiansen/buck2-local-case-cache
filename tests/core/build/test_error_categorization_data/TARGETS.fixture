@@ -1,4 +1,4 @@
-load(":defs.bzl", "action_fail", "bad_url", "declared_cas_artifact", "missing_outputs", "run_action", "slow")
+load(":defs.bzl", "action_fail", "bad_url", "declared_cas_artifact", "missing_outputs", "run_action", "run_with_output_trees", "slow")
 
 action_fail(
     name = "action_fail",
@@ -21,10 +21,13 @@ run_action(
     local_only = True,
 )
 
-declared_cas_artifact(
-    name = "declared_file",
-    digest = "da39a3ee5e6b4b0d3255bfef95601890afd80709:0",
-    use_case = "buck2-testing",
+run_with_output_trees(
+    name = "empty_output_tree",
+)
+
+run_with_output_trees(
+    name = "mixed_output_trees",
+    include_nonempty_tree = True,
 )
 
 declared_cas_artifact(

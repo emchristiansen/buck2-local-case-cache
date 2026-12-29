@@ -42,6 +42,7 @@ use buck2_events::dispatch::get_dispatcher;
 use buck2_events::schedule_type::SandcastleScheduleType;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -482,6 +483,7 @@ impl RemoteExecutionClient {
         dependencies: impl IntoIterator<Item = &'a RemoteExecutorDependency>,
         re_gang_workers: &[buck2_core::execution_types::executor_config::ReGangWorker],
         use_case: RemoteExecutorUseCase,
+        budget_entity_override: Option<&str>,
         identity: &ReActionIdentity<'_>,
         manager: &mut CommandExecutionManager,
         skip_cache_read: bool,
@@ -490,7 +492,6 @@ impl RemoteExecutionClient {
         re_resource_units: Option<i64>,
         knobs: &ExecutorGlobalKnobs,
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
         priority: Option<i32>,
     ) -> buck2_error::Result<ExecuteResponseOrCancelled> {
         self.data
@@ -501,6 +502,7 @@ impl RemoteExecutionClient {
                 dependencies,
                 re_gang_workers,
                 use_case,
+                budget_entity_override,
                 identity,
                 manager,
                 skip_cache_read,
@@ -509,7 +511,6 @@ impl RemoteExecutionClient {
                 re_resource_units,
                 knobs,
                 meta_internal_extra_params,
-                worker_tool_action_digest,
                 priority,
             ))
             .await
@@ -1288,9 +1289,9 @@ impl RemoteExecutionClientImpl {
             // Only the internal client writes logs: to a directory named after its session,
             // under the one it is configured with.
             let logs_dir = match &re_config.logs_dir_path {
-                Some(dir) if cfg!(fbcode_build) => {
-                    Some(dir.join(ForwardRelativePath::new(client.get_session_id())?))
-                }
+                Some(dir) if cfg!(fbcode_build) => Some(dir.join(
+                    ForwardRelativePath::new(client.get_session_id()).categorize_internal()?,
+                )),
                 _ => None,
             };
 
@@ -1401,7 +1402,6 @@ impl RemoteExecutionClientImpl {
         re_max_queue_time: Option<Duration>,
         platform: &remote_execution::Platform,
         knobs: &ExecutorGlobalKnobs,
-        persistent_worker: bool,
         has_affinity_sketch: bool,
         submit_span: SubmitSpan,
     ) -> anyhow::Result<ExecuteResponseOrCancelled> {
@@ -1597,7 +1597,6 @@ impl RemoteExecutionClientImpl {
             platform: &remote_execution::Platform,
             action_key: &Option<String>,
             use_case: String,
-            persistent_worker: bool,
             has_affinity_sketch: bool,
         ) -> re_stage::Stage {
             match stage {
@@ -1614,7 +1613,6 @@ impl RemoteExecutionClientImpl {
                     platform: Some(platform_to_proto(platform)),
                     action_key: action_key.clone(),
                     use_case,
-                    persistent_worker,
                     has_affinity_sketch,
                 }),
                 Stage::AFTER_ACTION => {
@@ -1659,6 +1657,7 @@ impl RemoteExecutionClientImpl {
         let action_digest_str = action_digest.to_string();
         let mut queue_stats = QueueStats::default();
         let mut exe_stage = Stage::QUEUED;
+        let mut stayed_queued = true;
         let mut execution_started = ExecutionStarted::No;
         let mut operation_metadata = None;
         let mut log_stream_emitted = false;
@@ -1695,10 +1694,30 @@ impl RemoteExecutionClientImpl {
                     platform,
                     &action_key,
                     re_use_case.clone(),
-                    persistent_worker,
                     has_affinity_sketch,
                 ),
             };
+            if knobs.re_fallback_on_over_quota
+                && stayed_queued
+                && matches!(&report_stage, re_stage::Stage::QueueOverQuota(_))
+                && manager.has_pending_local_fallback()
+            {
+                // Dropping the Execute stream stops this client from waiting. Dispatch
+                // can race against cancellation, as with other hybrid fallbacks.
+                return executor_stage_async(
+                    buck2_data::ReStage {
+                        stage: Some(report_stage),
+                    },
+                    async {
+                        Ok(ExecuteResponseOrCancelled::Cancelled(
+                            Cancelled::default(),
+                            queue_stats,
+                            execution_started,
+                        ))
+                    },
+                )
+                .await;
+            }
             let progress_response = wait_for_response_or_stage_change(
                 &mut receiver,
                 exe_stage,
@@ -1734,6 +1753,7 @@ impl RemoteExecutionClientImpl {
 
             // Change the stage
             exe_stage = progress_response.stage;
+            stayed_queued &= exe_stage == Stage::QUEUED;
             if exe_stage == Stage::EXECUTING {
                 execution_started = ExecutionStarted::Yes;
             }
@@ -1764,6 +1784,7 @@ impl RemoteExecutionClientImpl {
         dependencies: impl IntoIterator<Item = &'a RemoteExecutorDependency>,
         re_gang_workers: &[buck2_core::execution_types::executor_config::ReGangWorker],
         use_case: RemoteExecutorUseCase,
+        budget_entity_override: Option<&str>,
         identity: &ReActionIdentity<'_>,
         manager: &mut CommandExecutionManager,
         skip_cache_read: bool,
@@ -1772,15 +1793,12 @@ impl RemoteExecutionClientImpl {
         re_resource_units: Option<i64>,
         knobs: &ExecutorGlobalKnobs,
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
         priority: Option<i32>,
     ) -> buck2_error::Result<ExecuteResponseOrCancelled> {
         let mut submit_span = SubmitSpan::start(&self.exec_semaphore);
         let _exec_permit = self.exec_semaphore.acquire().await;
         submit_span.got_slot();
 
-        #[cfg(not(fbcode_build))]
-        let _unused = worker_tool_action_digest;
         #[cfg(not(fbcode_build))]
         let _unused = re_gang_workers;
 
@@ -1803,7 +1821,7 @@ impl RemoteExecutionClientImpl {
             .and_then(|misses| misses.get(&action_digest))
             .filter(|executed| !executed.load(std::sync::atomic::Ordering::Relaxed));
 
-        let metadata = RemoteExecutionMetadata {
+        let mut metadata = RemoteExecutionMetadata {
             platform: Some(re_platform(platform)),
             do_not_cache: skip_cache_write,
             buck_info: Some(BuckInfo {
@@ -1817,6 +1835,9 @@ impl RemoteExecutionClientImpl {
             disable_cancel_on_disconnect: !meta_internal_extra_params.cancel_on_client_disconnect,
             ..use_case.metadata(Some(identity))
         };
+        if let Some(budget_entity) = budget_entity_override {
+            metadata.quota_pool_info.budget_entity = budget_entity.to_owned();
+        }
 
         // Sketching takes tens of milliseconds of CPU for an action with many inputs. It stays
         // on this thread, like the other CPU work that runs on these: there are enough blocking
@@ -1878,10 +1899,6 @@ impl RemoteExecutionClientImpl {
                         ..Default::default()
                     })
                     .collect(),
-                #[cfg(fbcode_build)]
-                worker_tool_action_digest: worker_tool_action_digest
-                    .map(|d| d.to_re())
-                    .unwrap_or(Default::default()),
                 ..Default::default()
             },
             #[cfg(fbcode_build)]
@@ -1996,7 +2013,6 @@ impl RemoteExecutionClientImpl {
                 re_max_queue_time,
                 platform,
                 knobs,
-                worker_tool_action_digest.is_some(),
                 has_affinity_sketch,
                 submit_span,
             )

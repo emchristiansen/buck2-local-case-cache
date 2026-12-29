@@ -92,7 +92,7 @@ use buck2_execute::materialize::materializer::SetMaterializer;
 use buck2_execute::re::invocation_re_settings::InvocationReSettings;
 use buck2_execute::re::invocation_re_settings::SetInvocationReSettings;
 use buck2_execute::re::manager::UnconfiguredRemoteExecutionClient;
-use buck2_execute_impl::materializers::deferred::NoDiskDeferredMaterializer;
+use buck2_execute_impl::materializer::core::DiskStateMaterializer;
 use buck2_file_watcher::dep_files::SetDepFileCache;
 use buck2_file_watcher::dep_files::create_dep_file_cache;
 use buck2_file_watcher::mergebase::SetMergebase;
@@ -173,7 +173,6 @@ fn mock_analysis_for_action_resolution(
                 0,
                 0,
                 None,
-                Vec::new(),
                 node.rule_type().dupe(),
             )
             .expect("test analysis should have valid providers"),
@@ -240,9 +239,7 @@ async fn make_default_dice_state(
     extra.set_command_executor(Box::new(CommandExecutorProvider { dry_run_tracker }));
     extra.set_detailed_aggregated_metrics_events_holder();
     extra.set_blocking_executor(Arc::new(DummyBlockingExecutor { fs: fs.dupe() }));
-    extra.set_materializer(Arc::new(NoDiskDeferredMaterializer::testing_new_no_disk(
-        fs,
-    )?));
+    extra.set_materializer(Arc::new(DiskStateMaterializer::testing_new(fs)?));
     extra.set_re_client(UnconfiguredRemoteExecutionClient::testing_new_dummy());
     extra.set_invocation_re_settings(InvocationReSettings {
         use_case: RemoteExecutorUseCase::buck2_default(),

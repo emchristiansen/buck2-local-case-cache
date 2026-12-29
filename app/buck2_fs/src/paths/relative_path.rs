@@ -34,6 +34,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use allocative::Allocative;
+use buck2_error::ErrorTag;
 use derive_more::Display;
 use pagable::Pagable;
 use pagable::PagableSerialize;
@@ -102,7 +103,7 @@ impl RelativePath {
     /// the OS; use `from_system_path` for that, which will handle all the typical platform
     /// weirdness.
     #[inline]
-    pub fn new(s: &str) -> buck2_error::Result<&RelativePath> {
+    pub fn new(s: &str) -> Result<&RelativePath, PathError> {
         verify_relative_path(s, false)?;
         Ok(RelativePath::ref_cast(s))
     }
@@ -265,11 +266,23 @@ impl RelativePath {
             return RelativePathBuf::empty();
         }
 
-        let head = lead_from.into_iter().chain(it_from);
+        let parent_dirs = lead_from.into_iter().chain(it_from).count();
+        let tail_rest = it_to.as_relative_path().as_str();
+        let tail_len = lead_to.map_or(0, |c| {
+            c.as_str().len() + usize::from(!tail_rest.is_empty()) + tail_rest.len()
+        });
         let tail = lead_to.into_iter().chain(it_to);
 
-        let mut buf = RelativePathBuf::with_capacity(usize::max(from.0.len(), to.0.len()));
-        for c in head.map(|_| Component::ParentDir).chain(tail) {
+        // Size the buffer from what remains, not from either input. Callers
+        // keep the result in symlink entries, so a long common prefix would
+        // otherwise leave spare capacity in every short target.
+        let parent_dirs_len = (3 * parent_dirs).saturating_sub(1);
+        let separator_len = usize::from(parent_dirs > 0 && tail_len > 0);
+        let mut buf = RelativePathBuf::with_capacity(parent_dirs_len + separator_len + tail_len);
+        for _ in 0..parent_dirs {
+            buf.push(RelativePath::unchecked_new(PARENT_STR));
+        }
+        for c in tail {
             buf.push(RelativePath::unchecked_new(c.as_str()));
         }
         buf
@@ -301,7 +314,7 @@ impl RelativePath {
 
 impl RelativePathBuf {
     /// Wraps `s` as a `RelativePathBuf`, rejecting any backslash.
-    pub fn new(s: String) -> buck2_error::Result<RelativePathBuf> {
+    pub fn new(s: String) -> Result<RelativePathBuf, PathError> {
         verify_relative_path(&s, false)?;
         Ok(RelativePathBuf(s))
     }
@@ -598,39 +611,82 @@ pub enum PathErrorKind {
 
 /// A path that does not meet the relative path requirements.
 ///
-/// Raised both when parsing a string, by [`RelativePath::new`] and friends, and when converting
-/// a native path, by [`RelativePathBuf::from_system_path`].
-#[derive(buck2_error::Error, Debug)]
-#[error("{kind}: `{path}`")]
-#[buck2(input)]
-#[buck2(tag = RelativePath)]
+/// Not a buck2 error: whose mistake a malformed path is depends on where the path came from,
+/// which the code converting it knows and this type does not. That code makes it one with
+/// [`categorize_input`](PathResultExt::categorize_input) or
+/// [`categorize_internal`](PathResultExt::categorize_internal).
+#[derive(derive_more::Display, Debug)]
+#[display("{kind}: `{path}`")]
 pub struct PathError {
     kind: PathErrorKind,
     path: String,
 }
 
 impl PathError {
-    fn new(kind: PathErrorKind, path: impl Into<String>) -> Self {
+    pub(super) fn new(kind: PathErrorKind, path: impl Into<String>) -> Self {
         PathError {
             kind,
             path: path.into(),
         }
     }
+
+    /// The error for a path from outside buck2: a command line, a build file, a config file, the
+    /// file system, the output of a tool. An input error.
+    #[cold]
+    #[track_caller]
+    pub fn categorize_input(self) -> buck2_error::Error {
+        buck2_error::buck2_error!(ErrorTag::RelativePath, "{}", self).tag([ErrorTag::Input])
+    }
+
+    /// The error for a path that buck2 built, stored, or was handed by a service it talks to. A
+    /// buck2 bug.
+    #[cold]
+    #[track_caller]
+    pub fn categorize_internal(self) -> buck2_error::Error {
+        buck2_error::buck2_error!(ErrorTag::RelativePath, "{}", self).tag([ErrorTag::Tier0])
+    }
 }
 
-pub(super) fn verify_relative_path(
-    rel_path: &str,
-    expect_forward: bool,
-) -> buck2_error::Result<()> {
+/// Says where a path that may be malformed came from, which makes its [`PathError`] a buck2
+/// error.
+pub trait PathResultExt<T> {
+    /// See [`PathError::categorize_input`].
+    fn categorize_input(self) -> buck2_error::Result<T>;
+
+    /// See [`PathError::categorize_internal`].
+    fn categorize_internal(self) -> buck2_error::Result<T>;
+}
+
+impl<T> PathResultExt<T> for Result<T, PathError> {
+    #[inline]
+    #[track_caller]
+    fn categorize_input(self) -> buck2_error::Result<T> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e.categorize_input()),
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    fn categorize_internal(self) -> buck2_error::Result<T> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e.categorize_internal()),
+        }
+    }
+}
+
+pub(super) fn verify_relative_path(rel_path: &str, expect_forward: bool) -> Result<(), PathError> {
     let bytes = rel_path.as_bytes();
     if bytes.is_empty() {
         return Ok(());
     }
     if bytes[0] == b'/' {
-        return Err(PathError::new(PathErrorKind::NotRelative, rel_path).into());
+        return Err(PathError::new(PathErrorKind::NotRelative, rel_path));
     }
     if memchr::memchr(b'\\', bytes).is_some() {
-        return Err(PathError::new(PathErrorKind::Backslash, rel_path).into());
+        return Err(PathError::new(PathErrorKind::Backslash, rel_path));
     }
 
     let mut i = 0;
@@ -645,16 +701,16 @@ pub(super) fn verify_relative_path(
         }
         if i == j {
             // Double slashes or trailing slash.
-            return Err(PathError::new(PathErrorKind::EmptyPathComponent, rel_path).into());
+            return Err(PathError::new(PathErrorKind::EmptyPathComponent, rel_path));
         }
         if expect_forward {
             if j == i + 1 && bytes[i] == b'.' {
                 // Current directory.
-                return Err(PathError::new(PathErrorKind::NotNormalized, rel_path).into());
+                return Err(PathError::new(PathErrorKind::NotNormalized, rel_path));
             }
             if j == i + 2 && bytes[i] == b'.' && bytes[i + 1] == b'.' {
                 // Parent directory.
-                return Err(PathError::new(PathErrorKind::NotNormalized, rel_path).into());
+                return Err(PathError::new(PathErrorKind::NotNormalized, rel_path));
             }
         }
         if j == bytes.len() {
@@ -771,6 +827,21 @@ impl Clone for Box<RelativePath> {
 mod tests {
     use super::*;
     use crate::paths::forward_rel_path::ForwardRelativePath;
+
+    #[test]
+    fn path_error_tier_is_the_one_its_caller_names() {
+        let error = RelativePath::new("/foo").categorize_input().unwrap_err();
+        assert_eq!(error.get_tier(), Some(buck2_error::Tier::Input));
+        assert_eq!(error.category_key(), "RELATIVE_PATH");
+
+        let error = RelativePath::new("/foo").categorize_internal().unwrap_err();
+        assert_eq!(error.get_tier(), Some(buck2_error::Tier::Tier0));
+        assert_eq!(error.category_key(), "RELATIVE_PATH");
+
+        // The caller that built the path outranks an outer caller that tags everything `Input`.
+        let error = error.tag([ErrorTag::Input]);
+        assert_eq!(error.get_tier(), Some(buck2_error::Tier::Tier0));
+    }
 
     #[test]
     fn from_system_path_unix() {
@@ -937,6 +1008,31 @@ mod tests {
                 .normalize()
                 .as_str()
         );
+    }
+
+    #[test]
+    fn relative_sizes_its_buffer_to_the_result() {
+        let cases = [
+            (
+                "buck-out/v2/gen/fbcode/0123456789abcdef/module/include",
+                "buck-out/v2/gen/fbcode/0123456789abcdef/module/headers/foo.h",
+                "../headers/foo.h",
+            ),
+            ("a/b/c/d", "a", "../../.."),
+            ("a", "a/b/c", "b/c"),
+            ("a/b", "a/b", ""),
+            ("x/y", "p/q", "../../p/q"),
+            ("a", "../b", "../../b"),
+        ];
+        for (from, to, expected) in cases {
+            let result = RelativePath::unchecked_new(from).relative(to);
+            assert_eq!(expected, result.as_str(), "{from} -> {to}");
+            assert_eq!(
+                expected.len(),
+                result.0.capacity(),
+                "{from} -> {to} should not keep spare capacity"
+            );
+        }
     }
 
     #[test]

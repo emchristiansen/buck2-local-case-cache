@@ -38,7 +38,6 @@ use buck2_build_api::interpreter::rule_defs::provider::builtin::internal_runner_
 use buck2_build_api::interpreter::rule_defs::provider::builtin::internal_runner_test_info::OwnedInternalRunnerTestInfo;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::run_info::RunInfo;
 use buck2_build_api::interpreter::rule_defs::provider::collection::FrozenProviderCollectionValue;
-use buck2_build_api::interpreter::rule_defs::provider::test_provider::TestProvider;
 use buck2_build_api::interpreter::rule_defs::provider::test_provider::build_external_runner_spec;
 use buck2_build_api::interpreter::rule_defs::provider::test_provider::test_provider_from_collection;
 use buck2_build_api::materialize::MaterializationAndUploadContext;
@@ -46,6 +45,8 @@ use buck2_cli_proto::HasClientContext;
 use buck2_cli_proto::TestRequest;
 use buck2_cli_proto::TestResponse;
 use buck2_cli_proto::representative_config_flag;
+use buck2_cli_proto::test_executor::RunVerdict;
+use buck2_cli_proto::test_executor::test_executor_error;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::events::HasEvents;
 use buck2_common::legacy_configs::dice::HasLegacyConfigs;
@@ -104,6 +105,7 @@ use buck2_server_ctx::template::run_server_command;
 use buck2_server_ctx::test_command::TEST_COMMAND;
 use buck2_server_ctx::tpx_experiment_util::get_tpx_experiments;
 use buck2_settings::dice::HasInvocationBuckSettings;
+use buck2_test_api::data::ExternalRunnerSpec;
 use buck2_test_api::data::TestResult;
 use buck2_test_api::data::TestStatus;
 use buck2_test_api::protocol::TestExecutor;
@@ -155,10 +157,6 @@ impl TestOutcome {
     }
 }
 
-/// Exit code for a run in which tests failed;
-/// matches `RunVerdict::Fail` in the OSS test runner
-const TESTS_FAILED_EXIT_CODE: i32 = 32;
-
 #[derive(Default)]
 struct ExecutorReport {
     /// Exit code reported by the external test executor via
@@ -168,6 +166,11 @@ struct ExecutorReport {
     /// Whether any target ran in-process. Only then can the executor's
     /// exit code miss results collected here.
     used_internal_runner: bool,
+    /// Set when the executor did not take a request (a new test, or end-of-tests), which leaves
+    /// tests out of its exit code: it had ended the run early, as tpx does on an infra error.
+    /// The run is categorized by this error, not by the error for its exit code, which does not
+    /// tell why the run ended.
+    undelivered: Option<buck2_error::Error>,
     statuses: TestStatuses,
     info_messages: Vec<String>,
 }
@@ -188,14 +191,19 @@ impl ExecutorReport {
     }
 
     /// Verdict for the whole run. The executor's exit code is authoritative
-    /// unless it reports success while internal-runner tests failed.
+    /// unless it reports a pass that leaves out internal-runner tests that
+    /// failed, or tests that the executor did not take.
     fn exit_code(&self) -> Option<i32> {
-        match self.executor_exit_code {
-            Some(0) if self.used_internal_runner && self.statuses.has_failures() => {
-                Some(TESTS_FAILED_EXIT_CODE)
+        let exit_code = self.executor_exit_code?;
+        Some(match RunVerdict::from_exit_code(exit_code) {
+            Some(RunVerdict::Pass) if self.used_internal_runner && self.statuses.has_failures() => {
+                RunVerdict::Fail.exit_code()
             }
-            code => code,
-        }
+            Some(RunVerdict::Pass | RunVerdict::PassWithWarnings) if self.undelivered.is_some() => {
+                RunVerdict::CompletedWithCancellations.exit_code()
+            }
+            _ => exit_code,
+        })
     }
 }
 
@@ -424,7 +432,7 @@ async fn test_inner(
 
     // Where a setting is unset, its buckconfig fallback is read from the root cell's config
     // through DICE.
-    let (test_builds_targets, test_executor_config) = {
+    let (test_builds_targets, test_executor_config, agent_pass_with_skips_is_success) = {
         let settings = &server_ctx.buck_settings().invocation.test;
         let mut dice = ctx.ctx();
         let root_config = dice.get_legacy_root_config_on_dice().await?;
@@ -434,6 +442,7 @@ async fn test_inner(
             settings
                 .executor(&mut buckconfig)?
                 .filter(|s| !s.is_empty()),
+            settings.agent_pass_with_skips_is_success(&mut buckconfig)?,
         )
     };
     let build_default_info = request.build_default_info.unwrap_or(test_builds_targets);
@@ -588,7 +597,7 @@ async fn test_inner(
         graph_properties,
     );
 
-    let test_outcome = maybe_stream_build_reports(
+    let mut test_outcome = maybe_stream_build_reports(
         test_future,
         build_opts,
         ctx.dupe(),
@@ -607,7 +616,25 @@ async fn test_inner(
     );
 
     // TODO(bobyf) remap exit code for buck reserved exit code
-    let executor_exit_code = test_outcome.exit_code()?;
+    let mut executor_exit_code = test_outcome.exit_code()?;
+    if agent_pass_with_skips_is_success
+        && agent_passed_with_skips(
+            executor_exit_code,
+            &test_outcome.executor_report.statuses,
+            &client_ctx.agent_context,
+        )
+    {
+        let skipped = test_outcome.executor_report.statuses.skipped.count;
+        test_outcome.executor_report.info_messages.push(format!(
+            "Every test passed or was skipped ({skipped} skipped): reporting success instead of the test executor's exit code {executor_exit_code}, as `test.agent_pass_with_skips_is_success` asks for a run an AI agent started"
+        ));
+        ctx.per_transaction_data()
+            .get_dispatcher()
+            .instant_event(buck2_data::TagEvent {
+                tags: vec![AGENT_PASS_WITH_SKIPS_TAG.to_owned()],
+            });
+        executor_exit_code = 0;
+    }
 
     let test_statuses = buck2_cli_proto::test_response::TestStatuses {
         passed: Some(
@@ -708,8 +735,15 @@ async fn test_inner(
         None
     };
 
+    let executor_exit_code_error = test_outcome
+        .executor_report
+        .undelivered
+        .or_else(|| test_executor_error(executor_exit_code, &test_statuses))
+        .map(|error| buck2_data::ErrorReport::from(&error));
+
     Ok(TestResponse {
         executor_exit_code,
+        executor_exit_code_error,
         build_errors: test_outcome.build_errors,
         test_errors: test_outcome.test_errors,
         test_statuses: Some(test_statuses),
@@ -889,6 +923,7 @@ async fn test_targets(
                 // release the internal runner's sender clones.
                 let error_target_result = driver.errors.build();
                 let first_internal_error = driver.first_internal_error.take();
+                let mut undelivered = driver.first_undelivered.take();
                 let mut build_target_result =
                     std::mem::replace(&mut driver.build_target_result, BuildTargetResult::new());
                 // A run cancelled while targets were still being built has no build outcome.
@@ -910,21 +945,32 @@ async fn test_targets(
                 // Whether any target ran in-process deciding whether the exit code accounts for every result collected.
                 let used_internal_runner = internal_orchestrator.initialized();
 
-                test_executor
+                if let Err(e) = test_executor
                     .end_of_test_requests()
                     .await
-                    .buck_error_context("Failed to notify test executor of end-of-tests")?;
+                    .buck_error_context("Failed to notify test executor of end-of-tests")
+                {
+                    undelivered.get_or_insert(e);
+                }
 
                 // Wait for the tests to finish running.
-                let mut test_statuses = test_status_receiver
+                let test_statuses = test_status_receiver
                     .try_fold(ExecutorReport::default(), |mut acc, result| {
                         acc.ingest(&result, &session);
                         future::ready(Ok(acc))
                     })
                     .await
-                    .buck_error_context("Did not receive all results from executor")?;
+                    .buck_error_context("Did not receive all results from executor");
+                let mut test_statuses = match test_statuses {
+                    Ok(test_statuses) => test_statuses,
+                    // With no report from the executor, a request it did not take is what went
+                    // wrong first.
+                    Err(e) => return Err(undelivered.unwrap_or(e)),
+                };
 
                 test_statuses.used_internal_runner = used_internal_runner;
+                test_statuses.undelivered =
+                    undelivered.map(|request_error| undelivered_error(request_error, &session));
 
                 // The results channel is closed now, so the internal
                 // orchestrator's Drop poison lands nowhere.
@@ -1032,6 +1078,8 @@ enum TestDriverTask {
     },
     /// Errors for the report, from work that goes on with its other tasks.
     RecordErrors { events: Vec<BuildEvent> },
+    /// The test executor did not take a target's tests.
+    RecordUndelivered { err: buck2_error::Error },
 }
 
 #[derive(Copy, Clone, Dupe)]
@@ -1078,6 +1126,9 @@ struct TestDriver<'a, 'e> {
     errors: BuildTargetResultBuilder,
     /// The first error `errors` returned, which fails the run once it has been cleaned up.
     first_internal_error: Option<buck2_error::Error>,
+    /// The first test the executor did not take. It fails the run only if the executor
+    /// reports nothing, see `ExecutorReport::undelivered`.
+    first_undelivered: Option<buck2_error::Error>,
     build_target_result: BuildTargetResult,
     streaming_build_result_tx: Option<UnboundedSender<BuildTargetResult>>,
 }
@@ -1099,6 +1150,7 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                 state.build_start,
             ),
             first_internal_error: None,
+            first_undelivered: None,
             build_target_result: BuildTargetResult::new(),
             streaming_build_result_tx,
         }
@@ -1201,6 +1253,9 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                                 );
                             }
                             TestDriverTask::RecordErrors { events } => self.record_errors(events),
+                            TestDriverTask::RecordUndelivered { err } => {
+                                self.first_undelivered.get_or_insert(err);
+                            }
                         }
                     }
                 }
@@ -1584,10 +1639,9 @@ impl<'a, 'e> TestDriver<'a, 'e> {
 
         let state = self.state;
         let fut = async move {
-            if let Err(e) = test_target(
+            let spec = match test_target(
                 label.dupe(),
                 providers,
-                state.test_executor.dupe(),
                 state,
                 state.label_filtering.dupe(),
                 state.cell_resolver,
@@ -1599,12 +1653,24 @@ impl<'a, 'e> TestDriver<'a, 'e> {
             )
             .await
             {
-                return ControlFlow::Break(create_and_map_configured_build_error(
-                    label, e, modifiers,
-                ));
-            }
+                Ok(Some(spec)) => spec,
+                Ok(None) => return ControlFlow::Continue(vec![]),
+                Err(e) => {
+                    return ControlFlow::Break(create_and_map_configured_build_error(
+                        label, e, modifiers,
+                    ));
+                }
+            };
 
-            ControlFlow::Continue(vec![])
+            match state
+                .test_executor
+                .external_runner_spec(spec)
+                .await
+                .buck_error_context("Failed to notify test executor of a new test")
+            {
+                Ok(()) => ControlFlow::Continue(vec![]),
+                Err(err) => ControlFlow::Continue(vec![TestDriverTask::RecordUndelivered { err }]),
+            }
         }
         .boxed();
 
@@ -1700,10 +1766,11 @@ async fn build_target_result(
     Ok((build_target_result, providers))
 }
 
+/// Runs the target's tests in-process if they go to the internal runner. Otherwise returns the
+/// spec to send to the test executor, or `None` if the target has no tests to run.
 async fn test_target<'a, 'e>(
     target: ConfiguredProvidersLabel,
     providers: FrozenProviderCollectionValue,
-    test_executor: Arc<dyn TestExecutor + 'e>,
     driver_state: TestDriverState<'a, 'e>,
     label_filtering: Arc<TestLabelFiltering>,
     cell_resolver: &CellResolver,
@@ -1712,7 +1779,7 @@ async fn test_target<'a, 'e>(
     test_config_unification_rollout: bool,
     oncall: Option<String>,
     tenting_acl_names: TentingStatus,
-) -> buck2_error::Result<Option<ConfiguredProvidersLabel>> {
+) -> buck2_error::Result<Option<ExternalRunnerSpec>> {
     if label_filtering
         .excluded_targets
         .contains(target.target().unconfigured())
@@ -1804,39 +1871,28 @@ async fn test_target<'a, 'e>(
                 internal_test_timeout,
             )
             .await?;
-            return Ok(Some(target));
+            return Ok(None);
         }
     }
 
-    let fut = match test_provider_from_collection(collection)? {
-        Some(test_info) => {
-            if label_filtering.is_excluded(test_info.labels()?) {
-                return Ok(None);
-            }
-            run_tests(
-                test_executor,
-                target,
-                test_info,
-                driver_state.session,
-                cell_resolver,
-                working_dir_cell,
-                test_config_unification_rollout,
-                oncall,
-                tenting_acl_names,
-            )
-            .map(|l| Some(l).transpose())
-            .left_future()
-        }
-        None => {
-            // not a test
-            future::ready(Ok(None)).right_future()
-        }
+    let Some(test_info) = test_provider_from_collection(collection)? else {
+        // not a test
+        return Ok(None);
     };
+    if label_filtering.is_excluded(test_info.labels()?) {
+        return Ok(None);
+    }
 
-    // NOTE: We produce the future above, then await it here because Module & TestInfo aren't Sync.
-    // That's OK, because we don't need them across an await point, but we do need to structure the
-    // code this way for the compiler to see it.
-    fut.await
+    let handle = build_configured_target_handle(
+        target,
+        driver_state.session,
+        cell_resolver,
+        test_config_unification_rollout,
+        oncall,
+    )?;
+    test_info
+        .external_runner_spec(handle, working_dir_cell, tenting_acl_names)
+        .map(Some)
 }
 
 fn convert_error(build_result: &BuildTargetResult) -> Vec<buck2_error::Error> {
@@ -1854,41 +1910,6 @@ fn convert_error(build_result: &BuildTargetResult) -> Vec<buck2_error::Error> {
     }
 
     errors
-}
-
-fn run_tests<'a, 'b>(
-    test_executor: Arc<dyn TestExecutor + 'a>,
-    providers_label: ConfiguredProvidersLabel,
-    test_info: &'b dyn TestProvider<'b>,
-    session: &'b TestSession,
-    cell_resolver: &'b CellResolver,
-    working_dir_cell: CellName,
-    test_config_unification_rollout: bool,
-    oncall: Option<String>,
-    tenting_acl_names: TentingStatus,
-) -> BoxFuture<'a, buck2_error::Result<ConfiguredProvidersLabel>> {
-    let maybe_handle = build_configured_target_handle(
-        providers_label.dupe(),
-        session,
-        cell_resolver,
-        test_config_unification_rollout,
-        oncall,
-    );
-
-    match maybe_handle {
-        Ok(handle) => {
-            let fut =
-                test_info.dispatch(handle, test_executor, working_dir_cell, tenting_acl_names);
-
-            (async move {
-                fut.await
-                    .buck_error_context("Failed to notify test executor of a new test")?;
-                Ok(providers_label)
-            })
-            .boxed()
-        }
-        Err(err) => future::ready(Err(err)).boxed(),
-    }
 }
 
 // TODO(azhang2542): Ideally we would only have to map the `Modifier`` to a `ConfiguredProvidersLabel`
@@ -2108,6 +2129,32 @@ fn post_process_test_executor(s: &str) -> buck2_error::Result<ExecutorProgram> {
     }
 }
 
+/// Exit code of a run with no failures in which some tests were skipped;
+/// matches `RunVerdict::PassWithWarnings` in the test executor.
+const PASS_WITH_WARNINGS_EXIT_CODE: i32 = 64;
+
+/// Invocation tag of a run whose pass-with-warnings exit code was reported as
+/// success because an AI agent started it.
+const AGENT_PASS_WITH_SKIPS_TAG: &str = "agent_pass_with_skips_as_success";
+
+/// Whether `exit_code` is the executor's pass-with-warnings code for a run that an AI agent
+/// started (an `id` in `agent_context`) in which at least one test passed and none failed.
+/// Such a run is reported as a success: the non-zero code reads as a failure to an agent, which
+/// answers it by running the same tests again. A run in which no test passed keeps the code, so
+/// an empty or entirely skipped selection still stands out.
+fn agent_passed_with_skips(
+    exit_code: i32,
+    statuses: &TestStatuses,
+    agent_context: &[buck2_data::AgentContextEntry],
+) -> bool {
+    exit_code == PASS_WITH_WARNINGS_EXIT_CODE
+        && statuses.passed.count > 0
+        && !statuses.has_failures()
+        && agent_context
+            .iter()
+            .any(|entry| entry.key == buck2_data::AgentContextEntry::KEY_ID)
+}
+
 /// Generates `--tags` TPX args from agent context entries.
 /// Tags exceeding 80 chars are silently dropped to avoid TPX failures
 /// (testinfra MAXIMUM_TAG_LENGTH = 80).
@@ -2142,6 +2189,23 @@ fn ai_agent_tpx_args(agent_context: &[buck2_data::AgentContextEntry]) -> Vec<Str
     }
 
     args
+}
+
+/// The error that a run is categorized by when the executor did not take a request, which
+/// failed with `request_error`.
+///
+/// An executor stops taking requests when it ends the run early, and it does that over an error
+/// that buck2 returned to it for an execution, so the first such error is the cause. Without
+/// one, `request_error` stands in.
+fn undelivered_error(
+    request_error: buck2_error::Error,
+    session: &TestSession,
+) -> buck2_error::Error {
+    let cause = match session.first_execution_error() {
+        Some(error) => error.dupe(),
+        None => request_error,
+    };
+    cause.context("Test executor ended the run early")
 }
 
 /// The error for a test executor that did not exit cleanly, or `None` if it did.
@@ -2181,13 +2245,25 @@ mod tests {
     use buck2_cli_proto::RepresentativeConfigFlag;
     use buck2_cli_proto::representative_config_flag;
     use buck2_data::AgentContextEntry;
+    use buck2_error::ErrorTag;
+    use buck2_error::Tier;
+    use buck2_error::buck2_error;
+    use buck2_error::classify::ErrorLike;
+    use dupe::Dupe;
 
+    use crate::command::ExecutorReport;
     use crate::command::InternalRunnerConfig;
+    use crate::command::PASS_WITH_WARNINGS_EXIT_CODE;
     use crate::command::TestLabelFiltering;
+    use crate::command::TestStatuses;
+    use crate::command::agent_passed_with_skips;
     use crate::command::ai_agent_tpx_args;
     use crate::command::executor_termination_error;
     use crate::command::generate_config_entry_args;
+    use crate::command::undelivered_error;
     use crate::executor_launcher::ExecutorOutput;
+    use crate::session::TestSession;
+    use crate::session::TestSessionOptions;
 
     fn executor_output(
         exit_code: Option<i32>,
@@ -2200,6 +2276,82 @@ mod tests {
             core_dumped,
             stdout: String::new(),
             stderr: String::new(),
+        }
+    }
+
+    fn statuses(passed: u64, skipped: u64, failed: u64) -> TestStatuses {
+        let mut statuses = TestStatuses::default();
+        for _ in 0..passed {
+            statuses.passed.add("passes");
+        }
+        for _ in 0..skipped {
+            statuses.skipped.add("skips");
+        }
+        for _ in 0..failed {
+            statuses.failed.add("fails");
+        }
+        statuses
+    }
+
+    fn agent_context() -> Vec<AgentContextEntry> {
+        vec![AgentContextEntry {
+            key: AgentContextEntry::KEY_ID.to_owned(),
+            value: "claude_code".to_owned(),
+        }]
+    }
+
+    #[test]
+    fn agent_run_that_passed_with_skips_is_a_success() {
+        assert!(agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 0),
+            &agent_context()
+        ));
+    }
+
+    #[test]
+    fn pass_with_skips_keeps_its_exit_code_without_an_agent() {
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 0),
+            &[]
+        ));
+        let direct_call_only = vec![AgentContextEntry {
+            key: AgentContextEntry::KEY_DIRECT_CALL.to_owned(),
+            value: "true".to_owned(),
+        }];
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 0),
+            &direct_call_only
+        ));
+    }
+
+    #[test]
+    fn pass_with_skips_keeps_its_exit_code_when_nothing_passed() {
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(0, 2, 0),
+            &agent_context()
+        ));
+    }
+
+    #[test]
+    fn pass_with_skips_keeps_its_exit_code_with_a_failure() {
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 1),
+            &agent_context()
+        ));
+    }
+
+    #[test]
+    fn other_exit_codes_are_not_a_pass_with_skips() {
+        for exit_code in [0, 1, 2, 32] {
+            assert!(
+                !agent_passed_with_skips(exit_code, &statuses(1, 1, 0), &agent_context()),
+                "exit code {exit_code}"
+            );
         }
     }
 
@@ -2235,6 +2387,91 @@ mod tests {
     #[test]
     fn clean_exit_is_not_an_error() {
         assert!(executor_termination_error(&executor_output(Some(0), None, false)).is_none());
+    }
+
+    fn report(executor_exit_code: Option<i32>, undelivered: bool) -> ExecutorReport {
+        ExecutorReport {
+            executor_exit_code,
+            undelivered: undelivered
+                .then(|| buck2_error!(ErrorTag::Tonic, "Test executor ended the run early")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn executor_exit_code_stands_when_every_request_was_delivered() {
+        for exit_code in [0, 2, 32, 64] {
+            assert_eq!(report(Some(exit_code), false).exit_code(), Some(exit_code));
+        }
+    }
+
+    #[test]
+    fn pass_with_an_undelivered_request_is_a_run_with_cancelled_tests() {
+        // 64 is tpx's exit code for a pass with skipped tests.
+        for passed in [0, 64] {
+            assert_eq!(
+                report(Some(passed), true).exit_code(),
+                Some(2),
+                "A pass does not cover the tests the executor never saw"
+            );
+        }
+    }
+
+    #[test]
+    fn failing_executor_exit_code_stands_with_an_undelivered_request() {
+        for failed in [1, 2, 32, 42] {
+            assert_eq!(report(Some(failed), true).exit_code(), Some(failed));
+        }
+    }
+
+    #[test]
+    fn no_executor_exit_code_is_no_verdict() {
+        assert_eq!(report(None, true).exit_code(), None);
+    }
+
+    fn request_error() -> buck2_error::Error {
+        buck2_error!(ErrorTag::Tonic, "Cannot reconnect after connection loss")
+    }
+
+    #[test]
+    fn undelivered_error_is_categorized_as_the_first_execution_error() {
+        for tag in [ErrorTag::ReUnavailable, ErrorTag::ReResourceExhausted] {
+            let cause = buck2_error!(tag, "Not run");
+            let session = TestSession::new(TestSessionOptions::default());
+            session.record_execution_error(cause.dupe());
+
+            let error =
+                buck2_data::ErrorReport::from(&undelivered_error(request_error(), &session));
+            let cause = buck2_data::ErrorReport::from(&cause);
+            assert!(
+                error
+                    .message
+                    .starts_with("Test executor ended the run early\n\nCaused by:\n    Not run"),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.category(), cause.category());
+            assert_eq!(error.category_key, cause.category_key);
+        }
+    }
+
+    #[test]
+    fn undelivered_error_without_an_execution_error_is_the_request_error() {
+        let session = TestSession::new(TestSessionOptions::default());
+        let error = buck2_data::ErrorReport::from(&undelivered_error(request_error(), &session));
+        assert!(
+            error.message.starts_with(
+                "Test executor ended the run early\n\nCaused by:\n    \
+                 Cannot reconnect after connection loss"
+            ),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.category(),
+            Tier::Tier0,
+            "The run does not count as a user error"
+        );
     }
 
     #[test]

@@ -138,7 +138,7 @@ pub struct SystemWarningConfig {
     pub memory_pressure_threshold_percent: Option<u64>,
     /// A threshold that is used to determine remaining disk space buck2 uses to display disk space warnings.
     /// If None, we don't warn the user.
-    /// The corresponding buckconfig is `buck2_system_warning.remaining_disk_space_threshold`.
+    /// The corresponding buckconfig is `buck2_system_warning.remaining_disk_space_threshold_gb`.
     pub remaining_disk_space_threshold_gb: Option<u64>,
     /// Minimum number of bytes downloaded to measure average download speed.
     /// If None, we don't warn the user.
@@ -153,8 +153,6 @@ pub struct SystemWarningConfig {
     pub optin_vpn_check_targets_regex: Option<String>,
     /// Whether to enable the stable revision check.
     pub enable_stable_revision_check: Option<bool>,
-    /// Run the health checks in a separate process.
-    pub enable_health_check_process_isolation: Option<bool>,
 }
 
 impl SystemWarningConfig {
@@ -183,10 +181,6 @@ impl SystemWarningConfig {
             section: "buck2_health_check",
             property: "enable_stable_revision_check",
         })?;
-        let enable_health_check_process_isolation = config.parse(BuckconfigKeyRef {
-            section: "buck2_health_check",
-            property: "enable_health_check_process_isolation",
-        })?;
         Ok(Self {
             memory_pressure_threshold_percent,
             remaining_disk_space_threshold_gb,
@@ -194,7 +188,6 @@ impl SystemWarningConfig {
             avg_re_download_bytes_per_sec_threshold,
             optin_vpn_check_targets_regex,
             enable_stable_revision_check,
-            enable_health_check_process_isolation,
         })
     }
 
@@ -520,10 +513,6 @@ pub struct DaemonStartupOptions {
     pub source_digest_algorithm: Option<String>,
     pub paranoid: bool,
     pub materializations: Option<String>,
-    /// `buck2.materializer_v2_version`: an unshared daemon runs the disk-state materializer when
-    /// its `ROLLOUT_VERSION` is at least this, and the deferred one when this is unset. A shared
-    /// daemon runs the disk-state materializer whatever this says.
-    pub materializer_v2_version: Option<u32>,
     /// Identifies how tenants of this daemon configure their RE clients, so that a daemon serves
     /// only tenants that configure them the same way. A digest rather than the configuration:
     /// the startup config is passed on the daemon's command line and shown by `buck2 status`,
@@ -625,10 +614,6 @@ impl DaemonStartupConfig {
             source_digest_algorithm: settings.digest.source_algorithm(&mut buckconfig)?,
             paranoid,
             materializations: settings.materializer.materializations(&mut buckconfig)?,
-            materializer_v2_version: config.parse(BuckconfigKeyRef {
-                section: "buck2",
-                property: "materializer_v2_version",
-            })?,
             re_client_config_digest: re_client_config_digest(config),
             http: HttpConfig::from_settings(&settings.http, config)?,
             resource_control: ResourceControlConfig::from_settings(
@@ -636,16 +621,7 @@ impl DaemonStartupConfig {
                 config,
             )?,
             log_download_method,
-            macos_qos_class: {
-                if buck2_env!("BUCK2_DISABLE_MACOS_QOS", bool)? {
-                    return Err(buck2_error::buck2_error!(
-                        buck2_error::ErrorTag::Input,
-                        "`BUCK2_DISABLE_MACOS_QOS` is not supported, set \
-                         `daemon.macos_qos_class = \"skip_lowering\"` in `.bucksettings.toml` instead"
-                    ));
-                }
-                settings.daemon.macos_qos_class(&mut buckconfig)?
-            },
+            macos_qos_class: settings.daemon.macos_qos_class(&mut buckconfig)?,
             daemon_idle_timeout_s: settings.daemon.idle_timeout_s(&mut buckconfig)?,
             hydration: HydrationConfig::from_settings(settings),
         };
@@ -689,7 +665,6 @@ impl DaemonStartupConfig {
             source_digest_algorithm: None,
             paranoid: false,
             materializations: None,
-            materializer_v2_version: None,
             re_client_config_digest: re_client_config_digest(&LegacyBuckConfig::empty()),
             http: HttpConfig::default(),
             resource_control: ResourceControlConfig::testing_default(),
@@ -722,7 +697,7 @@ mod tests {
     #[test]
     fn test_startup_config_serialization() -> buck2_error::Result<()> {
         let settings = resolve_setting_flags(vec![table(
-            "[agent_materialization]\nenabled = true\n[analysis]\nrecord_requested_anon_targets = false",
+            "[agent_materialization]\nenabled = true\n[hydration]\npage_out_on_idle = false",
         )])?;
         let mut config =
             DaemonStartupConfig::new(&LegacyBuckConfig::empty(), &settings.daemon, false)?;
@@ -732,7 +707,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&serialized)?;
         assert_eq!(json["daemon_buster"], "test");
         assert_eq!(
-            json["buck_settings"]["analysis"]["record_requested_anon_targets"],
+            json["buck_settings"]["hydration"]["page_out_on_idle"],
             false
         );
         assert!(json["buck_settings"].get("agent_materialization").is_none());
@@ -794,6 +769,11 @@ mod tests {
             control,
             options("[buck2_re_client]\nengine_tier = a\noverride_use_case = buck2-user")?,
             "a use case override applies to a command, not to the daemon's RE clients"
+        );
+        assert_eq!(
+            control,
+            options("[buck2_re_client]\nengine_tier = a\noverride_budget_entity = 1")?,
+            "a budget entity override applies to a command, not to the daemon's RE clients"
         );
 
         let serialized = startup_config("[buck2_re_client]\nhttp_headers = authorization:hunter2")?

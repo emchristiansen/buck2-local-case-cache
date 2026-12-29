@@ -34,15 +34,19 @@ use buck2_util::threads::thread_spawn;
 
 use crate::emergency::emergency_exit;
 use crate::events::record_proxy_event;
-use crate::launch::PROXY_STARTUP_TIMEOUT;
 use crate::launch::ProxyChild;
 use crate::registry::ProxyExit;
 use crate::registry::ProxyKey;
 use crate::registry::forget_retire;
 use crate::registry::take_recovery_budget;
-use crate::slot::legacy_lock;
+use crate::slot::SLOT_LOCK_WAIT;
+use crate::slot::lock_legacy_slot;
 use crate::slot::slot_files;
 use crate::slot::slot_matches;
+
+/// How long the proxy may take to identify itself over the liveness link, which it does as soon
+/// as it starts, before it waits for anything.
+const PROXY_IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What the supervisor of one proxy holds besides its liveness link.
 pub(crate) struct Watched {
@@ -113,10 +117,9 @@ fn follow_liveness(
     pid: i64,
     graceful: &mut bool,
 ) -> buck2_error::Result<()> {
-    // The proxy identifies itself as soon as it starts, within the launcher's startup budget.
     reader
         .get_mut()
-        .set_read_timeout(Some(PROXY_STARTUP_TIMEOUT))?;
+        .set_read_timeout(Some(PROXY_IDENTIFICATION_TIMEOUT))?;
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let reference: UnidaemonTenantReference = serde_json::from_str(&line)?;
@@ -155,8 +158,10 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
         "proxy-loss-eviction-start",
         "generation-retired",
     );
+    // A client holding the slot's lock is replacing the tenant, which rules recovery out. A
+    // launcher holds it only for a moment, which is waited out.
     let recovery_candidate =
-        requested_recovery && !eviction.final_tenant && legacy_lock(&watched.directory).is_ok();
+        requested_recovery && lock_legacy_slot(&watched.directory, SLOT_LOCK_WAIT).is_ok();
     if requested_recovery && !recovery_candidate {
         record_proxy_event(
             &watched.spec,
@@ -165,7 +170,7 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
             "no-recovery",
         );
     }
-    futures::executor::block_on(eviction.completed);
+    let daemon_exits = futures::executor::block_on(eviction.completed);
     record_proxy_event(
         &watched.spec,
         watched.pid,
@@ -180,16 +185,25 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
         let _ignored = child.0.kill();
         let _ignored = child.0.wait();
     }
+    if daemon_exits && recovery_candidate {
+        record_proxy_event(
+            &watched.spec,
+            watched.pid,
+            "proxy-recovery-skipped",
+            "daemon-exiting",
+        );
+    }
     // The registry keeps this proxy's entry, marked lost, so that a registration of the
     // retired generation arriving late fails instead of launching a proxy for it.
-    if !(recovery_candidate && eviction.recovery_allowed.load(Ordering::Acquire)) {
+    if daemon_exits || !(recovery_candidate && eviction.recovery_allowed.load(Ordering::Acquire)) {
         clear_slot_if_owned(watched);
         return;
     }
     {
-        // Hold the lock only for the check that the slot still names this proxy, not
-        // across the replacement's launch.
-        let Ok(_lifecycle) = legacy_lock(&watched.directory) else {
+        // The lock covers only the check that the slot still names this proxy, not the
+        // replacement's launch. A launcher writing a spec holds it for a moment, which is
+        // waited out; a client holding it longer rules the recovery out.
+        let Ok(_lifecycle) = lock_legacy_slot(&watched.directory, SLOT_LOCK_WAIT) else {
             return;
         };
         if !slot_matches(&watched.spec, &watched.directory, watched.pid) {
@@ -213,7 +227,9 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
 /// Leaves the slot as a stopped daemon leaves it, empty rather than naming a dead process, when
 /// nothing replaces the lost proxy and the slot still names it.
 fn clear_slot_if_owned(watched: &Watched) {
-    if let Ok(_lifecycle) = legacy_lock(&watched.directory)
+    // A launcher writing a replacement's spec holds the lock for a moment. Waited out, so the lost
+    // proxy's record does not stay beside the replacement's spec.
+    if let Ok(_lifecycle) = lock_legacy_slot(&watched.directory, SLOT_LOCK_WAIT)
         && slot_matches(&watched.spec, &watched.directory, watched.pid)
     {
         remove_slot_files(watched);

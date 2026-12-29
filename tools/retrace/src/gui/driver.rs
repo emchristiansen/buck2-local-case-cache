@@ -55,7 +55,6 @@ use crate::drive::Request;
 use crate::drive::Target;
 use crate::drive::shortened;
 use crate::picture::Picture;
-use crate::types::F_NOT_RECIPE;
 
 /// What a context keeps its driver under.
 const KEY: &str = "the driver of this window";
@@ -3043,16 +3042,23 @@ impl Driven for Ready {
     }
 
     fn select(&mut self, action: &str) -> Result<String, String> {
-        if self.command_view.actions.is_none() {
-            return Err("this command ran no actions: there is none to select".to_owned());
+        if !self.command_view.has_timeline() {
+            return Err(
+                "this command ran no actions and no tests: there is none to select".to_owned(),
+            );
         }
+        let (one, many) = selectable(
+            self.command_view.tests.is_some(),
+            self.command_view.steps.is_some(),
+        );
         // the trace is shared: its names are still read once the window has moved
         let tr = self.tr.clone();
         let name = |index: usize| tr.names[tr.acts[index].name as usize].as_str();
         let listed: Vec<usize> = (0..tr.acts.len())
             .filter(|index| {
                 let action = &tr.acts[*index];
-                action.flags & F_NOT_RECIPE == 0 && tr.action_in_run(action, self.run_id.as_deref())
+                // a test, or a step of the command, is selected by its name as an action is
+                !action.is_bookkeeping() && tr.action_in_run(action, self.run_id.as_deref())
             })
             .collect();
         let named: Vec<usize> = listed
@@ -3074,14 +3080,14 @@ impl Driven for Ready {
         if names.len() > 1 {
             let some: Vec<&str> = names.iter().copied().take(5).collect();
             return Err(format!(
-                "{} actions have {quoted} in their names, among them {}: give more of the name",
+                "{} {many} have {quoted} in their names, among them {}: give more of the name",
                 fit.len(),
                 some.join(", ")
             ));
         }
         // of several with one name, the longest
         let Some(chosen) = fit.iter().copied().max_by_key(|index| tr.acts[*index].dur) else {
-            return Err(format!("no action has {quoted} in its name"));
+            return Err(format!("no {one} has {quoted} in its name"));
         };
         self.navigate(chosen, self.canvas_w, self.canvas_h);
         self.clamp_view(self.canvas_w, self.canvas_h);
@@ -3094,7 +3100,7 @@ impl Driven for Ready {
         );
         if fit.len() > 1 {
             said.push_str(&format!(
-                ": the longest of the {} actions of that name",
+                ": the longest of the {} {many} of that name",
                 fit.len()
             ));
         }
@@ -3102,8 +3108,8 @@ impl Driven for Ready {
     }
 
     fn show(&mut self, from: f64, to: f64) -> Result<String, String> {
-        if self.command_view.actions.is_none() {
-            return Err("this command ran no actions: it has no timeline".to_owned());
+        if !self.command_view.has_timeline() {
+            return Err("this command ran no actions and no tests: it has no timeline".to_owned());
         }
         if !(from.is_finite() && to.is_finite() && from >= 0.0 && from < to) {
             return Err(format!(
@@ -3119,7 +3125,9 @@ impl Driven for Ready {
     }
 
     fn selection(&self) -> Option<egui::Rect> {
-        self.command_view.actions.as_ref()?;
+        if !self.command_view.has_timeline() {
+            return None;
+        }
         let action = self.tr.acts[self.selected?];
         let plot = egui::Rect::from_min_size(
             egui::pos2(self.canvas_x0, self.canvas_y0),
@@ -3222,6 +3230,17 @@ impl Driven for App {
     }
 }
 
+/// What there is to select on the timeline of a command, for the answers of `select`: one
+/// of them, and many. A command may have run tests, and may have steps of its own there.
+fn selectable(tests: bool, steps: bool) -> (&'static str, &'static str) {
+    match (tests, steps) {
+        (false, false) => ("action", "actions"),
+        (true, false) => ("action or test", "actions and tests"),
+        (false, true) => ("action or step", "actions and steps"),
+        (true, true) => ("action, test or step", "actions, tests and steps"),
+    }
+}
+
 #[cfg(test)]
 impl Driver {
     /// A driver whose window is in a program's hands until [`Self::let_go`], for a test of what
@@ -3241,6 +3260,27 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_names_what_the_timeline_of_the_command_has() {
+        let manual = include_str!("../../docs/driving.md");
+        for (tests, steps, one, many) in [
+            (false, false, "action", "actions"),
+            (true, false, "action or test", "actions and tests"),
+            (false, true, "action or step", "actions and steps"),
+            (
+                true,
+                true,
+                "action, test or step",
+                "actions, tests and steps",
+            ),
+        ] {
+            assert_eq!(selectable(tests, steps), (one, many));
+            for says in [one, many] {
+                assert!(manual.contains(says), "docs/driving.md: {says}");
+            }
+        }
+    }
     use crate::gui::scanned;
 
     /// The window's title is what the window was told to put in its title bar. The window
@@ -4994,6 +5034,7 @@ mod tests {
         "store::trim(",
         "store::keep_under",
         "ingest::run",
+        "loading::read",
         "rerun::runner",
         "runner.start",
         "remote::source",
@@ -5032,8 +5073,9 @@ mod tests {
         // The trim after an open is not refused: every open into the cache brings the cache
         // back under the limit that the person set.
         ("gui.rs", "store::keep_under", 1),
-        // the fetch of a log: not for a load a program began
-        ("gui.rs", "ingest::run", 1),
+        // the fetch of a log, where a build is read by way of its log: not for a load a
+        // program began
+        ("gui.rs", "loading::read", 1),
         // the window's title, and its popups' place among the windows
         ("gui.rs", "send_viewport_cmd", 2),
         ("gui/widgets.rs", "send_viewport_cmd", 1),
@@ -5059,19 +5101,12 @@ mod tests {
         // Outside::ChooseFile
         ("gui/execution_ui.rs", "rfd::", 1),
         ("gui/open.rs", "rfd::", 1),
-        // The start of a file that a file dialog picked is read, to say what kind of file it
-        // is. Nothing is written, and no dialog is shown in a program's hands.
-        ("gui/open.rs", "File::", 1),
-        ("gui/open.rs", "std::fs", 1),
         // The one file that the window writes: what an action ran, saved where a file dialog
         // says. No dialog is shown in a program's hands, so nothing is written.
         ("gui/execution_ui.rs", "std::io::Write", 1),
         ("gui/execution_ui.rs", ".write_all(", 1),
         ("gui/execution_ui.rs", "write_new_file", 1),
         ("gui/execution_ui.rs", ".copy_to(", 1),
-        // what a file is, to tell whether it has changed since it was read: nothing is
-        // written
-        ("gui/load_pipeline.rs", "std::fs", 1),
         // The socket that a program reaches the window through: its kind, the two ways to
         // start listening on it, and the caller that the thread which listens waits with. It
         // is this user's alone, and "Stop it" closes it.

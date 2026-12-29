@@ -398,8 +398,7 @@ async fn prepare_persisted_dep_file_input_after_clean(
     assert_eq!(read_text(output)?, "output");
 
     buck.kill().await?;
-    // Reload both actions from the persisted cache without final-output materialization. The
-    // producer is accepted by `declare_match` and must be protected from stale cleanup.
+    // Reload both actions from the persisted cache without final-output materialization.
     buck.build(&[&args[..], &["--materializations=none"]].concat())
         .await?;
     let kinds = execution_kinds(buck).await?;
@@ -412,7 +411,7 @@ async fn prepare_persisted_dep_file_input_after_clean(
         "{kinds:?}"
     );
 
-    let entries = buck.audit(&["deferred-materializer", "list"]).await?.stdout;
+    let entries = buck.audit(&["materializer", "list"]).await?.stdout;
     fn path_of(entry: &str) -> &str {
         entry.split_once('\t').map_or(entry, |(path, _)| path)
     }
@@ -432,12 +431,8 @@ async fn prepare_persisted_dep_file_input_after_clean(
     );
     assert!(producer_output.exists(), "{}", producer_output.display());
 
-    let clean = buck.clean(&["--stale=0s"]).await?;
-    // The deferred core copies the consumer's input from this path, so the hit must have kept it
-    // from the cleanup. The disk-state core serves the input out of its store, and the path may go.
-    if !buck.disk_state_materializer() {
-        assert!(producer_output.exists(), "{}", clean.stderr);
-    }
+    // The consumer's input is served out of the store, so the producer's path may go.
+    buck.clean(&["--stale=0s"]).await?;
     // Invalidate only the consumer. Its retained args file still names the producer output.
     touch(buck, "app/other.h")?;
 
@@ -707,6 +702,7 @@ async fn test_dep_file_hit_identical_action(buck: &Buck) -> anyhow::Result<()> {
     // The persisted dep-file cache is gated on a daemon-startup buckconfig (read once when the daemon
     // boots, like the materializer/incremental state dbs), so it must be set here rather than via `-c`.
     extra_buck_config = [("buck2", "sqlite_dep_file_state", "true")],
+    write_invocation_record = true,
     // The reloaded entry is served out of the outputs the previous daemon left on disk.
     strict_leases = false,
 )]
@@ -719,11 +715,15 @@ async fn test_dep_file_hit_persisted_across_restart(buck: &Buck) -> anyhow::Resu
         "test.dummy_config=dummy1",
     ];
     // First build populates both buck-out and the persisted dep-file cache.
-    buck.build(&args).await?;
+    let first = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(first["dep_file_db_probes"], 0, "{first:#?}");
+    assert_eq!(first["dep_file_db_writes_queued"], 1, "{first:#?}");
     // Killing the daemon drops the in-memory dep-file cache; the sqlite db and outputs persist.
     buck.kill().await?;
     // The rebuild reloads the entry from disk and serves the identical action from the local cache.
-    buck.build(&args).await?;
+    let second = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(second["dep_file_db_probes"], 1, "{second:#?}");
+    assert_eq!(second["dep_file_db_hits"], 1, "{second:#?}");
     let kinds = execution_kinds(buck).await?;
     assert!(
         kinds.contains(&ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE),

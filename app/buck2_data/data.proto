@@ -92,6 +92,8 @@ message SpanStartEvent {
     ComputeDetailedAggregatedMetricsStart compute_detailed_aggregated_metrics =
         89;
     ReSubmitStart re_submit = 91;
+    ComputeActionGraphSketchStart compute_action_graph_sketch = 92;
+    ComputeArtifactPathSketchStart compute_artifact_path_sketch = 93;
     // Used in Buck unit tests.
     FakeStart fake = 999;
   }
@@ -146,6 +148,8 @@ message SpanEndEvent {
     ComputeDetailedAggregatedMetricsEnd compute_detailed_aggregated_metrics =
         89;
     ReSubmitEnd re_submit = 91;
+    ComputeActionGraphSketchEnd compute_action_graph_sketch = 92;
+    ComputeArtifactPathSketchEnd compute_artifact_path_sketch = 93;
     // Used in Buck unit tests.
     FakeEnd fake = 999;
   }
@@ -242,14 +246,15 @@ message PageOutSummary {
   /// page-out. Absent if pagable storage is not configured.
   optional uint64 starlark_serialization_state_bytes_after = 13;
   /// Daemon-lifetime running totals as of this page-out finishing. Includes
-  /// nested PagableArc sub-values; `out - in` approximates the bytes currently
-  /// offloaded daemon-wide.
+  /// nested PagableArc sub-values and repeated reads of the same key. I/O
+  /// totals, not unique-key counts or a live memory measurement.
   optional uint64 daemon_data_keys_out = 14;
   optional uint64 daemon_data_key_bytes_out = 15;
   optional uint64 daemon_data_keys_in = 16;
   optional uint64 daemon_data_key_bytes_in = 17;
   /// The same four attributed to this page-out alone. The `..._in` pair is
-  /// normally zero — a page-out only writes — unless a page-in overlapped it.
+  /// nonzero when serialization reads deferred rows or another read overlaps
+  /// it.
   optional uint64 data_keys_out = 18;
   optional uint64 data_key_bytes_out = 19;
   optional uint64 data_keys_in = 20;
@@ -258,13 +263,10 @@ message PageOutSummary {
   /// not go on to page out, because it was cancelled or failed first. The
   /// next page-out of such a value writes its rows again.
   optional uint64 data_keys_discarded = 43;
-  /// Cumulative memory paging has moved since daemon start, measured from the
-  /// allocator where values are actually dropped and rebuilt rather than
-  /// inferred from serialized sizes. An arc still shared with a resident value
-  /// is never freed and so contributes nothing, which the byte counts above
-  /// cannot express. `offloaded - restored` is an upper bound on what paging is
-  /// currently saving: it does not subtract values that were paged out and
-  /// later invalidated, whose memory would have been reclaimed regardless.
+  /// Cumulative allocator movement within DICE eviction/deserialization
+  /// windows. Deferred row reloads, cache purges and invalidation can move
+  /// memory outside these windows, so the difference is not a live
+  /// memory-savings gauge.
   optional int64 daemon_memory_offloaded_bytes = 22;
   optional int64 daemon_memory_restored_bytes = 23;
   /// The same pair attributed to this page-out alone. `restored` is normally
@@ -901,15 +903,14 @@ message PagingSummary {
   optional uint64 paging_data_key_bytes_out = 8;
   optional uint64 paging_data_keys_in = 9;
   optional uint64 paging_data_key_bytes_in = 10;
-  // The same four as daemon-lifetime running totals, whose `out - in` gives the
-  // bytes currently offloaded daemon-wide.
+  // The same four as daemon-lifetime I/O totals, including repeated reads.
+  // Their difference does not measure currently offloaded memory.
   optional uint64 paging_daemon_data_keys_out = 11;
   optional uint64 paging_daemon_data_key_bytes_out = 12;
   optional uint64 paging_daemon_data_keys_in = 13;
   optional uint64 paging_daemon_data_key_bytes_in = 14;
-  // Cumulative memory paging has moved since daemon start, measured from the
-  // allocator where values are dropped and rebuilt. `offloaded - restored` is
-  // an upper bound on what paging is currently saving.
+  // Cumulative allocator movement within DICE eviction/deserialization windows;
+  // excludes deferred reads and cache purges outside those windows.
   optional int64 paging_memory_offloaded_bytes = 15;
   optional int64 paging_memory_restored_bytes = 16;
   // Entries in the deserialized-arc cache at command end.
@@ -940,17 +941,16 @@ message PagingSummary {
 // value pays for the heap's whole blob and slot table: `heap_*` is what
 // page-in must load, `claimed_*` what it actually uses.
 message StarlarkPartialDeserStats {
-  // Heaps whose blob was fetched and retained, dependency-only heaps included.
+  // Heaps whose row was first read, dependency-only heaps included. Not
+  // reloads.
   uint64 heaps_loaded = 1;
-  // Serialized bytes those blobs held so any value in them could still be
-  // claimed later. Cumulative, like every field here: nothing is subtracted
-  // when a heap is dropped.
+  // Initial serialized row bytes per heap. Cumulative, not currently retained:
+  // nothing is subtracted when decoded rows are purged or a heap is dropped.
   uint64 heap_retained_blob_bytes = 2;
   // Of heaps_loaded, those whose slot table was parsed; the remainder were
   // loaded but never used.
   uint64 heaps_with_metadata = 3;
-  // The heap_retained_blob_bytes belonging to those heaps; the remainder is
-  // held by heaps nothing ever read.
+  // The heap_retained_blob_bytes belonging to those heaps.
   uint64 used_heap_retained_blob_bytes = 9;
   // Serialized value-region bytes of the heaps in heaps_with_metadata.
   uint64 heap_value_serialized_bytes = 4;
@@ -1849,6 +1849,16 @@ message Snapshot {
   // `daemon_uptime_s` for the tenant a daemon started with; a tenant that
   // joined a shared daemon later, or was recreated after eviction, is younger.
   optional uint64 tenant_uptime_s = 3003;
+
+  // Committed physical bytes on disk for this checkout's top-level buck-out
+  // root (across its isolation dirs and checkout-local shared daemon state),
+  // accounting for compression and deduplicating intra-volume reflinks. Absent
+  // when buck-out is not an isolated subvolume/volume or on probe failure.
+  optional uint64 buck_out_root_physical_bytes = 3004;
+  // Pending uncommitted bytes reserved in memory for this checkout's top-level
+  // buck-out root (e.g. btrfs `rsv_data`, uncompressed) before transaction
+  // commit.
+  optional uint64 buck_out_root_uncommitted_bytes = 3005;
 }
 
 message StandaloneTtlRefreshStats {
@@ -2306,6 +2316,15 @@ message CleanStaleStats {
   // failure.
   optional uint64 used_disk_space_bytes_start = 70;
   optional uint64 used_disk_space_bytes_end = 71;
+  // Committed physical bytes on disk for the top-level buck-out root (across
+  // all isolation dirs and shared daemon state) at start and end of cleaning;
+  // absent when unavailable.
+  optional uint64 buck_out_root_physical_bytes_start = 72;
+  optional uint64 buck_out_root_physical_bytes_end = 73;
+  // Pending uncommitted bytes reserved in memory for the top-level buck-out
+  // root (e.g. btrfs `rsv_data`, uncompressed) at start and end of cleaning.
+  optional uint64 buck_out_root_uncommitted_bytes_start = 74;
+  optional uint64 buck_out_root_uncommitted_bytes_end = 75;
 }
 
 enum CleanStaleResultKind {
@@ -2496,7 +2515,8 @@ enum ActionExecutionKind {
   ACTION_EXECUTION_KIND_REMOTE_DEP_FILE_CACHE = 9;
   // This action was served via a local action cache
   ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE = 10;
-  // This action was executed remotely via a persistent worker.
+  // Not produced. Older logs use it for actions executed remotely via a
+  // persistent worker.
   ACTION_EXECUTION_KIND_REMOTE_WORKER = 11;
   // This action was submitted for remote execution, but the service served
   // its own action cache instead of running it.
@@ -2675,6 +2695,11 @@ message CommandTimedOut {
   string message = 2;
 }
 
+message ReErrorInfo {
+  string domain = 1;
+  string reason = 2;
+}
+
 // Serialization of CommandExecutionReport
 message CommandExecution {
   CommandExecutionDetails details = 1;
@@ -2699,6 +2724,7 @@ message CommandExecution {
     // buck2's classification of `error`, so consumers can act on what buck2
     // already knows about the failure instead of parsing `error`.
     repeated buck.data.error.ErrorTag tags = 3;
+    ReErrorInfo re_error_info = 4;
   }
 
   // (Hybrid execution only) This executor released its claim in order to allow
@@ -3193,7 +3219,7 @@ message ReExecute {
   RePlatform platform = 2;
   optional string action_key = 3;
   string use_case = 4;
-  bool persistent_worker = 5;
+  reserved 5; // persistent_worker
   // Whether the action was submitted with a sketch of its input files, which
   // the service uses to run it on a host that already has most of them.
   bool has_affinity_sketch = 6;
@@ -3359,8 +3385,8 @@ message CacheHitTimings {
   optional uint64 tree_fetch_us = 2;
   // Building the output metadata from the result, and claiming the action.
   optional uint64 local_bookkeeping_us = 3;
-  // Declaring the outputs to the materializer. Unset in paranoid mode, which
-  // downloads and declares in one step.
+  // Declaring the outputs to the deferred materializer. Unset by daemons
+  // without one.
   optional uint64 declare_us = 4;
   // Number of output trees in the result.
   uint64 tree_count = 5;
@@ -3698,7 +3724,7 @@ message RemoteCommandDetails {
   optional string session_id = 1;
   string use_case = 2;
   RePlatform platform = 3;
-  bool persistent_worker = 4;
+  reserved 4; // persistent_worker
 }
 
 // Header in binary event log.
@@ -4000,6 +4026,9 @@ message InvocationRecord {
   optional uint64 event_log_manifold_ttl_s = 90;
   optional uint64 peak_used_disk_space_bytes = 92;
   optional uint64 total_disk_space_bytes = 93;
+  // Peak committed physical bytes on disk observed across snapshots for the
+  // top-level buck-out root (all isolation dirs and shared daemon state).
+  optional uint64 peak_buck_out_root_physical_bytes = 792;
   // Average RE download speed
   optional uint64 re_avg_download_speed = 94;
   // Average RE upload speed
@@ -4254,16 +4283,14 @@ message InvocationRecord {
   optional uint64 paging_data_key_bytes_out = 454;
   optional uint64 paging_data_keys_in = 455;
   optional uint64 paging_data_key_bytes_in = 456;
-  // The same four as daemon-lifetime running totals, whose `out - in`
-  // approximates the bytes currently offloaded. Compare across rows, never sum.
+  // The same four as daemon-lifetime I/O totals, including repeated reads.
+  // Compare across rows, never sum; their difference is not offloaded memory.
   optional uint64 paging_daemon_data_keys_out = 457;
   optional uint64 paging_daemon_data_key_bytes_out = 458;
   optional uint64 paging_daemon_data_keys_in = 459;
   optional uint64 paging_daemon_data_key_bytes_in = 460;
-  // Cumulative memory paging has moved since daemon start, measured from the
-  // allocator at the points values are actually dropped and rebuilt rather than
-  // inferred from serialized sizes. `offloaded - restored` is an upper bound on
-  // the memory paging is currently saving.
+  // Cumulative allocator movement within DICE eviction/deserialization windows;
+  // excludes deferred reads and cache purges outside those windows.
   optional int64 paging_memory_offloaded_bytes = 461;
   optional int64 paging_memory_restored_bytes = 462;
   // Entries in the deserialized-arc cache at command end.
@@ -4335,6 +4362,11 @@ message InvocationRecord {
   // content counts.
   optional uint64 peak_blob_store_entries = 783;
   optional uint64 peak_blob_store_logical_bytes = 784;
+  // The most bytes of events, as the event log encodes them, that waited at
+  // one time for the daemon to write them to the command's event log. The
+  // daemon holds what waits in memory, without a bound. Absent when the client
+  // writes the log.
+  optional uint64 event_log_peak_queued_bytes = 791;
 }
 
 enum InvocationOutcome {
@@ -4513,6 +4545,14 @@ message BxlEnsureArtifactsEnd {}
 message ComputeDetailedAggregatedMetricsStart {}
 
 message ComputeDetailedAggregatedMetricsEnd {}
+
+message ComputeActionGraphSketchStart {}
+
+message ComputeActionGraphSketchEnd {}
+
+message ComputeArtifactPathSketchStart {}
+
+message ComputeArtifactPathSketchEnd {}
 
 message DiceBlockConcurrentCommandStart {
   string current_active_trace_id = 1;
@@ -4800,7 +4840,7 @@ message SystemInfo {
   optional uint64 avg_re_download_bytes_per_sec_threshold = 6;
   optional string optin_vpn_check_targets_regex = 8;
   optional bool enable_stable_revision_check = 9;
-  optional bool enable_health_check_process_isolation = 10;
+  reserved 10;
   optional string daemon_cgroup_path = 11;
   optional string allprocs_cgroup_path = 12;
   optional string daemon_cgroup_slice_path = 13;

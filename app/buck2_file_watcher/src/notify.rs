@@ -29,6 +29,7 @@ use buck2_hash::BuckMutInsertionSet;
 use dice::DiceTransactionUpdater;
 use dupe::Dupe;
 use notify::EventKind;
+use notify::EventKindMask;
 use notify::RecommendedWatcher;
 use notify::Watcher;
 use notify::event::CreateKind;
@@ -44,6 +45,21 @@ use crate::ignores::FileWatcherIgnores;
 use crate::mergebase::Mergebase;
 use crate::stats::FileWatcherStats;
 
+/// The event kinds the watcher subscribes to: create, remove, every modification (data, metadata
+/// and rename) and close-after-write.
+///
+/// notify's default also subscribes to `ACCESS_OPEN` (inotify `IN_OPEN`), so every read of a
+/// checkout file queued a kernel event that buck2 then discarded. A build reading a large checkout
+/// filled the 16,384-event inotify queue within seconds; the overflow made the next sync a fresh
+/// instance, which clears DICE and blocks concurrent commands. `IN_OPEN`, `IN_ACCESS` and
+/// `IN_CLOSE_NOWRITE` are left out of the kernel mask here, and `ignore_event_kind` still drops
+/// any access event a backend delivers.
+fn watched_event_kinds() -> EventKindMask {
+    EventKindMask::CORE | EventKindMask::ACCESS_CLOSE
+}
+
+/// Events that cannot change anything buck2 reads. Access events are also kept out of the kernel
+/// mask (`watched_event_kinds`); this drops any that a backend still delivers.
 fn ignore_event_kind(event_kind: EventKind) -> bool {
     match event_kind {
         EventKind::Access(_) => true,
@@ -263,14 +279,17 @@ impl NotifyFileWatcher {
         let data = Arc::new(Mutex::new(Ok(NotifyFileData::new())));
         let data2 = data.dupe();
         let root2 = root.dupe();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let mut guard = data2.lock().unwrap();
-            if let Ok(state) = &mut *guard {
-                if let Err(e) = state.process(event, &root2, &ignores) {
-                    *guard = Err(e);
+        let mut watcher = RecommendedWatcher::new(
+            move |event| {
+                let mut guard = data2.lock().unwrap();
+                if let Ok(state) = &mut *guard {
+                    if let Err(e) = state.process(event, &root2, &ignores) {
+                        *guard = Err(e);
+                    }
                 }
-            }
-        })
+            },
+            notify::Config::default().with_event_kinds(watched_event_kinds()),
+        )
         .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::NotifyWatcher))?;
         watcher
             .watch(root.root().as_path(), notify::RecursiveMode::Recursive)
@@ -502,5 +521,131 @@ mod tests {
         assert!(ignore_event_kind(EventKind::Access(
             notify::event::AccessKind::Read
         )));
+    }
+
+    /// Every access event a backend may still deliver is dropped: opens, reads and closes,
+    /// whether or not the file was open for writing.
+    #[test]
+    fn access_events_are_ignored() {
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        for kind in [
+            AccessKind::Any,
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Write),
+            AccessKind::Other,
+        ] {
+            assert!(ignore_event_kind(EventKind::Access(kind)), "{kind:?}");
+        }
+    }
+
+    /// The kernel mask leaves out every read-only event and keeps every change.
+    #[test]
+    fn watched_event_kinds_leave_out_read_only_events() {
+        let kinds = watched_event_kinds();
+        assert!(!kinds.intersects(EventKindMask::ACCESS_OPEN));
+        assert!(!kinds.intersects(EventKindMask::ACCESS_CLOSE_NOWRITE));
+        assert!(kinds.contains(EventKindMask::CORE));
+        assert!(kinds.contains(EventKindMask::ACCESS_CLOSE));
+    }
+
+    /// How long a real-watcher test waits for the kernel to deliver its barrier event.
+    /// Delivery takes milliseconds; the limit only ends a test that would otherwise hang, and is
+    /// at least 60 s by our timeout rule.
+    #[cfg(target_os = "linux")]
+    const BARRIER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Runs `act` against a real watcher on a fresh project holding `existing` (written before
+    /// the watch starts), then creates the directory `barrier` and waits until the watcher has
+    /// seen it. inotify delivers one instance's events in order, so every event `act` caused has
+    /// been processed by then. Returns the stats of the following sync, which drops the barrier.
+    #[cfg(target_os = "linux")]
+    fn stats_after(
+        existing: &str,
+        act: impl FnOnce(&std::path::Path),
+    ) -> (buck2_data::FileWatcherStats, Option<FileChangeTracker>) {
+        let (root, ignores, _t) = fixture();
+        let existing = root.root().as_path().join(existing);
+        std::fs::write(&existing, b"before").unwrap();
+        let watcher = NotifyFileWatcher::new(&root, ignores).unwrap();
+
+        act(&existing);
+
+        let barrier = "barrier";
+        std::fs::create_dir(root.root().as_path().join(barrier)).unwrap();
+        let barrier_path =
+            IProjectRelativePath::intern_directly(ProjectRelativePath::new(barrier).unwrap());
+        let start = std::time::Instant::now();
+        loop {
+            {
+                let guard = watcher.data.lock().unwrap();
+                let state = guard.as_ref().unwrap();
+                if state
+                    .events
+                    .iter()
+                    .any(|(path, _)| *path == barrier_path)
+                {
+                    break;
+                }
+            }
+            assert!(
+                start.elapsed() < BARRIER_DEADLINE,
+                "the watcher never reported the barrier directory"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let state = mem::replace(&mut *watcher.data.lock().unwrap(), Ok(NotifyFileData::new()));
+        let mut state = state.unwrap();
+        state.events.retain(|(path, _)| *path != barrier_path);
+        state.sync()
+    }
+
+    /// Opening and reading a watched file without writing it reaches the watcher as nothing at
+    /// all: not a change, and not even an ignored event, since the kernel no longer queues it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_a_watched_file_produces_no_event() {
+        let (stats, changes) = stats_after("read_me", |path| {
+            use std::io::Read;
+            for _ in 0..3 {
+                let mut contents = Vec::new();
+                std::fs::File::open(path)
+                    .unwrap()
+                    .read_to_end(&mut contents)
+                    .unwrap();
+                assert_eq!(contents, b"before");
+            }
+        });
+        assert!(!stats.fresh_instance);
+        assert_eq!(stats.events_total, 0, "{stats:?}");
+        assert_eq!(stats.events_processed, 0, "{stats:?}");
+        assert!(stats.events.is_empty(), "{stats:?}");
+        assert!(
+            changes
+                .unwrap()
+                .testing_dir_trees_added_or_removed()
+                .is_empty()
+        );
+    }
+
+    /// Writing a watched file is still reported as a modification of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writing_a_watched_file_produces_a_change_event() {
+        let (stats, changes) = stats_after("write_me", |path| {
+            std::fs::write(path, b"after").unwrap();
+        });
+        assert!(!stats.fresh_instance);
+        assert!(changes.is_some());
+        assert!(
+            stats.events.iter().any(|event| event.path == "write_me"
+                && event.event == FileWatcherEventType::Modify as i32
+                && event.kind == FileWatcherKind::File as i32),
+            "{stats:?}"
+        );
     }
 }

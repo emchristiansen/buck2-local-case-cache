@@ -25,7 +25,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -34,6 +33,7 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use super::Gone;
 use super::Ready;
 use super::Worker;
 use super::driver;
@@ -42,10 +42,12 @@ use super::widgets;
 use crate::analyses;
 use crate::command_line;
 use crate::config;
+use crate::conversion;
 use crate::drive::Outside;
 use crate::drive::Refused;
 use crate::humanize;
 use crate::ingest;
+use crate::loading;
 use crate::remote;
 use crate::types::Outcome;
 
@@ -64,8 +66,7 @@ const NO_CHECKOUT: &str = "no Buck checkout here, so there are no recent invocat
 const A_FILE: &str = "Local log or trace file\u{2026}";
 
 /// What the file dialog opens, for a hover.
-const A_FILE_OPENS: &str = "an event log, or a retrace `-trace.json`; the `-graph.json` beside a \
-                            trace is picked up too";
+const A_FILE_OPENS: &str = "an event log, or a conversion that retrace keeps (`.retrace`)";
 
 /// Why what opens the file dialog is off, for a hover: there is one dialog at a time.
 const DIALOG_UP: &str = "a file dialog is already open";
@@ -80,11 +81,11 @@ const ONLY_HOUSEKEEPING: &str = "only buck2's own housekeeping so far \u{2014} s
 
 /// What the menu asked for.
 pub enum Request {
-    /// A trace JSON already on disk. Its graph sidecar is discovered
-    /// beside it, the same way a command-line path is.
+    /// A conversion file on disk (`<Command ID>.retrace`), with the trace and the graph of
+    /// its build in it. Any other file is refused by the load, which says what is opened.
     Trace(PathBuf),
-    /// A log, a build id, or the newest local log. Ingest resolves it
-    /// and writes the trace/graph pair before the parse.
+    /// A log, a build id, or the newest local log. The load converts it, or finds its
+    /// conversion.
     ///
     /// The second field is the checkout to search for local logs. The
     /// menu resolves it and hands it over, because a window's working
@@ -290,19 +291,16 @@ impl Asked {
     /// Asks `source` for `query` on a thread of its own. Once this is dropped, nobody waits for
     /// the answer, and the source is told so.
     fn start(source: remote::Source, query: remote::Query) -> Self {
-        let (tx, worker, unwanted) = Worker::channel();
         let asked = query.clone();
-        let started = std::thread::Builder::new()
-            .name("retrace-elsewhere".into())
-            .spawn(move || {
-                // the list may be gone by now, and then nobody is waiting for the answer
-                drop(tx.send(source(&asked, &unwanted)));
-            });
+        let started = Worker::spawn("retrace-elsewhere", move |tx, unwanted| {
+            // the list may be gone by now, and then nobody is waiting for the answer
+            drop(tx.send(source(&asked, unwanted)));
+        });
         Self {
             query,
             found: remote::Found::default(),
             failed: started.is_err().then(|| "no thread to ask on".to_owned()),
-            asking: started.ok().map(|_| worker),
+            asking: started.ok(),
         }
     }
 
@@ -311,21 +309,14 @@ impl Asked {
         let Some(asking) = &self.asking else {
             return;
         };
-        let answer = match asking.try_recv() {
-            Ok(answer) => answer,
-            Err(mpsc::TryRecvError::Empty) => {
-                // nothing else wakes the window when the answer comes
-                ctx.request_repaint_after(Duration::from_millis(100));
-                return;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(anyhow::anyhow!("the asking ended without an answer"))
-            }
+        let Some(answer) = asking.poll(ctx, Duration::from_millis(100)) else {
+            return;
         };
         self.asking = None;
         match answer {
-            Ok(found) => self.found = found,
-            Err(why) => self.failed = Some(format!("{why:#}")),
+            Ok(Ok(found)) => self.found = found,
+            Ok(Err(why)) => self.failed = Some(format!("{why:#}")),
+            Err(Gone) => self.failed = Some("the asking ended without an answer".to_owned()),
         }
     }
 }
@@ -718,11 +709,10 @@ impl RecentList {
                 search.poll(ctx);
             }
         }
-        let Some(reading) = &self.reading else {
-            return;
-        };
-        loop {
-            match reading.try_recv() {
+        while let Some(reading) = &self.reading
+            && let Some(read) = reading.poll(ctx, Duration::from_millis(100))
+        {
+            match read {
                 Ok((index, Read::Started(invoked))) => {
                     if let Some(slot) = self.invoked.get_mut(index) {
                         *slot = Some(invoked);
@@ -733,16 +723,10 @@ impl RecentList {
                         *slot = Some(outcome);
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    // nothing else wakes the window when the worker sends something
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                    return;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Gone) => {
                     self.reading = None;
                     // what this frame drew before now has not seen the last of what was read
                     ctx.request_repaint();
-                    return;
                 }
             }
         }
@@ -758,34 +742,30 @@ fn read_logs(logs: Vec<PathBuf>) -> Option<Worker<(usize, Read)>> {
     if logs.is_empty() {
         return None;
     }
-    let (tx, worker, cancel) = Worker::channel();
-    std::thread::Builder::new()
-        .name("retrace-recent".into())
-        .spawn(move || {
-            for (index, log) in logs.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(invoked) = ingest::invoked(log)
-                    && tx.send((index, Read::Started(invoked))).is_err()
-                {
-                    // the list was dropped while this was still reading
-                    return;
-                }
+    Worker::spawn("retrace-recent", move |tx, cancel| {
+        for (index, log) in logs.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
             }
-            for (index, log) in logs.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(outcome) = ingest::outcome(log, &cancel)
-                    && tx.send((index, Read::Ended(outcome))).is_err()
-                {
-                    return;
-                }
+            if let Ok(invoked) = ingest::invoked(log)
+                && tx.send((index, Read::Started(invoked))).is_err()
+            {
+                // the list was dropped while this was still reading
+                return;
             }
-        })
-        .ok()
-        .map(|_| worker)
+        }
+        for (index, log) in logs.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(outcome) = ingest::outcome(log, cancel)
+                && tx.send((index, Read::Ended(outcome))).is_err()
+            {
+                return;
+            }
+        }
+    })
+    .ok()
 }
 
 /// The columns of the recent-commands table, in the order they are drawn. A command line's
@@ -1537,7 +1517,7 @@ impl RecentRow {
 
 /// A Command ID cut down to its first group of digits, which is enough to tell the listed
 /// commands apart. The box searches the whole ID.
-fn short_id(id: &str) -> String {
+pub(super) fn short_id(id: &str) -> String {
     match id.split_once('-') {
         Some((first, _)) => format!("{first}\u{2026}"),
         None => id.to_owned(),
@@ -1630,56 +1610,36 @@ impl Clock {
 }
 
 /// The last part of the names of the files the dialog offers first: event logs as buck2 names
-/// them, and traces.
-const PICKED_EXTENSIONS: [&str; 6] = ["zst", "gz", "pb", "proto", "json-lines", "json"];
+/// them, and conversions as retrace keeps them.
+const PICKED_EXTENSIONS: [&str; 6] = ["zst", "gz", "pb", "proto", "json-lines", "retrace"];
 
-/// What a file picked in the dialog opens as: an event log when its name is one's, and
-/// otherwise a trace. A dependency graph opens the trace it is beside. `root` is the checkout
-/// to go by. A file that does not begin as a trace does is neither, and is given back:
-/// [`neither`] says so of it.
+/// What a file picked in the dialog opens as: an event log when its name is one's, and a
+/// conversion when its name is one's. `root` is the checkout to go by. Any other file is
+/// not opened, and is given back: [`not_opened`] says so of it.
 fn picked_request(path: PathBuf, root: &Path) -> Result<Request, PathBuf> {
     if let Some(ingest::Source::Path(_)) = ingest::classify_source(&path.to_string_lossy()) {
         // the path as it was picked: a name that is not UTF-8 is the file's name all the same
         return Ok(Request::Ingest(ingest::Source::Path(path), root.to_owned()));
     }
-    let trace = trace_beside(&path).unwrap_or(path);
-    match begins_as_a_trace(&trace) {
-        Some(false) => Err(trace),
-        // a file that cannot be read is left to the load, which says why
-        Some(true) | None => Ok(Request::Trace(trace)),
+    // a file that is named as a conversion and is none is left to the load, which says why
+    if conversion::is_named(&path) {
+        return Ok(Request::Trace(path));
     }
+    Err(path)
 }
 
-/// The trace beside the dependency graph at `graph`, going by their names: `x-graph.json` and
-/// `x-graph.jsonl` are beside `x-trace.json`. `None` when the file is not named as a graph
-/// is, or has no trace beside it.
-fn trace_beside(graph: &Path) -> Option<PathBuf> {
-    let name = graph.file_name()?.to_str()?;
-    let command = name
-        .strip_suffix("-graph.json")
-        .or_else(|| name.strip_suffix("-graph.jsonl"))?;
-    let trace = graph.with_file_name(format!("{command}-trace.json"));
-    trace.is_file().then_some(trace)
-}
-
-/// Whether the file at `path` begins as a trace does: with the `[` that opens its list of
-/// events. `None` when the file cannot be read.
-fn begins_as_a_trace(path: &Path) -> Option<bool> {
-    let mut head = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
-    file.take(4096).read_to_end(&mut head).ok()?;
-    let text = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&head);
-    let begins = text.iter().find(|byte| !byte.is_ascii_whitespace());
-    Some(begins == Some(&b'['))
-}
-
-/// What the window says of a picked file that is neither an event log nor a trace.
-fn neither(file: &Path) -> String {
+/// What the window says of a picked file that is neither an event log nor a conversion. A
+/// JSON file, which a trace JSON is by its name, is told what is opened in its place.
+fn not_opened(file: &Path) -> String {
     let name = file.file_name().unwrap_or(file.as_os_str());
-    format!(
-        "{} is neither an event log nor a retrace trace.",
-        name.to_string_lossy()
-    )
+    let name = name.to_string_lossy();
+    if file
+        .extension()
+        .is_some_and(|last| last == "json" || last == "jsonl")
+    {
+        return loading::not_opened(&name);
+    }
+    format!("{name} is neither an event log nor a retrace trace.")
 }
 
 /// A file dialog that is up: it yields the picked file, or `None` if it was cancelled.
@@ -1756,7 +1716,7 @@ pub fn poll(app: &mut Ready) {
         None => {}
         Some(Some(p)) => match picked_request(p, &typed_root(app)) {
             Ok(request) => app.open.req = Some(request),
-            Err(file) => app.open.err = Some(neither(&file)),
+            Err(file) => app.open.err = Some(not_opened(&file)),
         },
         Some(None) => app.toast = Some(("open cancelled".to_owned(), Instant::now())),
     }
@@ -1976,7 +1936,7 @@ fn take_pick(chooser: &mut Chooser, root: &Path) -> Option<Request> {
     match picked_request(picked?, root) {
         Ok(request) => Some(request),
         Err(file) => {
-            chooser.not_opened = Some(neither(&file));
+            chooser.not_opened = Some(not_opened(&file));
             None
         }
     }
@@ -2548,8 +2508,9 @@ pub fn chooser_window(app: &mut Ready, ctx: &egui::Context) {
 }
 
 /// What the text in the box names outright, if anything: a Command ID or a link to one, an event
-/// log, or the path of a file to load as a trace. Text that names none of these only narrows the
-/// list. A file's bare name is not a path: see [`bare_file`].
+/// log, or the path of a file to load. Such a file is a conversion: of any other, the load says
+/// that it is not opened. Text that names none of these only narrows the list. A file's bare
+/// name is not a path: see [`bare_file`].
 pub(super) fn typed_request(text: &str, root: &Path) -> Option<Request> {
     if let Some(source) = ingest::classify_source(text) {
         return Some(Request::Ingest(source, root.to_owned()));
@@ -2558,7 +2519,7 @@ pub(super) fn typed_request(text: &str, root: &Path) -> Option<Request> {
         .then(|| Request::Trace(PathBuf::from(text)))
 }
 
-/// The file in `dir` that `text` is the bare name of, as a trace to load. A bare name may as
+/// The file in `dir` that `text` is the bare name of, as a file to load. A bare name may as
 /// well be a word to search the list for, so the chooser takes it for the file only when it
 /// finds no listed command.
 fn bare_file(text: &str, dir: &Path) -> Option<Request> {
@@ -2588,7 +2549,7 @@ mod tests {
         open.close_chooser();
         assert!(open.chooser.is_none());
 
-        let picked = PathBuf::from("/tmp/picked-trace.json");
+        let picked = PathBuf::from("/tmp/picked.retrace");
         dialog.send(Some(picked.clone())).unwrap();
         assert_eq!(
             take_picked(&mut open.picking),
@@ -2612,7 +2573,7 @@ mod tests {
         let chooser = open.chooser.as_mut().expect("should still be open");
         assert_eq!(chooser.text, "half a Command ID");
         assert!(chooser.focus, "the box should take the keyboard again");
-        let picked = PathBuf::from("/tmp/picked-trace.json");
+        let picked = PathBuf::from("/tmp/picked.retrace");
         dialog.send(Some(picked.clone())).unwrap();
         assert_eq!(
             take_picked(&mut chooser.picking),
@@ -2623,7 +2584,7 @@ mod tests {
 
     #[test]
     fn a_file_dialog_outlives_the_screen_it_was_opened_from() {
-        let picked = PathBuf::from("/tmp/picked-trace.json");
+        let picked = PathBuf::from("/tmp/picked.retrace");
         let dialog_on =
             |opened: fn(mpsc::Receiver<Option<PathBuf>>) -> (Chooser, Option<OpenState>)| {
                 let (dialog, picking) = mpsc::channel();
@@ -2631,7 +2592,7 @@ mod tests {
                 let mut open = OpenState::default();
                 open.inherit(start_screen, replaced);
                 dialog
-                    .send(Some(PathBuf::from("/tmp/picked-trace.json")))
+                    .send(Some(PathBuf::from("/tmp/picked.retrace")))
                     .unwrap();
                 take_picked(&mut open.picking)
             };
@@ -2679,8 +2640,7 @@ mod tests {
 
     #[test]
     fn the_local_cache_popup_stays_open_over_a_command_that_is_opened() {
-        let dir = std::env::temp_dir().join(format!("retrace-open-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let replaced = OpenState {
             cache: Some(super::super::cache_ui::CacheView::open(dir.clone())),
             cache_dir: Some(dir.clone()),
@@ -2703,7 +2663,6 @@ mod tests {
         let mut open = OpenState::default();
         open.inherit(Chooser::default(), None);
         assert!(open.cache.is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2742,10 +2701,9 @@ mod tests {
             Some(Request::Ingest(ingest::Source::Path(_), _))
         ));
 
-        let trace = crate::temp_path("typed-trace.json");
+        let (trace, _scratch) = crate::scratch_path("typed.retrace");
         std::fs::write(&trace, b"{}").unwrap();
         let typed = typed_request(&trace.to_string_lossy(), &root());
-        std::fs::remove_file(&trace).unwrap();
         assert!(matches!(typed, Some(Request::Trace(path)) if path == trace));
 
         assert!(
@@ -2757,15 +2715,13 @@ mod tests {
 
     #[test]
     fn a_files_bare_name_is_a_word_to_search_for_before_it_is_a_file() {
-        let dir = crate::temp_path("bare-file-dir");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let file = dir.join("test");
         std::fs::write(&file, b"{}").unwrap();
         let by_path = typed_request(&file.to_string_lossy(), &root());
         let by_name = bare_file("test", &dir);
         let no_such_file = bare_file("build", &dir);
         let path_as_name = bare_file(&file.to_string_lossy(), &dir);
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
             matches!(by_path, Some(Request::Trace(path)) if path == file),
@@ -2895,8 +2851,7 @@ mod tests {
 
     #[test]
     fn a_listed_command_is_looked_for_in_the_checkout_it_ran_in_if_that_is_here() {
-        let here = crate::temp_path("ran-here");
-        std::fs::create_dir_all(&here).unwrap();
+        let (here, _scratch) = crate::scratch_dir();
         let window = Path::new("/the/checkout/of/the/window");
         let looked_in = |ran_in: &Path| {
             let opens = Opens::Elsewhere("an-id".to_owned(), ran_in.to_owned());
@@ -2917,7 +2872,6 @@ mod tests {
             Opens::Log(log.clone()).request(window),
             Request::Ingest(ingest::Source::Path(path), from) if path == log && from == window
         ));
-        std::fs::remove_dir_all(&here).unwrap();
     }
 
     #[test]
@@ -3307,11 +3261,9 @@ mod tests {
     /// of what a search finds; and its "i" says how many that is, and where it is set.
     #[test]
     fn the_list_asks_the_record_for_as_many_commands_as_it_is_told() {
-        let nowhere = crate::temp_path("no-checkout-to-list");
-        std::fs::create_dir_all(&nowhere).unwrap();
+        let (nowhere, _scratch) = crate::scratch_dir();
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let list = RecentList::read(&nowhere, Some(record), 250);
-        std::fs::remove_dir_all(&nowhere).unwrap();
         let mine = &list.elsewhere.as_ref().expect("the record is asked").mine;
         assert_eq!(
             mine.query,
@@ -3902,10 +3854,8 @@ mod tests {
 
     #[test]
     fn the_latest_tile_says_why_it_has_no_command() {
-        let nowhere = crate::temp_path("no-checkout-for-a-tile");
-        std::fs::create_dir_all(&nowhere).unwrap();
+        let (nowhere, _scratch) = crate::scratch_dir();
         let mut list = RecentList::read(&nowhere, None, config::BUILTIN_LISTED);
-        std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(no_latest(&list), NO_LATEST_HERE);
         // a record of commands can still answer with commands to list
         list.elsewhere = with_commands_from_elsewhere().elsewhere;
@@ -3945,17 +3895,17 @@ mod tests {
             picked_request(log.clone(), &root),
             Ok(Request::Ingest(ingest::Source::Path(path), from)) if path == log && from == root
         ));
-        let trace = PathBuf::from("/traces/9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94-trace.json");
+        let trace = PathBuf::from("/traces/9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94.retrace");
         assert!(matches!(
             picked_request(trace.clone(), &root),
             Ok(Request::Trace(path)) if path == trace
         ));
-        // A file is a file, whatever its name reads as: one named as a Command ID is loaded,
-        // and no command of that ID is looked for.
+        // A file is a file, whatever its name reads as: no command is looked for by the name
+        // of one that is named as a Command ID.
         let named_as_an_id = PathBuf::from("9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94");
         assert!(matches!(
             picked_request(named_as_an_id.clone(), &root),
-            Ok(Request::Trace(path)) if path == named_as_an_id
+            Err(path) if path == named_as_an_id
         ));
     }
 
@@ -3976,7 +3926,6 @@ mod tests {
 
     /// The files of a directory made for a test of what a picked file opens as.
     fn picked_files(dir: &Path) -> impl Fn(&str, &[u8]) -> PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
         let dir = dir.to_owned();
         move |name, contents| {
             let file = dir.join(name);
@@ -3986,54 +3935,59 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_dependency_graph_opens_the_trace_beside_it() {
-        let dir = crate::temp_path("picked-graph");
+    fn a_picked_conversion_opens_as_the_file_it_is() {
+        let (dir, _scratch) = crate::scratch_dir();
         let file = picked_files(&dir);
-        let trace = file("x-trace.json", b"[\n]\n");
-        let opens = |picked: PathBuf| match picked_request(picked, &root()) {
-            Ok(Request::Trace(trace)) => Ok(trace),
-            Ok(other) => panic!("{} is no event log", other.label()),
-            Err(neither) => Err(neither),
-        };
-        assert_eq!(opens(trace.clone()), Ok(trace.clone()));
-        assert_eq!(opens(file("x-graph.json", b"{}")), Ok(trace.clone()));
-        assert_eq!(opens(file("x-graph.jsonl", b"{}")), Ok(trace));
-        // a graph with no trace beside it is not a trace itself
-        let alone = file("y-graph.json", b"{\"graph\": {}}");
-        assert_eq!(opens(alone.clone()), Err(alone));
-        std::fs::remove_dir_all(&dir).unwrap();
+        // a conversion is known by its name
+        let conversion = file("x.retrace", b"{\"retrace_conversion\":1}");
+        assert!(matches!(
+            picked_request(conversion.clone(), &root()),
+            Ok(Request::Trace(path)) if path == conversion
+        ));
     }
 
     #[test]
-    fn a_picked_file_that_is_neither_a_log_nor_a_trace_is_not_opened() {
-        let dir = crate::temp_path("picked-neither");
+    fn a_picked_file_that_is_neither_a_log_nor_a_conversion_is_not_opened() {
+        let (dir, _scratch) = crate::scratch_dir();
         let file = picked_files(&dir);
         let opens = |picked: &Path| picked_request(picked.to_owned(), &root()).is_ok();
         for (name, contents) in [
             ("notes.txt", &b"a list of things to do\n"[..]),
             ("logs.tar.gz", &[0x1f, 0x8b, 0x08, 0x00]),
-            ("one-object.json", b"  {\"header\": 1}"),
-            ("empty.json", b""),
+            // a trace JSON is not opened, whatever it is called, and neither is the graph
+            // JSON that went with one
+            ("x-trace.json", b"[\n]\n"),
+            ("x-graph.json", b"{\"graph\": {}}"),
+            ("saved", b"[\n]\n"),
         ] {
             assert!(!opens(&file(name, contents)), "{name}");
         }
-        // a trace is told by how it begins, whatever it is called
-        assert!(opens(&file("saved", b"[\n]\n")));
-        assert!(opens(&file("with-a-mark.json", b"\xef\xbb\xbf\n [\n]\n")));
-        // a file that is not there is left to the load, which says so
-        assert!(opens(&dir.join("gone.json")));
+        assert!(!opens(&dir.join("gone.json")));
+        // a file that is named as a conversion and is not there is left to the load, which
+        // says so
+        assert!(opens(&dir.join("gone.retrace")));
 
-        let said = neither(&dir.join("notes.txt"));
+        let said = not_opened(&dir.join("notes.txt"));
         assert_eq!(
             said,
             "notes.txt is neither an event log nor a retrace trace."
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        // a JSON file is told what to give in its place
+        for name in ["x-trace.json", "x-graph.json", "x-graph.jsonl"] {
+            let said = not_opened(&dir.join(name));
+            assert_eq!(
+                said,
+                format!(
+                    "{name} is not an event log, a Command ID or a .retrace file: give retrace \
+                     one of those (it does not open a trace JSON)"
+                )
+            );
+        }
     }
 
     #[test]
     fn a_file_picked_in_the_popups_dialog_that_is_neither_is_said_and_not_opened() {
-        let dir = crate::temp_path("picked-in-the-popup");
+        let (dir, _scratch) = crate::scratch_dir();
         let notes = picked_files(&dir)("notes.txt", b"a list of things to do\n");
         let mut chooser = Chooser::default();
         let mut picks = |picked: Option<PathBuf>| {
@@ -4054,7 +4008,10 @@ mod tests {
         assert_eq!(picks(Some(notes)), (None, Some(said.to_owned())));
         // it stands until a dialog next ends, here with nothing picked
         assert_eq!(picks(None), (None, None));
-        std::fs::remove_dir_all(&dir).unwrap();
+        // a trace JSON is not opened either: the chooser says what is
+        let json = picked_files(&dir)("x-trace.json", b"[\n]\n");
+        let said = loading::not_opened("x-trace.json");
+        assert_eq!(picks(Some(json)), (None, Some(said)));
     }
 
     #[test]
@@ -4100,10 +4057,14 @@ mod tests {
                 "{name} is an event log's name"
             );
         }
-        for name in logs.into_iter().chain(["a-trace.json"]) {
+        for name in logs.into_iter().chain(["a.retrace"]) {
             let last = name.rsplit('.').next().unwrap();
             assert!(PICKED_EXTENSIONS.contains(&last), "{name}");
         }
+        assert!(
+            !PICKED_EXTENSIONS.contains(&"json"),
+            "a trace JSON is not a file that the dialog opens"
+        );
     }
 
     #[test]
@@ -4196,10 +4157,8 @@ mod tests {
 
     #[test]
     fn outside_a_checkout_the_list_says_what_to_do_instead() {
-        let nowhere = crate::temp_path("not-a-checkout");
-        std::fs::create_dir_all(&nowhere).unwrap();
+        let (nowhere, _scratch) = crate::scratch_dir();
         let list = RecentList::read(&nowhere, None, config::BUILTIN_LISTED);
-        std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(list.logs.err().as_deref(), Some(NO_CHECKOUT));
     }
 
@@ -4209,7 +4168,7 @@ mod tests {
     fn a_list_that_is_read_in_a_programs_hands_asks_no_record() {
         use crate::gui::driver::Driver;
 
-        let nowhere = crate::temp_path("no-checkout-here");
+        let (nowhere, _scratch) = crate::scratch_path("no-checkout-here");
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let ctx = egui::Context::default();
         let driver = Driver::holding(&ctx);
@@ -4235,7 +4194,7 @@ mod tests {
     fn a_list_that_is_forgotten_in_a_programs_hands_is_read_again_without_the_record() {
         use crate::gui::driver::Driver;
 
-        let nowhere = crate::temp_path("forgotten-here");
+        let (nowhere, _scratch) = crate::scratch_path("forgotten-here");
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let ctx = egui::Context::default();
         let mut chooser = Chooser {
@@ -4307,7 +4266,7 @@ mod tests {
         use crate::gui::prefs_ui::Applied;
         use crate::prefs::Prefs;
 
-        let nowhere = crate::temp_path("saved-number-here");
+        let (nowhere, _scratch) = crate::scratch_path("saved-number-here");
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let ctx = egui::Context::default();
         let mut chooser = Chooser::default().asking(record);
@@ -4434,7 +4393,7 @@ mod tests {
     /// this machine and has logs.
     #[test]
     fn the_file_dialog_starts_in_the_log_directory_of_a_checkout() {
-        let base = crate::temp_path("dialog-start");
+        let (base, _scratch) = crate::scratch_dir();
         let [here, other, unbuilt, outside] =
             ["here", "other", "unbuilt", "outside"].map(|name| base.join(name));
         for built in [&here, &other] {
@@ -4476,7 +4435,6 @@ mod tests {
             None
         );
         assert_eq!(dialog_start(&outside, []), None);
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// The checkouts of the asker's own commands are told the newest command's first, as the
@@ -4516,7 +4474,7 @@ mod tests {
         // the spinner shows this string, so an empty one is a blank
         // screen with no clue what is happening
         for r in [
-            Request::Trace(PathBuf::from("/tmp/x-trace.json")),
+            Request::Trace(PathBuf::from("/tmp/x.retrace")),
             Request::Ingest(ingest::Source::Last, root()),
             Request::Ingest(ingest::Source::TraceId("abc".to_owned()), root()),
             Request::Ingest(ingest::Source::Path(PathBuf::from("/tmp/l.pb.zst")), root()),
@@ -4527,7 +4485,7 @@ mod tests {
 
     #[test]
     fn the_empty_window_lists_the_checkouts_logs_and_opens_nothing_unasked() {
-        let checkout = crate::temp_path("empty-window-checkout");
+        let (checkout, _scratch) = crate::scratch_dir();
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         ingest::testlog::checkout(&checkout);
@@ -4545,7 +4503,6 @@ mod tests {
             req = empty_screen(&mut chooser, None, &checkout, ui);
         });
         out.textures_delta.clear();
-        std::fs::remove_dir_all(&checkout).unwrap();
 
         assert!(req.is_none(), "drawing the window must not open anything");
         let Some(RecentList {
@@ -4562,7 +4519,7 @@ mod tests {
     /// keeps them at the top of the checkout, and not in the cell.
     #[test]
     fn a_window_started_in_a_cell_lists_the_logs_of_its_checkout() {
-        let checkout = crate::temp_path("cell-window-checkout");
+        let (checkout, _scratch) = crate::scratch_dir();
         let logs = checkout.join("buck-out/v2/log");
         let started_in = checkout.join("cell/some/where");
         std::fs::create_dir_all(&logs).unwrap();
@@ -4573,7 +4530,6 @@ mod tests {
         std::fs::write(logs.join(name), b"").unwrap();
 
         let list = RecentList::read(&started_in, None, 10);
-        std::fs::remove_dir_all(&checkout).unwrap();
         assert_eq!(list.checkout.as_deref(), Some(checkout.as_path()));
         let listed: Vec<PathBuf> = list
             .logs
@@ -4682,7 +4638,7 @@ mod tests {
 
     #[test]
     fn a_row_fills_in_as_its_log_is_read() {
-        let checkout = crate::temp_path("recent-logs-read");
+        let (checkout, _scratch) = crate::scratch_dir();
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         ingest::testlog::checkout(&checkout);
@@ -4715,7 +4671,6 @@ mod tests {
             list.poll(&ctx);
             std::thread::yield_now();
         }
-        std::fs::remove_dir_all(&checkout).unwrap();
 
         let rows = list.rows("", &Clock::system(), Sort::default());
         let read = |command: &str| -> [String; 4] {

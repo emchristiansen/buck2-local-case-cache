@@ -24,16 +24,15 @@ use buck2_error::ErrorTag;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_events::dispatch::span_async;
 use buck2_execute::blob_store::BlobStore;
-use buck2_execute::materialize::materializer::HasMaterializer;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_server_ctx::commands::command_end;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
-use buck2_server_ctx::ctx::ServerCommandDiceContext;
 use buck2_server_ctx::partial_result_dispatcher::NoPartialResult;
 use buck2_server_ctx::partial_result_dispatcher::PartialResultDispatcher;
 use dice::Dice;
 use dice::PagableStatus;
 use dupe::Dupe;
+use pagable::page_in_by_type::Built;
 use starlark::pagable::starlark_deserialization_state_retained_bytes;
 use starlark::pagable::starlark_serialization_state_retained_bytes;
 
@@ -55,9 +54,8 @@ pub(crate) async fn hydration_command(
     let dep_files = ctx.base_context.tenant.repo.dep_file_cache.dupe();
     let eviction_gate = ctx.base_context.tenant.eviction_gate.dupe();
     let subcommand = HydrationSubcommand::try_from(req.subcommand)?;
-    // These wait for the idle page-out before the command takes its DICE admission lease: the
-    // idle page-out waits for every transaction to end, so waiting while holding one would never
-    // return.
+    // These wait for the idle page-out before the command takes the command lock, so that the
+    // wait holds up no other command.
     match subcommand {
         HydrationSubcommand::Status if req.wait => wait_for_idle_page_out().await,
         // A manual page-out or page-in supersedes the idle page-out, and must not use the storage
@@ -77,29 +75,19 @@ pub(crate) async fn hydration_command(
         .await?;
     TracingLogFile::refresh()?;
     span_async(start_event, async {
-        let result = match subcommand {
+        // None of these runs configuration setup: the client sends no configuration with them,
+        // and the setup's payload reads would age the working set being inspected or reclaimed.
+        let exclusive_cmd = match subcommand {
             HydrationSubcommand::PageOut | HydrationSubcommand::PageIn => {
-                server_ctx
-                    .with_dice_ctx_maybe_exclusive(
-                        |server_ctx, ctx| {
-                            ctx.per_transaction_data()
-                                .get_materializer()
-                                .log_materializer_state(server_ctx.events());
-                            command.execute(server_ctx)
-                        },
-                        Some("hydration".to_owned()),
-                    )
-                    .await
+                Some("hydration".to_owned())
             }
-            // Keep manual page-out/page-in exclusive without running configuration setup,
-            // whose payload reads would age the working set being inspected or reclaimed.
             HydrationSubcommand::Status
             | HydrationSubcommand::Evict
-            | HydrationSubcommand::EvictLru => {
-                ctx.with_shared_command_lock(command.execute(server_ctx))
-                    .await
-            }
+            | HydrationSubcommand::EvictLru => None,
         };
+        let result = ctx
+            .with_command_lock(exclusive_cmd, command.execute(server_ctx))
+            .await;
         let end_event = command_end(&result, buck2_data::HydrationCommandEnd {});
         (result, end_event)
     })
@@ -185,6 +173,7 @@ impl HydrationServerCommand {
                         self.dep_files.input_directories_in_memory(),
                         starlark_serialization_state_bytes,
                         starlark_deserialization_state_bytes,
+                        &pagable::page_in_by_type::totals(),
                     )),
                     ..Default::default()
                 })
@@ -193,6 +182,10 @@ impl HydrationServerCommand {
     }
 }
 
+/// How many of the types that page-in built `status` lists: those with the most time of their
+/// own.
+const BUILT_TYPES_SHOWN: usize = 40;
+
 fn format_status_summary(
     status: &PagableStatus,
     page_out_in_progress: bool,
@@ -200,6 +193,7 @@ fn format_status_summary(
     dep_file_input_directories: u64,
     starlark_serialization_state_bytes: Option<usize>,
     starlark_deserialization_state_bytes: Option<usize>,
+    built_by_page_in: &[(&'static str, Built)],
 ) -> String {
     // `total_nodes` counts vacant/in-progress nodes too; the rest is "other".
     // saturating_sub guards an underflow the struct invariant already rules out.
@@ -244,6 +238,23 @@ fn format_status_summary(
             summary.push_str(&format!(
                 "{:>12}  {:>12}  {:>12}  {}\n",
                 t.resident, t.paged_out, t.backed, t.key_type
+            ));
+        }
+    }
+    // Empty without `hydration.time_page_in_by_type`.
+    if !built_by_page_in.is_empty() {
+        summary.push('\n');
+        summary.push_str(&format!(
+            "{:>12}  {:>12}  {:>12}  {}\n",
+            "built", "total ms", "own ms", "type built by page-in"
+        ));
+        for (type_name, built) in built_by_page_in.iter().take(BUILT_TYPES_SHOWN) {
+            summary.push_str(&format!(
+                "{:>12}  {:>12.1}  {:>12.1}  {}\n",
+                built.count,
+                built.total.as_secs_f64() * 1e3,
+                built.own.as_secs_f64() * 1e3,
+                type_name
             ));
         }
     }

@@ -24,50 +24,17 @@ use allocative::Allocative;
 use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
+use crate::typing::TyStarlarkValue;
 use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::util::arc_str::ArcStr;
-use crate::values::Value;
 use crate::values::namespace::Namespace;
-use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::structs::Struct;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
-
-#[derive(Allocative, Eq, PartialEq, Hash, Debug, Clone, Copy, Dupe, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-struct StructMatcher;
-
-impl TypeMatcher for StructMatcher {
-    fn matches(&self, value: Value) -> bool {
-        Struct::is_instance(value)
-    }
-
-    fn is_stable(&self) -> bool {
-        true
-    }
-}
-
-#[derive(Allocative, Eq, PartialEq, Hash, Debug, Clone, Copy, Dupe, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-struct NamespaceMatcher;
-
-impl TypeMatcher for NamespaceMatcher {
-    fn matches(&self, value: Value) -> bool {
-        value.starlark_type_id() == StarlarkTypeId::of::<Namespace<'static>>()
-    }
-
-    fn is_stable(&self) -> bool {
-        true
-    }
-}
 
 /// The Starlark type whose values the values of a [`TyStructural`] are.
 #[derive(
@@ -173,10 +140,11 @@ impl TyStructural {
         }
     }
 
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
+    /// The Starlark type whose values the values of this type are.
+    pub(crate) fn starlark_value(&self) -> TyStarlarkValue {
         match self.kind {
-            TyStructuralKind::Struct => factory.alloc(StructMatcher),
-            TyStructuralKind::Namespace => factory.alloc(NamespaceMatcher),
+            TyStructuralKind::Struct => TyStarlarkValue::new::<Struct>(),
+            TyStructuralKind::Namespace => TyStarlarkValue::new::<Namespace<'static>>(),
         }
     }
 }

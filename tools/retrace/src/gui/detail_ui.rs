@@ -24,7 +24,7 @@ use std::time::Instant;
 use super::CpOverride;
 use super::GState;
 use super::Ready;
-use super::canvas::stage_color;
+use super::canvas::flash_color;
 use super::canvas::stage_tail;
 use super::canvas::stages_from_record;
 use super::canvas::unmeasured_color;
@@ -41,21 +41,11 @@ use super::widgets::popup;
 use super::widgets::popup_raise;
 use crate::activity;
 use crate::config;
+use crate::config::stage_color;
 use crate::dag;
 use crate::detail;
 use crate::humanize;
 use crate::types::Trace;
-
-fn flash_color() -> egui::Color32 {
-    config::ui_color(config::UI_FLASH)
-}
-
-/// Execution where it is read against the stages around it and not against the timeline: summed
-/// over many actions, or as one step of a path. An action drawn on its own keeps its class
-/// colour for it.
-fn exec_total_color() -> egui::Color32 {
-    config::ui_color(config::UI_EXECUTION_TOTAL)
-}
 
 /// A legend entry: `mark` in `colour`, then `name` in the text colour. A dark or a pale colour
 /// would take its name with it if the name were drawn in it too.
@@ -131,7 +121,7 @@ fn stage_pieces(totals: &[i64; detail::STAGE_N], prepared: detail::Prepared) -> 
         .enumerate()
         .map(|(si, &us)| SharePiece {
             us,
-            color: stage_color(si).unwrap_or_else(exec_total_color),
+            color: stage_color(si),
             name: detail::stage_chip(si, prepared),
             hatched: false,
             kind: ShareKind::Stage(si),
@@ -272,7 +262,7 @@ fn shares_bar(
         let shown = whole.intersect(rect);
         painter.rect_filled(shown, 0.0, piece.color);
         if piece.hatched {
-            widgets::hatch(&painter, shown);
+            widgets::hatch(&painter, shown, piece.color);
         }
         painter.rect_stroke(
             whole,
@@ -287,7 +277,7 @@ fn shares_bar(
                 egui::Align2::CENTER_CENTER,
                 label,
                 font.clone(),
-                ink_on(piece.color),
+                config::black_or_white_on(piece.color),
             );
         }
         if pointer.is_some_and(|at| shown.contains(at)) {
@@ -298,12 +288,6 @@ fn shares_bar(
         let said = share_box(piece, bar_total, evidence, about);
         response.on_hover_ui_at_pointer(|ui| show_stage_box(ui, &said));
     }
-}
-
-/// Text colour for a label painted on `bg`: near-black or near-white, whichever
-/// contrasts more with it.
-fn ink_on(bg: egui::Color32) -> egui::Color32 {
-    config::readable_on(bg, colors::PIECE_NAME, colors::PIECE_NAME_LIGHT)
 }
 
 /// One open action-detail popup: the raw record plus everything derived
@@ -345,26 +329,25 @@ enum StageFocus {
 struct DetailTimingUi {
     initialized: bool,
     selected_stage: Option<StageFocus>,
-    /// The view of the stage totals bar. It starts with all of the bar in view.
+    /// The view of the stage totals bar, in [`STAGE_BAR_UNITS`]. It starts with all of the
+    /// bar in view.
     stage_view: stagebar::BarState,
-    /// What the wheel zooms the bar about: where the pointer was when the zoom began, and
-    /// the piece of the bar that was under it.
-    stage_anchor: Option<StageAnchor>,
 }
 
-/// A place on an action's stage totals bar that a zoom keeps where it is.
-#[derive(Clone, Copy)]
-struct StageAnchor {
-    /// where the pointer is, across the window
-    x: f32,
-    /// the bar unit that was drawn there with all of the bar in view
-    unit: f64,
-}
+/// What all of an action's stage totals bar is across, for its view. The view is of the bar
+/// as it is drawn, whatever time the action took: see [`stage_spans`].
+const STAGE_BAR_UNITS: i64 = 1_000_000;
 
 impl Detail {
     /// The view of this action's stage totals bar.
     pub fn stage_view(&self) -> &stagebar::BarState {
         &self.timing.stage_view
+    }
+
+    /// How many times as wide as with all of it in view this action's stage totals bar is
+    /// drawn.
+    pub fn stage_zoom(&self) -> f64 {
+        STAGE_BAR_UNITS as f64 / self.timing.stage_view.view(STAGE_BAR_UNITS).1
     }
 }
 
@@ -431,6 +414,7 @@ fn activity_rows(a: &activity::Activity) -> Vec<ActivityRow> {
         activity::Lane::Client,
         activity::Lane::Remote,
         activity::Lane::Local,
+        activity::Lane::Held,
     ] {
         let mut spans: Vec<_> = a
             .spans
@@ -609,8 +593,7 @@ fn det_stages_cells(ui: &mut egui::Ui, tr: &Trace, d: &Detail, row: &detail::Row
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if l.chip {
                             let chip = match l.stage {
-                                Some(si) => stage_color(si)
-                                    .unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
+                                Some(si) => stage_color(si),
                                 None => colors::REMAINDER_MARK,
                             };
                             ui.label(egui::RichText::new("\u{25a0}").color(chip).size(11.0));
@@ -693,7 +676,8 @@ fn path_evidence(app: &Ready, list: &[usize], overridden: &[bool]) -> detail::Pa
 
 /// This one action's span as a 100%-stacked stage bar (same palette as
 /// the timeline and the CP walker); silent on stage-less records. The wheel
-/// zooms it and a drag pans it, as on the bar under the critical path.
+/// zooms it and a drag pans it, as on the bar under the critical path. Zoomed,
+/// it has a strip under it that shows which part of it is in view.
 fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActivation {
     let Some(st) = stages_from_record(&d.rec) else {
         ui.weak("Stage counters not recorded");
@@ -704,7 +688,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
     let denom = sum.max(dur as i128);
     let marks = detail::slow_stage_marks(dur, &st);
     let (brect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 22.0),
+        egui::vec2(stagebar::width_in(ui), 22.0),
         egui::Sense::click_and_drag(),
     );
     let p = ui.painter_at(brect);
@@ -713,7 +697,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
         segs.push((
             Some(si),
             v,
-            stage_color(si).unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
+            stage_color(si),
             stage_bar_name(si, &d.rec["args"]),
             marks[si] == detail::StageMark::Red,
         ));
@@ -752,37 +736,10 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
         info
     });
     let values: Vec<_> = segs.iter().map(|s| s.1).collect();
-    let DetailTimingUi {
-        stage_view: view,
-        stage_anchor: anchor,
-        ..
-    } = &mut d.timing;
-    // With all of the bar in view a sliver is drawn wider than its share, so it is not where
-    // a zoom about the pointer expects it. The zoom keeps under the pointer the piece that
-    // was drawn there, for as long as the pointer stays where it is.
-    let at = resp.hover_pos().map(|at| at.x);
-    *anchor = match at {
-        Some(x) if view.fitted(whole) => {
-            let drawn = stage_spans(&values, whole, view, brect);
-            unit_at(&values, &drawn, x).map(|unit| StageAnchor { x, unit })
-        }
-        Some(x) => anchor.filter(|anchor| anchor.x == x),
-        None => None,
-    };
-    let before = view.view(whole);
-    stagebar::gestures(ui, &resp, brect, whole, view);
-    let after = view.view(whole);
-    if after.1 != before.1 {
-        if let Some(StageAnchor { x, unit }) = *anchor {
-            let frac = f64::from((x - brect.left()) / brect.width().max(1.0));
-            view.hold(unit, frac, whole);
-        }
-    } else if after.0 != before.0 {
-        // the view was moved along the bar: the next zoom is about where the pointer is now
-        *anchor = None;
-    }
-    let fitted = view.fitted(whole);
-    let spans = stage_spans(&values, whole, view, brect);
+    let view = &mut d.timing.stage_view;
+    stagebar::gestures(ui, &resp, brect, STAGE_BAR_UNITS, view);
+    let fitted = view.fitted(STAGE_BAR_UNITS);
+    let spans = stage_spans(&values, view, brect);
     let font = egui::FontId::proportional(10.0);
     let width_of = |text: &str| {
         p.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
@@ -863,13 +820,13 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
             match darker {
                 // The name lies across both parts of the piece, and no one ink is sure to
                 // be read on both: each part of it is in the ink for what is under it.
-                Some(sub) if ink_on(colors::darkened(c)) != ink_on(c) => {
+                Some(sub) if config::is_light(colors::darkened(c)) != config::is_light(c) => {
                     let galley = p.layout_no_wrap(name, font.clone(), egui::Color32::PLACEHOLDER);
                     let at = egui::Align2::CENTER_CENTER.anchor_size(r.center(), galley.size());
                     let rest = egui::Rect::from_min_max(egui::pos2(sub.right(), r.top()), r.max);
                     for (part, under) in [(sub, colors::darkened(c)), (rest, c)] {
-                        p.with_clip_rect(part)
-                            .galley(at.min, galley.clone(), ink_on(under));
+                        let ink = config::black_or_white_on(under);
+                        p.with_clip_rect(part).galley(at.min, galley.clone(), ink);
                     }
                 }
                 _ => {
@@ -878,7 +835,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
                         egui::Align2::CENTER_CENTER,
                         name,
                         font.clone(),
-                        ink_on(c),
+                        config::black_or_white_on(c),
                     );
                 }
             }
@@ -910,21 +867,22 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
         }
         (None, None) => {}
     }
+    stage_view_strip(ui, &mut d.timing.stage_view);
     activation
 }
 
-/// Where the pieces of an action's bar are: the left edge and the width of each. With all of
-/// the bar in view each piece is as wide as `stage_widths` makes it, so that a sliver can
-/// still be seen and pointed at. Zoomed in, the pieces are in true proportion: the view has
-/// the room to show a sliver as it is.
-fn stage_spans(
-    values: &[i64],
-    whole: i64,
-    view: &stagebar::BarState,
-    bar: egui::Rect,
-) -> Vec<(f32, f32)> {
-    if view.fitted(whole) {
-        return stage_widths(values, bar.width())
+/// Where the pieces of an action's bar are: the left edge and the width of each.
+///
+/// With all of the bar in view each piece is as wide as `stage_widths` makes it, so that a
+/// sliver can still be seen and pointed at. A zoomed bar is that same bar drawn wider: every
+/// piece is as many times its width as the bar is zoomed. So no piece gets narrower as the
+/// bar is zoomed in, and a sliver that is zoomed in on gets wide enough to hold its name. A
+/// sliver is wider than its share of the action's time, zoomed or not: the bar is a picture of
+/// what the time went to and no axis of time, and each piece's box has its time.
+fn stage_spans(values: &[i64], view: &stagebar::BarState, bar: egui::Rect) -> Vec<(f32, f32)> {
+    let widths = stage_widths(values, bar.width());
+    if view.fitted(STAGE_BAR_UNITS) {
+        return widths
             .into_iter()
             .scan(bar.left(), |x, w| {
                 let left = *x;
@@ -933,31 +891,129 @@ fn stage_spans(
             })
             .collect();
     }
-    let (v0, vw) = view.view(whole);
-    let scale = f64::from(bar.width()) / vw.max(1.0);
-    let x_of = |us: f64| bar.left() + ((us - v0) * scale) as f32;
-    values
-        .iter()
-        .scan(0f64, |start, &v| {
-            let (left, right) = (x_of(*start), x_of(*start + v as f64));
-            *start += v as f64;
-            Some((left, right - left))
+    let whole = STAGE_BAR_UNITS as f64;
+    let (v0, vw) = view.view(STAGE_BAR_UNITS);
+    let times = whole / vw;
+    // where the wider bar begins: to the left of what is in view of it
+    let begins = f64::from(bar.left()) - v0 / whole * f64::from(bar.width()) * times;
+    widths
+        .into_iter()
+        .scan(begins, |x, w| {
+            let (left, width) = (*x, f64::from(w) * times);
+            *x += width;
+            Some((left as f32, width as f32))
         })
         .collect()
 }
 
-/// The bar unit at `x` of a bar whose pieces are at `spans`, if a piece is there.
-fn unit_at(values: &[i64], spans: &[(f32, f32)], x: f32) -> Option<f64> {
-    values
-        .iter()
-        .zip(spans)
-        .scan(0f64, |start, (&v, &(left, width))| {
-            let from = *start;
-            *start += v as f64;
-            Some((from, v, left, width))
-        })
-        .find(|&(_, _, left, width)| width > 0.0 && left <= x && x < left + width)
-        .map(|(from, v, left, width)| from + v as f64 * f64::from((x - left) / width))
+/// What the strip under a zoomed stage totals bar is called, for a screen reader and for a
+/// program that reads the window.
+const STAGE_VIEW_STRIP: &str = "Stage totals — part in view";
+
+/// How high that strip is.
+const VIEW_STRIP_HEIGHT: f32 = 8.0;
+
+/// The narrowest that the strip's mark is drawn: wide enough to be seen and to be taken hold
+/// of, however far the bar is zoomed in.
+const VIEW_MARK_NARROWEST: f32 = 16.0;
+
+/// Where the mark of what is in view goes in `strip`, which stands for the whole bar: as far
+/// along it and as wide as the view is of the bar, but never narrower than
+/// [`VIEW_MARK_NARROWEST`]. It is at an end of the strip exactly while the view is at that
+/// end of the bar.
+fn view_mark(view: &stagebar::BarState, strip: egui::Rect) -> egui::Rect {
+    let whole = STAGE_BAR_UNITS as f64;
+    let (v0, vw) = view.view(STAGE_BAR_UNITS);
+    let across = f64::from(strip.width());
+    let width = (across * vw / whole)
+        .max(f64::from(VIEW_MARK_NARROWEST))
+        .min(across);
+    let along = if vw < whole { v0 / (whole - vw) } else { 0.0 };
+    let left = f64::from(strip.left()) + (across - width) * along;
+    egui::Rect::from_min_max(
+        egui::pos2(left as f32, strip.top()),
+        egui::pos2((left + width) as f32, strip.bottom()),
+    )
+}
+
+/// The view with its mark moved `by` points along a strip `across` points wide, or with the
+/// middle of its mark put `at` points from the strip's left end. The view stays as wide as it
+/// is, and inside the bar.
+fn view_moved(view: &stagebar::BarState, across: f32, mark: f32, to: MarkTo) -> stagebar::BarState {
+    let whole = STAGE_BAR_UNITS as f64;
+    let (v0, vw) = view.view(STAGE_BAR_UNITS);
+    // how far the mark can go along the strip: the view can go as far along the bar
+    let room = f64::from(across - mark);
+    let v0 = if room > 0.0 {
+        match to {
+            MarkTo::By(by) => v0 + f64::from(by) / room * (whole - vw),
+            MarkTo::Middle(at) => f64::from(at - mark / 2.0) / room * (whole - vw),
+        }
+    } else {
+        v0
+    };
+    stagebar::BarState {
+        v0: v0.clamp(0.0, (whole - vw).max(0.0)),
+        vw: Some(vw),
+    }
+}
+
+/// Where the mark of the strip under a zoomed bar is moved to.
+#[derive(Clone, Copy)]
+enum MarkTo {
+    /// This many points along the strip from where it is.
+    By(f32),
+    /// With its middle this many points from the strip's left end.
+    Middle(f32),
+}
+
+/// What the strip says of the view, for a screen reader and for a program that reads the
+/// window: how far across the bar, as it is drawn, the view begins and ends.
+fn in_view_says(view: &stagebar::BarState) -> String {
+    let whole = STAGE_BAR_UNITS as f64;
+    let (v0, vw) = view.view(STAGE_BAR_UNITS);
+    let percent = |units: f64| (100.0 * units / whole).round() as i64;
+    format!("{}% to {}% across the bar", percent(v0), percent(v0 + vw))
+}
+
+/// The strip under a zoomed stage totals bar. Its mark shows which part of the bar is in
+/// view, as the thumb of a scroll bar does: a view inside one large piece looks the same
+/// wherever it is. A drag along the strip moves the view, and a press on it brings that part
+/// of the bar into view. With all of the bar in view there is no strip.
+fn stage_view_strip(ui: &mut egui::Ui, view: &mut stagebar::BarState) {
+    if view.fitted(STAGE_BAR_UNITS) {
+        return;
+    }
+    let (strip, resp) = ui.allocate_exact_size(
+        egui::vec2(stagebar::width_in(ui), VIEW_STRIP_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let mark = view_mark(view, strip).width();
+    if resp.dragged() {
+        *view = view_moved(view, strip.width(), mark, MarkTo::By(resp.drag_delta().x));
+    } else if resp.clicked()
+        && let Some(at) = resp.interact_pointer_pos()
+    {
+        let at = MarkTo::Middle(at.x - strip.left());
+        *view = view_moved(view, strip.width(), mark, at);
+    }
+    let says = in_view_says(view);
+    // Not as a scroll bar: to a program that reads the window, what is beside a scroll bar
+    // scrolls, and the rest of the action's window does not scroll by this strip.
+    resp.widget_info(|| {
+        let mut info =
+            egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(), STAGE_VIEW_STRIP);
+        info.current_text_value = Some(says.clone());
+        info
+    });
+    let painter = ui.painter_at(strip);
+    painter.rect_filled(strip, 2.0, ui.visuals().widgets.inactive.bg_fill);
+    painter.rect_filled(
+        view_mark(view, strip).shrink2(egui::vec2(0.0, 1.0)),
+        3.0,
+        ui.style().interact(&resp).fg_stroke.color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::Grab);
 }
 
 /// Give tiny counters a pointer target without growing past the bar. This is
@@ -1006,7 +1062,9 @@ fn det_buttons(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &Detail, out: &mut DetOut)
         {
             out.back = true;
         }
-        if ui.button("Copy analysis prompt…").clicked() {
+        // a step of the command itself is in no graph, and has nothing to analyse
+        let step = d.rec.pointer("/args/step").is_some();
+        if !step && ui.button("Copy analysis prompt…").clicked() {
             out.prompt_open_req = true;
         }
         if let Some((deps, dependents)) = d.direct {
@@ -1041,10 +1099,10 @@ fn det_buttons(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &Detail, out: &mut DetOut)
                 out.inputs_req = Some(d.idx);
             }
         }
-        if ui.button("Ancestors \u{25b8}").clicked() {
+        if !step && ui.button("Ancestors \u{25b8}").clicked() {
             out.anc_req = Some((d.idx, true));
         }
-        if ui.button("Descendants \u{25b8}").clicked() {
+        if !step && ui.button("Descendants \u{25b8}").clicked() {
             out.anc_req = Some((d.idx, false));
         }
         if ui.button("Copy record JSON").clicked() {
@@ -1153,14 +1211,14 @@ fn activity_color(name: &str) -> egui::Color32 {
         "Re.WorkerUpload" => "upload_us",
         "Re.Download" => "download_us",
         "Re.Execute" | "Local.Execute" | "Local.WorkerExecute" => "execute_us",
+        "Guard.DelayedStart" | "Guard.Stopped" | "Guard.Frozen" => "memory_hold_us",
         n if n.starts_with("Re.Queue") || n.ends_with("Queued") => "queue_us",
         _ => "daemon_us",
     };
     detail::STAGES
         .iter()
         .position(|s| s.key == key)
-        .and_then(stage_color)
-        .unwrap_or_else(stage_tail)
+        .map_or_else(stage_tail, stage_color)
 }
 
 /// A real elapsed-time axis. Unlike the counter-composition bar, each mark
@@ -1190,7 +1248,13 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
     if !d.activity_rows.is_empty()
         && let Some(dur) = a.duration_us.filter(|&v| v > 0)
     {
-        ui.weak("Time since this action started. Rows can overlap; hatching means canceled, not idle. Hover for exact boundaries.");
+        // a discarded run is named only where the record has one
+        let hatching = if a.discarded.is_empty() {
+            "canceled"
+        } else {
+            "canceled or discarded"
+        };
+        ui.weak(format!("Time since this action started. Rows can overlap; hatching means {hatching}, not idle. Hover for exact boundaries."));
         let label_w = 130.0_f32.min(ui.available_width() * 0.35);
         let row_h = 22.0;
         egui::ScrollArea::vertical().id_salt(("activity-axis", d.idx))
@@ -1220,6 +1284,7 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                             activity::Lane::Client => "Client operations",
                             activity::Lane::Remote => "Remote states",
                             activity::Lane::Local => "Local operations",
+                            activity::Lane::Held => "Held by buck2",
                         }, egui::FontId::proportional(11.0), foreground);
                     let track = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(rect.right(), bottom));
                     p.rect_stroke(track, 0.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
@@ -1231,18 +1296,18 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                         if s.start_us == s.end_us {
                             p.vline(r.left(), r.y_range(), egui::Stroke::new(1.0, color));
                         }
-                        if s.cancelled && r.width() >= 2.0 { super::widgets::hatch(&p, r); }
+                        if (s.cancelled || s.discarded) && r.width() >= 2.0 { super::widgets::hatch(&p, r, color); }
                         if r.width() > 100.0 {
                             let label = format!("{}{}", s.label, if s.cancelled { " · canceled" } else { "" });
-                            let galley = p.layout_no_wrap(label, egui::FontId::proportional(10.5), ink_on(color));
+                            let galley = p.layout_no_wrap(label, egui::FontId::proportional(10.5), config::black_or_white_on(color));
                             if galley.size().x + 8.0 <= r.width() {
-                                p.galley(r.center() - galley.size() / 2.0, galley, ink_on(color));
+                                p.galley(r.center() - galley.size() / 2.0, galley, config::black_or_white_on(color));
                             }
                         }
                         if resp.hover_pos().is_some_and(|pos| r.expand(1.0).contains(pos)) {
                             hover = Some(format!("{} ({})\n+{} µs .. +{} µs · {}\n{}\nClient-clock observation; a state ending does not establish worker success or its underlying cause.",
                                 s.label, s.name, s.start_us, s.end_us, humanize::dur((s.end_us - s.start_us) as f64),
-                                if s.cancelled { "Recorded cancellation" } else { "Recorded state end" }));
+                                if s.cancelled { "Recorded cancellation" } else if s.discarded { "Stopped by buck2 and discarded" } else { "Recorded state end" }));
                         }
                     }
                 }
@@ -1299,7 +1364,7 @@ fn det_activity_table(
                     let row = &rows[index - 1];
                     let (label, end) = if let Some(i) = row.span {
                         let s = &activity.spans[i];
-                        (s.label.as_str(), if s.cancelled { "Canceled" } else { "Ended" })
+                        (s.label.as_str(), if s.cancelled { "Canceled" } else if s.discarded { "Discarded" } else { "Ended" })
                     } else {
                         ("No recorded state", "Cause not recorded")
                     };
@@ -1346,6 +1411,14 @@ fn det_layout(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &mut Detail, out: &mut DetO
         .chain(DET_TIMING.iter())
         .copied()
         .collect();
+    if d.rec.pointer("/args/step").is_some() {
+        // A step of the command itself is no command that buck2 ran: it has no chronology,
+        // no stages and no output, only what the log says of it.
+        det_rows_grid(ui, tr, d, "header", &RowFilter::NotIn(&[]));
+        det_buttons(ui, cx, d, out);
+        det_raw_record(ui, d, "b");
+        return;
+    }
     det_rows_grid(ui, tr, d, "header", &RowFilter::In(&header));
     ui.separator();
     egui::CollapsingHeader::new("Chronological activity")
@@ -2472,9 +2545,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                                     egui::pos2((cx + w).min(r.right()), r.bottom()),
                                 ),
                                 0.0,
-                                // the strip is read against its legend, so execution is the
-                                // legend's colour here and not the action's own
-                                stage_color(si).unwrap_or_else(exec_total_color),
+                                stage_color(si),
                             );
                             cx += w;
                         }
@@ -2488,7 +2559,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         // measured", which is what it is.
                         None => {
                             p.rect_filled(r, 1.0, unmeasured_color());
-                            widgets::hatch(&p, r);
+                            widgets::hatch(&p, r, unmeasured_color());
                         }
                     },
                 }
@@ -2545,7 +2616,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 // them: input preparation by where the path's steps had it done.
                 let prepared = evidence.prepared();
                 for si in 0..detail::STAGE_N {
-                    let c = stage_color(si).unwrap_or_else(exec_total_color);
+                    let c = stage_color(si);
                     let name = detail::stage_chip(si, prepared);
                     ui.label(legend_entry(ui, '\u{25a0}', name, c))
                         .on_hover_text(detail::path_stage_hover(si, prepared));
@@ -3143,7 +3214,7 @@ mod tests {
 
     #[test]
     fn inputs_by_target_groups_direct_dependencies_by_the_target_that_produced_them() {
-        let path = crate::temp_path("inputs-by-target.json");
+        let (path, _scratch) = crate::scratch_path("inputs-by-target.json");
         let row = |name: &str, target: &str, out: &str| {
             format!(
                 r#"{{"ph":"X","cat":"recipe","name":"{name}","ts":0,"dur":10,"args":{{"target":"{target}"{out}}}}}"#
@@ -3207,7 +3278,6 @@ mod tests {
             events: Vec::new(),
         };
         let inputs = inputs_by_target(&tr, &b, link as usize);
-        std::fs::remove_file(&path).ok();
         assert_eq!(inputs.producers, 3);
         assert_eq!(
             inputs.groups,
@@ -3276,14 +3346,14 @@ mod tests {
         };
         let execution = SharePiece {
             us: 4_000_000,
-            color: exec_total_color(),
+            color: stage_color(exec),
             name: "execution",
             hatched: false,
             kind: ShareKind::Stage(exec),
         };
         let said = share_box(&execution, 12_000_000, &evidence, &about);
         assert_eq!(said.title, "Execution: 4.0 s (33% of this bar)");
-        assert_eq!(said.says, detail::STAGE_SAYS[exec]);
+        assert_eq!(said.says, detail::STAGES[exec].says);
         assert_eq!(
             said.lines,
             [["On RE workers", "4.0 s", "1", "3.0 s", "2.0 s", "1.0 s"]]
@@ -3320,7 +3390,7 @@ mod tests {
         assert_eq!(stage_bar_name(fetch, &local), "local input prep");
         assert_eq!(stage_bar_name(fetch, &remote), "worker input prep");
         for si in (0..detail::STAGE_N).filter(|si| *si != fetch) {
-            assert_eq!(stage_bar_name(si, &local), detail::STAGE_CHIP[si]);
+            assert_eq!(stage_bar_name(si, &local), detail::STAGES[si].chip);
         }
     }
 
@@ -3381,7 +3451,7 @@ mod tests {
         let mut remote = detail::PathEvidence::default();
         remote.add(0, &on_a_worker, Some(&worker_stages));
         let workers = piece(&remote, 45_000_000);
-        assert_eq!(workers.name, detail::STAGE_CHIP[fetch]);
+        assert_eq!(workers.name, detail::STAGES[fetch].chip);
         let said = share_box(&workers, 312_000_000, &remote, &about);
         assert_eq!(said.lines, [["On RE workers", "45 s", "1", "not recorded"]]);
     }
@@ -3389,26 +3459,20 @@ mod tests {
     #[test]
     fn bar_labels_stay_readable_on_every_colour_they_are_painted_on() {
         let mut backgrounds = vec![
-            exec_total_color(),
             colors::SIMULATED,
             stage_tail(),
             unmeasured_color(),
             egui::Color32::BLACK,
             egui::Color32::WHITE,
         ];
-        backgrounds.extend((0..detail::STAGE_N).filter_map(stage_color));
+        backgrounds.extend((0..detail::STAGE_N).map(stage_color));
         backgrounds.extend((0..config::CLASS_N).map(config::class_color));
         for bg in backgrounds {
             assert!(
-                config::contrast(ink_on(bg), bg) >= looks::READABLE,
+                config::contrast(config::black_or_white_on(bg), bg) >= looks::READABLE,
                 "label on {bg:?}"
             );
         }
-        assert_eq!(
-            ink_on(egui::Color32::from_gray(0x30)),
-            colors::PIECE_NAME_LIGHT,
-            "a dark segment gets light text"
-        );
     }
 
     #[test]
@@ -3552,41 +3616,166 @@ mod tests {
         assert!(stage_widths(&[], 640.0).is_empty());
     }
 
+    /// A view of the bar zoomed `times`, about the point `along` of the way across it.
+    fn zoomed(times: f64, along: f64) -> stagebar::BarState {
+        let whole = STAGE_BAR_UNITS as f64;
+        let vw = whole / times;
+        stagebar::BarState {
+            v0: (whole - vw) * along,
+            vw: Some(vw),
+        }
+    }
+
     #[test]
-    fn a_fitted_bar_is_laid_out_with_its_slivers_and_a_zoomed_one_in_true_proportion() {
+    fn a_zoomed_bar_is_the_fitted_bar_drawn_wider() {
         let values = [1, 999_998, 1];
-        let whole = 1_000_000;
         let bar = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(600.0, 22.0));
-        let fitted = stage_spans(&values, whole, &stagebar::BarState::default(), bar);
+        let fitted = stage_spans(&values, &stagebar::BarState::default(), bar);
         assert_eq!(
             fitted,
             vec![(10.0, 3.0), (13.0, 594.0), (607.0, 3.0)],
             "each sliver keeps its three points"
         );
-        // A view of the first hundred units of the million: six points to the unit.
-        let view = stagebar::BarState {
-            v0: 0.0,
-            vw: Some(100.0),
-        };
-        let zoomed = stage_spans(&values, whole, &view, bar);
-        assert_eq!(zoomed[0], (10.0, 6.0));
-        assert_eq!(zoomed[1].0, 16.0);
-        assert!(
-            zoomed[1].1 > 5_000_000.0,
-            "the large piece runs far past the bar: {zoomed:?}"
+        // Four times as wide about its left end: the bar begins where it did.
+        assert_eq!(
+            stage_spans(&values, &zoomed(4.0, 0.0), bar),
+            vec![(10.0, 12.0), (22.0, 2376.0), (2398.0, 12.0)]
+        );
+        // About its right end: the last sliver ends where the bar does, at 610.
+        assert_eq!(
+            stage_spans(&values, &zoomed(4.0, 1.0), bar),
+            vec![(-1790.0, 12.0), (-1778.0, 2376.0), (598.0, 12.0)]
+        );
+        // About its middle: what was at 310 is at 310.
+        assert_eq!(
+            stage_spans(&values, &zoomed(4.0, 0.5), bar),
+            vec![(-890.0, 12.0), (-878.0, 2376.0), (1498.0, 12.0)]
         );
     }
 
+    /// The first notch of the wheel does not take a sliver out of sight: however far the bar
+    /// is zoomed in, and about whichever point, each piece is at least as wide as it was.
     #[test]
-    fn the_unit_under_a_point_of_the_bar_is_of_the_piece_drawn_there() {
+    fn no_piece_gets_narrower_as_the_bar_is_zoomed_in() {
+        let bar = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(600.0, 22.0));
+        for values in [
+            vec![1, 999_998, 1],
+            vec![89_000, 2_400_000, 1, 430_000_000, 34, 13, 4_135],
+            vec![5; detail::STAGE_N],
+        ] {
+            for along in [0.0, 0.3, 1.0] {
+                let mut widths: Vec<f32> =
+                    stage_spans(&values, &stagebar::BarState::default(), bar)
+                        .iter()
+                        .map(|(_, width)| *width)
+                        .collect();
+                assert!(widths.iter().all(|width| *width >= 3.0), "{widths:?}");
+                let mut view = stagebar::BarState::default();
+                // as far in as the view goes, and a notch more
+                for notch in 0..60 {
+                    view.zoom_at(1.2, along, STAGE_BAR_UNITS);
+                    let now: Vec<f32> = stage_spans(&values, &view, bar)
+                        .iter()
+                        .map(|(_, width)| *width)
+                        .collect();
+                    for (piece, (was, is)) in widths.iter().zip(&now).enumerate() {
+                        assert!(
+                            is >= was,
+                            "piece {piece} of {values:?} went from {was} to {is} at notch {notch}"
+                        );
+                    }
+                    widths = now;
+                }
+                assert!(
+                    widths.iter().all(|width| *width > 600.0),
+                    "zoomed all the way in, each piece is wider than the bar: {widths:?}"
+                );
+            }
+        }
+    }
+
+    /// The wheel zooms about the pointer: the piece under it stays under it, a sliver at the
+    /// far end of the bar as well as any other.
+    #[test]
+    fn the_piece_under_the_pointer_stays_under_it_as_the_wheel_zooms() {
         let values = [1, 999_998, 1];
-        let spans = [(10.0, 3.0), (13.0, 594.0), (607.0, 3.0)];
-        // the middle of the first sliver, of the large piece and of the last sliver
-        assert_eq!(unit_at(&values, &spans, 11.5), Some(0.5));
-        assert_eq!(unit_at(&values, &spans, 310.0), Some(500_000.0));
-        assert_eq!(unit_at(&values, &spans, 608.5), Some(999_999.5));
-        assert_eq!(unit_at(&values, &spans, 9.0), None);
-        assert_eq!(unit_at(&values, &spans, 610.0), None);
+        let bar = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(600.0, 22.0));
+        // the middle of the first sliver, a place in the large piece, the middle of the last
+        for (pointer, piece) in [(11.5_f32, 0), (200.0, 1), (608.5, 2)] {
+            let along = f64::from((pointer - bar.left()) / bar.width());
+            let mut view = stagebar::BarState::default();
+            for notch in 0..40 {
+                view.zoom_at(1.25, along, STAGE_BAR_UNITS);
+                let (left, width) = stage_spans(&values, &view, bar)[piece];
+                assert!(
+                    left <= pointer && pointer <= left + width,
+                    "piece {piece} is at {left} and {width} wide at notch {notch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_mark_of_what_is_in_view_is_as_far_along_the_strip_as_the_view_is_along_the_bar() {
+        let strip = egui::Rect::from_min_size(egui::pos2(10.0, 30.0), egui::vec2(600.0, 8.0));
+        let at = |view: &stagebar::BarState| {
+            let mark = view_mark(view, strip);
+            assert_eq!((mark.top(), mark.bottom()), (30.0, 38.0));
+            (mark.left(), mark.width())
+        };
+        // a quarter of the bar in view: at its left end, in its middle, at its right end
+        assert_eq!(at(&zoomed(4.0, 0.0)), (10.0, 150.0));
+        assert_eq!(at(&zoomed(4.0, 0.5)), (235.0, 150.0));
+        assert_eq!(at(&zoomed(4.0, 1.0)), (460.0, 150.0));
+        // Zoomed far in, the mark is still wide enough to see, and still reaches each end.
+        assert_eq!(at(&zoomed(10_000.0, 0.0)), (10.0, 16.0));
+        assert_eq!(at(&zoomed(10_000.0, 1.0)), (594.0, 16.0));
+        assert_eq!(at(&zoomed(10_000.0, 0.5)), (302.0, 16.0));
+        // all of the bar: all of the strip
+        assert_eq!(at(&stagebar::BarState::default()), (10.0, 600.0));
+        // a strip narrower than the narrowest mark is all mark
+        let narrow = egui::Rect::from_min_size(egui::pos2(10.0, 30.0), egui::vec2(9.0, 8.0));
+        assert_eq!(view_mark(&zoomed(4.0, 0.5), narrow), narrow);
+    }
+
+    #[test]
+    fn a_drag_along_the_strip_moves_the_view_as_far_along_the_bar() {
+        let whole = STAGE_BAR_UNITS as f64;
+        let quarter = zoomed(4.0, 0.0);
+        let moved = |view: &stagebar::BarState, to: MarkTo| {
+            let moved = view_moved(view, 600.0, 150.0, to);
+            assert_eq!(moved.vw, Some(whole / 4.0), "the view stays as wide");
+            moved.v0
+        };
+        // The mark has 450 points to go, and the view three quarters of the bar.
+        assert_eq!(moved(&quarter, MarkTo::By(112.5)), 0.1875 * whole);
+        assert_eq!(moved(&quarter, MarkTo::By(450.0)), 0.75 * whole);
+        // never past an end of the bar
+        assert_eq!(moved(&quarter, MarkTo::By(9_000.0)), 0.75 * whole);
+        assert_eq!(moved(&quarter, MarkTo::By(-9_000.0)), 0.0);
+        assert_eq!(moved(&zoomed(4.0, 1.0), MarkTo::By(-450.0)), 0.0);
+        // A press puts the middle of the mark where it was made.
+        assert_eq!(moved(&quarter, MarkTo::Middle(300.0)), 0.375 * whole);
+        assert_eq!(moved(&quarter, MarkTo::Middle(0.0)), 0.0);
+        assert_eq!(moved(&quarter, MarkTo::Middle(600.0)), 0.75 * whole);
+        // a strip that is all mark has nowhere to move it
+        assert_eq!(view_moved(&quarter, 16.0, 16.0, MarkTo::By(5.0)).v0, 0.0);
+        // Zoomed far in, the mark is wider than the view's share of the strip. It still goes
+        // as far as the pointer that drags it: half of the way that the mark can go takes
+        // the view half of the way that it can go.
+        let deep = zoomed(10_000.0, 0.0);
+        let half = view_moved(&deep, 600.0, 16.0, MarkTo::By(292.0));
+        assert_eq!(half.v0, (whole - whole / 10_000.0) / 2.0);
+
+        assert_eq!(in_view_says(&quarter), "0% to 25% across the bar");
+        assert_eq!(
+            in_view_says(&zoomed(4.0, 1.0)),
+            "75% to 100% across the bar"
+        );
+        assert_eq!(
+            in_view_says(&stagebar::BarState::default()),
+            "0% to 100% across the bar"
+        );
     }
 
     #[test]

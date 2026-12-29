@@ -40,11 +40,14 @@ use crate::materialize::materializer::ReadLease;
 use crate::output_size::OutputSize;
 use crate::re::remote_action_result::ReMetadataTiming;
 
-fn command_execution_error_proto(
+pub(crate) fn command_execution_error_proto(
     stage: &str,
     error: &buck2_error::Error,
 ) -> buck2_data::command_execution::Error {
     buck2_data::command_execution::Error {
+        re_error_info: error
+            .find_typed_context::<crate::re::error::RemoteExecutionError>()
+            .and_then(|e| e.re_error_info.clone()),
         stage: stage.to_owned(),
         error: format!("{error:#}"),
         tags: error.tags().iter().map(|t| *t as i32).collect(),
@@ -286,29 +289,11 @@ pub struct CommandExecutionResult {
     /// Data about time spent waiting (not on critical path) during command execution.
     pub waiting_data: WaitingData,
 
-    /// The outputs on this machine's disk, held for the readers that come after the run, the
-    /// cache upload among them. `None` when the run did not report its outputs, or from an
-    /// executor whose outputs are not on this machine's disk.
-    pub held_outputs: Option<HeldOutputs>,
-}
-
-/// A run's outputs on disk, under a lease for their readers.
-#[derive(Debug)]
-pub struct HeldOutputs {
-    pub lease: ReadLease,
-    /// Where a content-based output among them is.
-    pub content_based_at: ContentBasedOutputsAt,
-}
-
-/// Where a local run leaves a content-based output, which it writes at a placeholder path since
-/// the content path is known only once the content is hashed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ContentBasedOutputsAt {
-    /// At the placeholder path: the disk-state core's, whose consumers find content by digest.
-    WrittenPath,
-    /// At its content path, published there: the deferred core's, whose consumers copy from the
-    /// declared path, and which keeps no reader out of the placeholder.
-    ContentPath,
+    /// The lease over the outputs on this machine's disk, where the run wrote them, held for
+    /// the readers that come after the run, the cache upload among them. `None` when the run
+    /// did not report its outputs, or from an executor whose outputs are not on this machine's
+    /// disk.
+    pub held_outputs: Option<ReadLease>,
 }
 
 impl CommandExecutionResult {
@@ -397,10 +382,7 @@ impl CommandExecutionResult {
             &'a ArtifactValue,
         )>,
     > + 'a {
-        let at_written_path = self
-            .held_outputs
-            .as_ref()
-            .is_some_and(|held| held.content_based_at == ContentBasedOutputsAt::WrittenPath);
+        let at_written_path = self.held_outputs.is_some();
         self.outputs.iter().map(move |(output, value)| {
             let has_content_based_path = output.has_content_based_path();
             let resolved = output.as_ref().resolve(

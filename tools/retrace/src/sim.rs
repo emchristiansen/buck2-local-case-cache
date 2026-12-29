@@ -30,6 +30,7 @@ use crate::analyses::UploadSub;
 use crate::analyses::fmt_dur;
 use crate::dag::Dag;
 use crate::dag::DagBundle;
+use crate::dag::longest_to_each_node;
 use crate::transfer::TransferBytes;
 use crate::transfer::transfer_delta;
 
@@ -148,9 +149,9 @@ pub fn sim_input(b: &DagBundle, x: &Extras) -> SimInput {
 /// structure as `dag`). One forward pass over the topological ids.
 pub struct Replay {
     pub cp_us: i64,
-    pub t1_us: i64,
 }
 
+#[cfg(test)]
 pub fn replay(dag: &Dag, w: &[i64]) -> Replay {
     replay_cancellable(dag, w, &|| false).expect("an uncancelled replay completes")
 }
@@ -199,6 +200,7 @@ pub fn admission_coverage(si: &SimInput) -> (usize, usize) {
 
 /// Weights with one recorded stage removed from every node that has it.
 /// Returns the weights and how many nodes changed.
+#[cfg(test)]
 pub fn w_zero_stage(si: &SimInput, pick: impl Fn(&Stages) -> i64) -> (Vec<i64>, usize) {
     w_zero_stage_cancellable(si, pick, &|| false).expect("an uncancelled weight scan completes")
 }
@@ -255,17 +257,8 @@ pub(crate) fn w_zero_stage_where_cancellable(
     })
 }
 
-/// Weights with every queue wait capped at `cap_us`.
-pub fn w_queue_cap(si: &SimInput, cap_us: i64) -> (Vec<i64>, usize) {
-    w_zero_stage(si, |st| (st.queue_us.unwrap_or(0) - cap_us).max(0))
-}
-
 /// Weights with the recorded input-upload permit wait removed from
 /// every node that measured one (instrumented captures only).
-pub fn w_zero_permit_wait(si: &SimInput) -> (Vec<i64>, usize) {
-    w_zero_permit_wait_cancellable(si, &|| false).expect("an uncancelled weight scan completes")
-}
-
 pub(crate) fn w_zero_permit_wait_cancellable(
     si: &SimInput,
     cancelled: &impl Fn() -> bool,
@@ -300,6 +293,7 @@ fn w_free_admission_cancellable(
 
 /// Weights with recorded fetch/upload stages replaced by a modeled
 /// transfer at `bps`, replayed over the recorded dependency DAG.
+#[cfg(test)]
 pub fn w_bandwidth(si: &SimInput, bps: i64) -> (Vec<i64>, usize) {
     w_bandwidth_cancellable(si, bps, &|| false).expect("an uncancelled weight scan completes")
 }
@@ -328,39 +322,10 @@ fn w_bandwidth_cancellable(
 
 /// Weights with every recorded non-execution band removed, retaining
 /// recorded current execution as a floor when counters overlap.
+#[cfg(test)]
 pub fn w_execute_only(si: &SimInput) -> (Vec<i64>, usize) {
     weights_cancellable(si, &|| false, |i| non_execution_weight(si, i))
         .expect("an uncancelled weight scan completes")
-}
-
-/// (preparation nodes priced from logical bytes, nodes with preparation).
-pub fn fetch_pricing_coverage(si: &SimInput) -> (usize, usize) {
-    let mut priced = 0;
-    let mut preparation = 0;
-    for (i, st) in si.stages.iter().enumerate() {
-        if st.is_some_and(|s| s.materialize_us > 0) {
-            preparation += 1;
-            priced += usize::from(si.bytes_in[i] > 0);
-        }
-    }
-    (priced, preparation)
-}
-
-/// How many staged nodes carry a client input upload, and how many of
-/// those the capture priced with a recorded batch size rather than the
-/// declared input size.
-pub fn upload_pricing_coverage(si: &SimInput) -> (usize, usize) {
-    let mut priced = 0usize;
-    let mut recorded = 0usize;
-    for (i, st) in si.stages.iter().enumerate() {
-        if st.is_some_and(|s| s.input_upload_us > 0) {
-            priced += 1;
-            if si.iu_bytes[i].is_some() && si.iu_invalid[i] & UploadSub::BYTES == 0 {
-                recorded += 1;
-            }
-        }
-    }
-    (priced, recorded)
 }
 
 /// The assumption every bandwidth row rests on, with this capture's
@@ -384,6 +349,7 @@ fn upload_pricing_note(
 
 /// Nearest-rank p50 of the recorded queue waits (`None` when no node
 /// carries a queue stage).
+#[cfg(test)]
 pub fn queue_p50(si: &SimInput) -> Option<i64> {
     let mut q: Vec<i64> = si
         .stages
@@ -479,7 +445,7 @@ pub fn standard_whatifs_cancellable(
         if let Some(value) = stage.and_then(|s| s.queue_us) {
             queue_values.push(value);
         }
-        let scenario_fields: [&[u16]; 5] = [
+        let scenario_fields: [&[u32]; 5] = [
             &[Stages::MATERIALIZE],
             &[Stages::INPUT_UPLOAD],
             &[Stages::UPLOAD, Stages::RESULT_WAIT, Stages::DOWNLOAD],
@@ -831,30 +797,15 @@ impl ReplayScratch {
     ) -> Option<Replay> {
         #[cfg(test)]
         REPLAYS.with(|replays| replays.set(replays.get() + 1));
-        let mut cp = 0;
-        let mut t1 = 0i64;
-        for (i, &weight) in w.iter().enumerate() {
-            if i.is_multiple_of(4096) && cancelled() {
-                return None;
-            }
-            let mut parent = 0;
-            for (k, &p) in dag.preds[dag.pred_off[i] as usize..dag.pred_off[i + 1] as usize]
-                .iter()
-                .enumerate()
-            {
-                if k > 0 && k.is_multiple_of(16384) && cancelled() {
-                    return None;
-                }
-                parent = parent.max(self.longest[p as usize]);
-            }
-            self.longest[i] = weight.saturating_add(parent);
-            cp = cp.max(self.longest[i]);
-            t1 = t1.saturating_add(weight);
-        }
-        Some(Replay {
-            cp_us: cp,
-            t1_us: t1,
-        })
+        let (cp_us, _) = longest_to_each_node(
+            w,
+            &dag.pred_off,
+            &dag.preds,
+            &mut self.longest,
+            |_, _| {},
+            cancelled,
+        )?;
+        Some(Replay { cp_us })
     }
 
     pub(crate) fn savings_at(
@@ -883,32 +834,14 @@ impl ReplayScratch {
         #[cfg(test)]
         REPLAYS.with(|replays| replays.set(replays.get() + 1));
         self.best_pred.resize(w.len(), u32::MAX);
-        let mut cp = 0i64;
-        let mut end = None;
-        for (i, &weight) in w.iter().enumerate() {
-            if i.is_multiple_of(4096) && cancelled() {
-                return None;
-            }
-            let ps = &dag.preds[dag.pred_off[i] as usize..dag.pred_off[i + 1] as usize];
-            let mut m = 0i64;
-            let mut bp = u32::MAX;
-            for (k, &j) in ps.iter().enumerate() {
-                // A single join can have millions of predecessors.
-                if k > 0 && k.is_multiple_of(16384) && cancelled() {
-                    return None;
-                }
-                if self.longest[j as usize] > m {
-                    m = self.longest[j as usize];
-                    bp = j;
-                }
-            }
-            self.longest[i] = weight.saturating_add(m);
-            self.best_pred[i] = bp;
-            if self.longest[i] > cp {
-                cp = self.longest[i];
-                end = Some(i as u32);
-            }
-        }
+        let (cp, end) = longest_to_each_node(
+            w,
+            &dag.pred_off,
+            &dag.preds,
+            &mut self.longest,
+            |node, pred| self.best_pred[node] = pred,
+            cancelled,
+        )?;
         let mut path = Vec::new();
         let mut cur = end;
         let mut visited = 0usize;
@@ -1038,16 +971,14 @@ impl<'a> GreedyCascade<'a> {
     }
 
     /// Action-node ids of the current representative critical path.
+    #[cfg(test)]
     pub fn path(&self) -> &[u32] {
         &self.path
     }
 
+    #[cfg(test)]
     pub fn weights(&self) -> &[i64] {
         &self.w
-    }
-
-    pub fn into_weights(self) -> Vec<i64> {
-        self.w
     }
 
     /// Like `next`, but cancellation terminates the iterator. An interrupted
@@ -1155,30 +1086,18 @@ impl Iterator for GreedyCascade<'_> {
 /// a multi-million-node DAG must not clone the weight vector each
 /// step). Sim-vs-sim: `base_cp` must be `replay(dag, w).cp_us`, never
 /// the measured wall.
+#[cfg(test)]
 pub fn savings_at(dag: &Dag, w: &mut [i64], base_cp: i64, node: u32, scaled: i64) -> i64 {
-    savings_at_cancellable(dag, w, base_cp, node, scaled, &|| false)
+    ReplayScratch::new(w.len())
+        .savings_at(dag, w, base_cp, node, scaled, &|| false)
         .expect("an uncancelled replay completes")
-}
-
-pub fn savings_at_cancellable(
-    dag: &Dag,
-    w: &mut [i64],
-    base_cp: i64,
-    node: u32,
-    scaled: i64,
-    cancelled: &impl Fn() -> bool,
-) -> Option<i64> {
-    if cancelled() {
-        return None;
-    }
-    ReplayScratch::new(w.len()).savings_at(dag, w, base_cp, node, scaled, cancelled)
 }
 
 /// What one override in a stacked scenario is still buying, given all
 /// the others: the CP with `group` reverted, minus the scenario CP.
 /// `group` is the `(node, base_us)` pairs that override edited, so
 /// reverting restores the weights the rest of the scenario stands on.
-/// Mutates `w` in place and restores it, as [`savings_at`] does.
+/// Mutates `w` in place and restores it.
 ///
 /// Marginal rather than standalone because overlapping steps share
 /// their savings: two overrides on one chain each worth 66s alone are
@@ -1186,10 +1105,6 @@ pub fn savings_at_cancellable(
 /// scenario total. Zero means reverting this override would not lengthen
 /// the scenario CP. Path membership alone cannot decide that: reverting
 /// an override on a currently off-path action may make its branch critical.
-pub fn marginal_at(dag: &Dag, w: &mut [i64], cp: i64, group: &[(u32, i64)]) -> i64 {
-    marginal_at_cancellable(dag, w, cp, group, &|| false).expect("an uncancelled replay completes")
-}
-
 pub fn marginal_at_cancellable(
     dag: &Dag,
     w: &mut [i64],
@@ -1208,7 +1123,12 @@ pub fn marginal_at_cancellable(
     r.map(|r| r.cp_us - cp)
 }
 
-/// The [`marginal_at`] group for an override that rewrote every weight
+#[cfg(test)]
+pub fn marginal_at(dag: &Dag, w: &mut [i64], cp: i64, group: &[(u32, i64)]) -> i64 {
+    marginal_at_cancellable(dag, w, cp, group, &|| false).expect("an uncancelled replay completes")
+}
+
+/// The [`marginal_at_cancellable`] group for an override that rewrote every weight
 /// rather than one action's: the nodes whose scenario weight `w` still
 /// differs from `measured`, minus the ones `pinned` by a per-step
 /// override. Those belong to their own row, and reverting them here
@@ -1249,13 +1169,15 @@ pub struct CpRankReport {
 /// until the longest path that avoids it takes over, and that shadow
 /// path cannot be read off any duration table. One pass over the graph
 /// finds every step's shadow path; no step costs a replay of its own.
-pub fn cp_rank(b: &DagBundle) -> CpRankReport {
-    cp_rank_topk(b, usize::MAX)
-}
-
-/// The `topk` first rows of [`cp_rank`], with the same numbers.
+/// Only the `topk` first rows are kept; their numbers are those of the whole ranking.
 pub fn cp_rank_topk(b: &DagBundle, topk: usize) -> CpRankReport {
     cp_rank_topk_cancellable(b, topk, &|| false).expect("an uncancelled ranking completes")
+}
+
+/// Every row of [`cp_rank_topk`].
+#[cfg(test)]
+pub fn cp_rank(b: &DagBundle) -> CpRankReport {
+    cp_rank_topk(b, usize::MAX)
 }
 
 /// [`cp_rank_topk`] for a caller that may lose interest: a cancelled ranking
@@ -1463,7 +1385,7 @@ pub fn simulate_node(b: &DagBundle, node: u32, w_node: i64, label: &str) -> Node
 /// One stacked scenario: `base` is the weight vector every per-action
 /// override is applied to (the measured weights, or a whole-graph
 /// transform of them such as free admission). `groups[k]` is override
-/// `k`'s `(node, base_us)` pairs in the shape [`marginal_at`] reverts,
+/// `k`'s `(node, base_us)` pairs in the shape [`marginal_at_cancellable`] reverts,
 /// so a row's marginal restores the weights the rest of the scenario
 /// stands on, never the measured ones. Building the groups and applying
 /// the edits from one vector is what keeps the two from disagreeing.
@@ -1477,6 +1399,7 @@ pub struct Stacked {
 
 /// `overrides` is `(act index, weight)`. `build_full` creates one node per
 /// action; defensive support for hand-built DAGs moves all associated nodes.
+#[cfg(test)]
 pub fn stack_overrides(
     b: &DagBundle,
     base: Vec<i64>,
@@ -1959,7 +1882,9 @@ mod tests {
         let mut weights = b.dag.weight_us.clone();
         let node = b.dag.cp_path[0];
         assert!(
-            savings_at_cancellable(&b.dag, &mut weights, b.dag.cp, node, 0, &|| true).is_none()
+            ReplayScratch::new(weights.len())
+                .savings_at(&b.dag, &mut weights, b.dag.cp, node, 0, &|| true)
+                .is_none()
         );
         assert_eq!(weights, b.dag.weight_us);
         assert!(
@@ -2323,7 +2248,7 @@ mod tests {
             assert_eq!(cascade.cp_us(), 0);
             assert!(cascade.path().is_empty());
             assert!(cascade.next().is_none());
-            assert_eq!(cascade.into_weights(), empty.weight_us);
+            assert_eq!(cascade.weights(), empty.weight_us);
         }
     }
 
@@ -2386,7 +2311,19 @@ mod tests {
         assert_eq!(b.dag.cp, 1150, "baseline CP is the a->b->d chain");
         let r = replay(&b.dag, &si.base);
         assert_eq!(r.cp_us, b.dag.cp);
-        assert_eq!(r.t1_us, b.dag.t1);
+    }
+
+    #[test]
+    fn a_first_step_that_takes_no_time_is_on_the_measured_path_and_on_no_replayed_one() {
+        // Two actions that take no time, one of 7 that waits for both and names the second
+        // of them first, and one that takes no time and waits for that.
+        let b = crate::dag::bundle_of_nodes(
+            &[0, 0, 7, 0],
+            &[vec![], vec![], vec![1, 0], vec![2]],
+            &[false; 4],
+        );
+        assert_eq!((b.dag.cp, &b.dag.cp_path[..]), (7, &[1, 2][..]));
+        assert_eq!(replay_path(&b.dag, &b.dag.weight_us), (7, vec![2]));
     }
 
     #[test]

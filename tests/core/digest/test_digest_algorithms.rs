@@ -159,7 +159,7 @@ async fn incremental_lines(buck: &Buck) -> anyhow::Result<usize> {
 
 /// The paths the materializer has a record of.
 async fn materializer_paths(buck: &Buck) -> anyhow::Result<Vec<String>> {
-    let list = buck.audit(&["deferred-materializer", "list"]).await?;
+    let list = buck.audit(&["materializer", "list"]).await?;
     Ok(list
         .stdout
         .lines()
@@ -231,12 +231,20 @@ async fn restart(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(extra_buck_config = [("buck2", "digest_algorithms", "BLAKE3")])]
+#[buck_test(
+    extra_buck_config = [("buck2", "digest_algorithms", "BLAKE3")],
+    // The reloaded dep-file entry is served out of the outputs the previous daemon left on disk.
+    strict_leases = false,
+)]
 async fn test_restart_blake3(buck: &Buck) -> anyhow::Result<()> {
     restart(buck).await
 }
 
-#[buck_test(extra_buck_config = [("buck2", "digest_algorithms", "SHA256")])]
+#[buck_test(
+    extra_buck_config = [("buck2", "digest_algorithms", "SHA256")],
+    // As above: the reloaded dep-file entry is served out of outputs left on disk.
+    strict_leases = false,
+)]
 async fn test_restart_sha256(buck: &Buck) -> anyhow::Result<()> {
     restart(buck).await
 }

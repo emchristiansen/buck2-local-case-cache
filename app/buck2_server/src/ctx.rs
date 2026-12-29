@@ -42,6 +42,7 @@ use buck2_build_signals::env::CriticalPathBackendName;
 use buck2_build_signals::env::HasCriticalPathBackend;
 use buck2_certs::validate::CertState;
 use buck2_cli_proto::ClientContext;
+use buck2_cli_proto::CommandOrigin;
 use buck2_cli_proto::CommonBuildOptions;
 use buck2_cli_proto::ConfigOverride;
 use buck2_cli_proto::client_context::ExitWhen;
@@ -97,6 +98,7 @@ use buck2_execute::materialize::materializer::Materializer;
 use buck2_execute::materialize::materializer::SetMaterializer;
 use buck2_execute::re::client::RemoteExecutionClient;
 use buck2_execute::re::invocation_re_settings::InvocationReSettings;
+use buck2_execute::re::invocation_re_settings::RE_BUDGET_ENTITY_OVERRIDE_KEY;
 use buck2_execute::re::invocation_re_settings::RE_USE_CASE_OVERRIDE_KEY;
 use buck2_execute::re::invocation_re_settings::SetInvocationReSettings;
 use buck2_execute::re::invocation_re_settings::invocation_re_use_case;
@@ -104,7 +106,7 @@ use buck2_execute::re::manager::ReConnectionHandle;
 use buck2_execute::re::manager::ReConnectionObserver;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_execute_impl::executors::worker::WorkerPool;
-use buck2_execute_impl::materializers::deferred::clean_stale::CleanStaleConfig;
+use buck2_execute_impl::materializer::clean_stale_policy::CleanStaleConfig;
 use buck2_file_watcher::dep_files::SetDepFileCache;
 use buck2_file_watcher::file_watcher::SyncOutcome;
 use buck2_file_watcher::mergebase::Mergebase;
@@ -151,6 +153,7 @@ use buck2_util::early_command_timing::EarlyCommandTimingBuilder;
 use buck2_util::early_command_timing::FILE_WATCHER_WAIT;
 use buck2_util::truncate::truncate_container;
 use buck2_validation::enabled_optional_validations_key::SetEnabledOptionalValidations;
+use dice::Dice;
 use dice::DiceComputations;
 use dice::DiceData;
 use dice::DiceTransactionUpdater;
@@ -320,6 +323,9 @@ pub struct ServerCommandContext<'a> {
     /// Daemon uuid passed in from the client side to detect nested invocation.
     pub(crate) daemon_uuid_from_client: Option<String>,
 
+    /// The tenant instance whose action ran the client, when that daemon reported one.
+    daemon_tenant_instance_id_from_client: Option<String>,
+
     /// Command named passed from the CLI
     pub(crate) command_name: String,
 
@@ -331,6 +337,7 @@ pub struct ServerCommandContext<'a> {
 
     /// The client's `CODING_AGENT_METADATA`, for its local tests.
     client_coding_agent_metadata: Option<String>,
+    pub(crate) command_origin: CommandOrigin,
 
     cancellations: &'a CancellationContext,
 
@@ -339,6 +346,10 @@ pub struct ServerCommandContext<'a> {
     exit_when: ExitWhen,
 
     command_start: Instant,
+
+    /// Declared after `base_context`, whose drop takes this command out of the active commands:
+    /// two commands that end together then cannot each see the other still running.
+    _purge_decoded_rows: PurgeDecodedRowsWhenIdle,
 }
 
 impl<'a> ServerCommandContext<'a> {
@@ -455,6 +466,8 @@ impl<'a> ServerCommandContext<'a> {
             base_context.events.instant_event(observed);
         }
 
+        let purge_decoded_rows =
+            PurgeDecodedRowsWhenIdle(base_context.tenant.dice_manager.unsafe_dice().dupe());
         Ok(ServerCommandContext {
             base_context,
             buck_settings,
@@ -482,15 +495,18 @@ impl<'a> ServerCommandContext<'a> {
             heartbeat_guard_handle: Some(heartbeat_guard_handle),
             paging_manager,
             daemon_uuid_from_client: client_context.daemon_uuid.clone(),
+            daemon_tenant_instance_id_from_client: client_context.daemon_tenant_instance_id.clone(),
             command_name: client_context.command_name.clone(),
             sanitized_argv: client_context.sanitized_argv.clone(),
             agent_context: client_context.agent_context.clone(),
             client_coding_agent_metadata: client_context.coding_agent_metadata.clone(),
+            command_origin: client_context.command_origin(),
             debugger_handle,
             cancellations,
             preemptible: client_context.preemptible(),
             exit_when: client_context.exit_when(),
             command_start,
+            _purge_decoded_rows: purge_decoded_rows,
         })
     }
 
@@ -743,21 +759,38 @@ async fn check_project_ignore(
 }
 
 impl ServerCommandContext<'_> {
+    /// Whether an action of a command on this tenant instance ran the client. A daemon serves
+    /// several tenants under one id, and a command run by another tenant's action waits here
+    /// like any other client.
     fn is_nested_invocation(&self) -> bool {
         self.daemon_uuid_from_client
             .as_ref()
             .is_some_and(|uuid| uuid == &self.base_context.daemon.daemon_id.to_string())
+            && self
+                .daemon_tenant_instance_id_from_client
+                .as_ref()
+                .is_none_or(|instance| {
+                    let generation = &self.base_context.tenant.generation;
+                    instance
+                        == &tenant_instance_id(
+                            &self.base_context.daemon.daemon_id.to_string(),
+                            &generation.key().telemetry_id(),
+                            generation.number(),
+                        )
+                })
     }
 
-    pub(crate) async fn with_shared_command_lock<Fut: Future + Send>(
+    pub(crate) async fn with_command_lock<Fut: Future + Send>(
         &self,
+        exclusive_cmd: Option<String>,
         exec: Fut,
     ) -> Fut::Output {
         self.base_context
             .tenant
             .dice_manager
-            .with_shared_command_lock(
+            .with_command_lock(
                 DispatcherEvents(self.events().dupe()),
+                exclusive_cmd,
                 self.is_nested_invocation(),
                 exec,
             )
@@ -1100,6 +1133,9 @@ impl DiceCommandUpdater<'_, '_> {
             enable_miniperf,
             re_cancel_on_estimated_queue_time_exceeds,
             re_fallback_on_estimated_queue_time_exceeds,
+            re_fallback_on_over_quota: remote_execution
+                .fallback_on_over_quota(&mut buckconfig)?
+                .unwrap_or_default(),
             re_affinity_sketch_min_input_bytes,
         };
 
@@ -1153,16 +1189,14 @@ impl DiceCommandUpdater<'_, '_> {
             .action_cache
             .default_allow_upload(&mut buckconfig)?;
 
-        // A write whose content the CAS already has is declared as a CAS download, so its bytes
-        // then exist nowhere but the CAS. That pays only when the content would not have gone to
-        // the output path right away (`defer_write_actions`); a hit trades a write for a download
-        // otherwise, and the knob decides. A copy of a source file asks on the core's terms, not
-        // the knob's (`buck2_action_impl`'s `cas_probe::probes_copies`).
+        // A write whose content the CAS already has is not made, so its bytes then exist nowhere
+        // but the CAS. That pays only when the content would not have gone to the output path
+        // right away (`defer_write_actions`); a hit trades a write for a download otherwise, and
+        // the knob decides.
         let repo = self.cmd_ctx.base_context.repo();
-        run_action_knobs.defer_write_actions = repo.materializer_defers_writes;
+        run_action_knobs.defer_write_actions = repo.defer_write_actions;
         let write_actions = &invocation_settings.write_actions;
-        run_action_knobs.write_cas_probe =
-            write_actions.cas_probe() && repo.materializer_defers_writes;
+        run_action_knobs.write_cas_probe = write_actions.cas_probe() && repo.defer_write_actions;
         run_action_knobs.write_action_cache = write_actions.cache();
         run_action_knobs.write_action_cache_populate = write_actions.cache_populate();
         run_action_knobs.cross_config_lookup_on_stale_entry = invocation_settings
@@ -1225,6 +1259,10 @@ impl DiceCommandUpdater<'_, '_> {
 
         let override_use_case =
             root_config.parse::<RemoteExecutorUseCase>(RE_USE_CASE_OVERRIDE_KEY)?;
+        let override_budget_entity = root_config
+            .get(RE_BUDGET_ENTITY_OVERRIDE_KEY)
+            .filter(|v| !v.is_empty())
+            .map(Arc::from);
         // Computed from the root config here rather than read through dice by whoever needs it:
         // the override key is one dice deliberately cannot see (`CONFIGS_INVISIBLE_TO_DICE`, so
         // that changing it does not invalidate dice state), and this is where it is visible.
@@ -1234,8 +1272,9 @@ impl DiceCommandUpdater<'_, '_> {
             .daemon
             .re_client_manager
             .cas_configured();
+        let re_use_case_when_unspecified = RemoteExecutorUseCase::buck2_default();
         let invocation_re_settings = InvocationReSettings {
-            use_case: invocation_re_use_case(root_config)?,
+            use_case: invocation_re_use_case(root_config, re_use_case_when_unspecified)?,
             cas_configured,
             may_probe_cas: cas_configured
                 && self.execution_strategy != ExecutionStrategy::LocalOnly
@@ -1269,12 +1308,25 @@ impl DiceCommandUpdater<'_, '_> {
             self.materialize_failed_inputs,
             self.materialize_failed_outputs,
             override_use_case,
+            override_budget_entity,
+            re_use_case_when_unspecified,
             invocation_re_settings.use_case,
             self.cmd_ctx.base_context.daemon.memory_tracker.dupe(),
             self.cmd_ctx.base_context.repo().incremental_db_state.dupe(),
             output_trees_download_config.dupe(),
             self.cmd_ctx.base_context.daemon.daemon_id.dupe(),
             self.cmd_ctx.base_context.daemon.user_version.clone(),
+            tenant_instance_id(
+                &self.cmd_ctx.base_context.daemon.daemon_id.to_string(),
+                &self
+                    .cmd_ctx
+                    .base_context
+                    .tenant
+                    .generation
+                    .key()
+                    .telemetry_id(),
+                self.cmd_ctx.base_context.tenant.generation.number(),
+            ),
         )));
         data.set_blocking_executor(self.cmd_ctx.base_context.repo().blocking_executor.dupe());
         data.set_http_client(self.cmd_ctx.base_context.daemon.http_client.dupe());
@@ -1459,6 +1511,18 @@ impl Drop for ServerCommandContext<'_> {
     }
 }
 
+/// Drops the decoded rows that restored heaps keep once no command is running. Commands share
+/// the rows, so the last one to end drops them.
+struct PurgeDecodedRowsWhenIdle(Arc<Dice>);
+
+impl Drop for PurgeDecodedRowsWhenIdle {
+    fn drop(&mut self) {
+        if crate::active_commands::active_commands().is_empty() {
+            self.0.purge_decoded_rows();
+        }
+    }
+}
+
 #[async_trait]
 impl ServerCommandContextTrait for ServerCommandContext<'_> {
     fn buck_settings(&self) -> &BuckSettings {
@@ -1567,14 +1631,6 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
             self.base_context.repo().io.name().to_owned(),
         );
 
-        metadata.insert(
-            "materializer".to_owned(),
-            self.base_context
-                .repo()
-                .materializer_implementation
-                .to_owned(),
-        );
-
         if let Some(originating_cgroup) = &self.base_context.daemon.daemon_originating_cgroup {
             metadata.insert(
                 "daemon_originating_cgroup".to_owned(),
@@ -1615,6 +1671,11 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
         if let Some(agent_identity) = buck2_events::metadata::agent_identity_from_env() {
             metadata.insert("daemon_agent_identity_from_env".to_owned(), agent_identity);
         }
+
+        metadata.insert(
+            "re_command_origin".to_owned(),
+            self.command_origin.as_str_name().to_owned(),
+        );
 
         if let Some(oncall) = &self.oncall {
             metadata.insert("oncall".to_owned(), oncall.clone());

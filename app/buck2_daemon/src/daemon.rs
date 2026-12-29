@@ -9,6 +9,7 @@
  */
 
 use std::fs::File;
+use std::io;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
@@ -248,9 +249,9 @@ fn verify_buck_out_dir(paths: &InvocationPaths) -> buck2_error::Result<()> {
 #    http://www.brynosaurus.com/cachedir/
 "#;
 
-    if let Some(mut file) =
-        fs_util::create_file_if_not_exists(path.join(ForwardRelativePath::new("CACHEDIR.TAG")?))?
-    {
+    if let Some(mut file) = fs_util::create_file_if_not_exists(
+        path.join(ForwardRelativePath::unchecked_new("CACHEDIR.TAG")),
+    )? {
         file.write_all(CACHEDIR_TAG_CONTENTS.as_bytes())?;
     }
 
@@ -612,7 +613,8 @@ impl DaemonCommand {
                 }
                 reason = shutdown_future => {
                     let reason = reason.as_deref().unwrap_or("no reason available");
-                    eprintln!("server forced shutdown: {}", reason);
+                    let _ignored =
+                        writeln!(io::stderr().lock(), "server forced shutdown: {}", reason);
                     Ok(())
                 },
             }

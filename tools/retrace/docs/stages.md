@@ -39,6 +39,8 @@ single array everything else is parallel to.
 | 14 | `cas_artifact_us` | CAS artifact preparation | client |
 | 15 | `local_finalize_outputs_us` | local output finalization | client |
 | 16 | `local_cache_check_us` | local cache check | client |
+| 17 | `memory_hold_us` | held back by buck2 (memory pressure) | buck2's scheduler |
+| 18 | `discarded_run_us` | a run that buck2 stopped and discarded | client |
 
 \* band 4 flips to "measured by this machine's materializer" when the
 action ran locally: a local action's input fetch is this machine writing
@@ -85,16 +87,15 @@ the hash counter. Legacy or other sources retain the generic **hashing** label.
 These phases require the corresponding producer instrumentation. Older captures do
 not gain invented zeros or intervals; a new conversion cannot recover unrecorded spans.
 
-`execute_us` paints in the action's build-type colour where one action is drawn:
-in the timeline and in the action's detail popup. In the critical path's strip,
-legend and composition bar it is read against the other stages, and paints in one
-green (`[colors.ui] execution_total`). Under the `color-vision-deficiency` scheme it
-has that one colour in the action's detail popup too, because a build type's colour
-there is also a stage's; `execution_total` names it, unless `[colors.stage] execute_us`
-does. For the same reason a step of the critical path that has no stage counters,
-which the strip otherwise fills with its build type's colour, is hatched as "not
-measured" under that scheme. It measures command
-elapsed time, not necessarily productive CPU time. Other counters describe
+`execute_us` paints in one green in every stage bar and legend, whatever kind of
+action it is the execution of: in an action's detail popup, and in the critical
+path's strip, legend and composition bar. `[colors.ui] execution_total` names that
+colour, unless `[colors.stage] execute_us` does. The action's bar on the timeline
+keeps the colour of its class, which says what kind of action it is. A step of the
+critical path that has no stage counters is filled with its class's colour in the
+strip. Under the `color-vision-deficiency` scheme a class's colour is also a
+stage's, so such a step is hatched as "not measured" there. `execute_us` measures
+command elapsed time, not necessarily productive CPU time. Other counters describe
 surrounding work or waiting, not necessarily idleness.
 
 ## Compact action details: totals and optional chronology
@@ -106,9 +107,10 @@ section starts collapsed, above the always-visible **Stage totals** allocation
 bar. **Stages** starts collapsed below the bar: clicking the bar opens it,
 and clicking a segment highlights the corresponding stage. The disclosure
 arrow toggles it independently; another bar click opens rather than closes
-it. The wheel or a pinch zooms the bar about the pointer, a drag pans it and
-a double-click fits it again; zoomed in, a piece shows its name once it is
-wide enough to hold it. The disclosures and the bar's view reset when a new
+it. The wheel or a pinch zooms the bar about the pointer, a drag or a sideways
+scroll pans it and a double-click fits it again. Zoomed in, every piece grows,
+and shows its name once it is wide enough to hold it. A strip under a zoomed
+bar shows which part of it is in view, and can be dragged. The disclosures and the bar's view reset when a new
 action detail opens. **Execution** follows, then **Graph & context** when
 available.
 
@@ -116,10 +118,13 @@ Expanding **Chronological activity** shows recorded client-clock intervals
 on a relative-time axis, plus observations and gaps sorted by start time.
 Client operations, remote progress states and local execution occupy
 separate rows; simultaneous observations in the same group get separate
-rows too. Rows are not invented worker attempts. An end event is not proof
-of success. Hatching marks a recorded cancellation, not CPU inactivity or
-its cause. Worker duration counters are never given made-up positions on
-this axis.
+rows too. The stretches for which Buck2's memory-pressure scheduler held the
+command back have a row of their own, **Held by buck2**, and a run that the
+scheduler stopped and discarded is named **discarded run** and is hatched.
+Rows are not invented worker attempts. An end event is not proof
+of success. Hatching marks a recorded cancellation or a discarded run, not
+CPU inactivity or its cause. Worker duration counters are never given made-up
+positions on this axis.
 
 Relative offsets in a version-1 record do not require an absolute action
 timestamp to be displayed. Legacy observations require enough recorded
@@ -231,6 +236,48 @@ canceled check has no invented outcome.
 Existing event logs already contain these spans. Re-converting them can recover
 their previously discarded coverage without repeating the build.
 
+### Time that Buck2's memory-pressure scheduler took
+
+Buck2 watches the memory pressure on the control group of everything it runs.
+Under pressure it holds back a command that is about to start, and it stops one
+that is running: it freezes the command, or it kills it and runs it again later.
+A log that records those decisions gives two more bands to the rows they are
+about, an action's or a test's (`args.guard` in `docs/contract.md`).
+
+`memory_hold_us` is the time for which the scheduler kept the command from
+running: before it started, while it was frozen, or from the kill to the start
+again. `discarded_run_us` is what the runs lasted that the scheduler killed. The
+run that counted is `execute_us`, as for any command.
+
+No stretch is counted by two of the bands. A command is killed a moment before
+its run ends in the log: that moment is the discarded run's, not the hold's. An
+action's attempt on another machine can go on while its attempt on the build
+machine is held: that time is the remote band's, not the hold's. A frozen
+command is held inside its run: that time is the hold's, and is taken out of
+`execute_us`. The residual, `daemon_us`, is then what neither a recorded stage
+nor a hold covers.
+
+A hold before a start is counted from the end of the stage before it, because
+the scheduler records when it let the command go, and not when it took hold of
+it. A decision with no counterpart in the log, such as a kill with no start
+again, makes no hold: that time stays in the residual, and the detail's
+**Memory hold** row says what was decided.
+
+A log with no event of the scheduler has neither band. That says nothing of
+whether a command was held: an older Buck2, or a machine that the scheduler
+does not run on, records none. A daemon whose scheduler is switched off records
+readings of memory and holds no command: `trace.guard` says so, and so does the
+overview's **Memory holds** row where there is one.
+
+On the timeline a hold is a stretch of the command's bar in the hold's colour,
+hatched. A discarded run is a paler tint of the bar's own colour, hatched: it
+is part of the command, and no work of it counted. A cancelled state is hatched
+over the bar's colour. The lines of the hatching are a grey that is plain on
+the colour under them. Where it can be, the grey is on the far side of that
+colour from the words written over it: light lines under dark words, dark lines
+under light ones. Where the pointer is over a bar, the window says what each
+kind of stretch means.
+
 ### Why there is no band called "upload"
 
 Inputs move before the action runs, from this machine, through the
@@ -258,6 +305,9 @@ override a band's generic source:
 - **duration sum** — summed recorded spans, which may overlap, such as hashing.
 - **legacy** — an older counter whose measurement source is not disambiguated.
 - **derived** — a residual rather than a directly measured operation.
+- **buck2's scheduler** — worked out from the decisions that Buck2's
+  memory-pressure scheduler recorded: when it let a command start, froze it,
+  killed it or started it again.
 
 The distinction is not decoration. A client-side span measures *when the
 daemon noticed*, which on a loaded daemon can be much later than when
@@ -467,6 +517,7 @@ The taxonomy degrades by band, never by refusing the trace:
 | band 16 and local-cache details | local `MatchDepFiles` spans and optional end diagnostics |
 | local output hashing sub-row | explicit local-output source and valid finalization counter |
 | band 10 | the retained legacy counter |
+| bands 17–18 | the recorded decisions of Buck2's memory-pressure scheduler (`ResourceControlEvent`) |
 | band 2 and its sub-rows | `rs_*` instrumentation |
 | inputs-upload sub-rows | `iu_*` instrumentation |
 | cache lookup/result sub-rows | optional `cache_query` / `cache_hit` diagnostics |
