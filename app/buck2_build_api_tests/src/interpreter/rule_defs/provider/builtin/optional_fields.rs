@@ -62,3 +62,22 @@ fn test_optional_fields_are_documented_as_optional() {
     });
     assert_eq!("None | WorkerInfo", field_type(worker_run, "worker"));
 }
+
+#[test]
+fn pinned_jvm_prelude_may_pass_remote_worker_none() {
+    use starlark::environment::Globals;
+    use starlark::environment::Module;
+    use starlark::eval::Evaluator;
+    use starlark::syntax::AstModule;
+    use starlark::syntax::Dialect;
+    Module::with_temp_heap(|module| {
+        module.set(
+            "WorkerRunInfo",
+            module.heap().alloc(WorkerRunInfoCallable::new()).to_value(),
+        );
+        let program=AstModule::parse("pinned.bzl", "WorkerRunInfo(worker = None, remote_worker = None, exe = [])\nWorkerRunInfo(worker = None, exe = [])".to_owned(),&Dialect::Standard).unwrap();
+        Evaluator::new(&module)
+            .eval_module(program, &Globals::standard())
+            .unwrap();
+    });
+}

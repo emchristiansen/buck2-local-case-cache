@@ -56,9 +56,18 @@ fn worker_run_info_creator(globals: &mut GlobalsBuilder) {
             'v,
             Either<NoneType, WorkerInfo<'v>>,
         >,
+        // Pinned JVM preludes still pass this optional keyword after upstream a9157ba2.
+        // Only the one-shot remote command is supported by this executor.
+        #[starlark(require = named, default = NoneType)] remote_worker: ValueOf<
+            'v,
+            Either<NoneType, WorkerInfo<'v>>,
+        >,
         #[starlark(require = named, default = EmptyList)] exe: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, WorkerRunInfo<'v>>> {
+        if remote_worker.into_option().is_some() {
+            return Err(buck2_error::buck2_error!(buck2_error::ErrorTag::Input, "Remote persistent workers are unsupported. Pass remote_worker = None and supply exe.").into());
+        }
         let heap = eval.heap();
         let valid_exe = StarlarkCmdArgs::try_from_value(exe)?;
 
