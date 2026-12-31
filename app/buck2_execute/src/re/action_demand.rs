@@ -108,6 +108,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn last_departure_arrives_before_graph_closure() {
+        let (sender, mut requests) = watch::channel(vec![1_u128]);
+        assert_eq!(requests.borrow_and_update().as_slice(), [1]);
+        sender.send_replace(Vec::new());
+        drop(sender);
+        requests.changed().await.expect("last membership update");
+        assert!(requests.borrow_and_update().is_empty());
+        assert!(requests.changed().await.is_err());
+    }
+
+    #[tokio::test]
     async fn execution_demand_carries_the_same_ids_as_buck_and_clears_on_departure() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("demand-v2.test.demand");
