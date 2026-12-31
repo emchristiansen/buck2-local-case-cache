@@ -15,8 +15,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -37,9 +35,6 @@ struct Node {
     parents: HashMap<Source, usize>,
     children: HashSet<DiceKey>,
     listener: Option<watch::Sender<Vec<u128>>>,
-    // An ancestor stays marked until its last incident edge leaves.
-    // A stale mark costs a lookup, while an unmarked subtree has no subscribers.
-    observed: bool,
 }
 
 impl Node {
@@ -48,12 +43,22 @@ impl Node {
     }
 }
 
+/// A key lives in its own shard until a remote attempt needs its ancestry.
+/// Moving its counts to the graph leaves a routing marker until the key is vacant.
+enum Location {
+    Pending(HashMap<Source, usize>),
+    Observed,
+}
+
+impl Default for Location {
+    fn default() -> Self {
+        Self::Pending(HashMap::new())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Demand {
-    // Before the first remote execution only pending edge counts matter.
-    // Keep unrelated keys independent throughout analysis and cache hits.
-    pending: DashMap<(DiceKey, Source), usize>,
-    observing: AtomicBool,
+    locations: DashMap<DiceKey, Location>,
     graph: Mutex<Graph>,
 }
 
@@ -78,23 +83,6 @@ impl Graph {
             self.listeners -= 1;
         }
     }
-    fn observe_ancestors(&mut self, key: DiceKey) {
-        if self.nodes[&key].observed {
-            return;
-        }
-        let mut pending = vec![key];
-        while let Some(child) = pending.pop() {
-            let node = self.nodes.get_mut(&child).expect("live demand path");
-            if node.observed {
-                continue;
-            }
-            node.observed = true;
-            pending.extend(node.parents.keys().filter_map(|source| match source {
-                Source::Root(_) => None,
-                Source::Parent(parent) => Some(*parent),
-            }));
-        }
-    }
 
     // A new route through an existing parent set need not add a command.
     // Check once at the changed key before walking every live child below it.
@@ -103,7 +91,7 @@ impl Graph {
             return None;
         }
         let node = self.nodes.get(&key)?;
-        if !node.observed || node.children.is_empty() {
+        if node.children.is_empty() {
             return None;
         }
         let alternate = match change {
@@ -114,7 +102,7 @@ impl Graph {
     }
 
     fn refresh(&self, key: DiceKey, before: Option<Vec<u128>>) {
-        if self.listeners == 0 || !self.nodes[&key].observed {
+        if self.listeners == 0 {
             return;
         }
         let roots = reachable(&self.nodes, key);
@@ -184,34 +172,47 @@ fn refresh(nodes: &HashMap<DiceKey, Node>, key: DiceKey, changed: &[u128]) {
             }
             for next in &node.children {
                 let descendant = &nodes[next];
-                if descendant.observed {
-                    pending.push((*next, inherits && descendant.parents.len() == 1));
-                }
+                pending.push((*next, inherits && descendant.parents.len() == 1));
             }
         }
     }
 }
 
 impl Demand {
-    // Hold the graph lock throughout promotion.
-    // An update that saw false inside its shard finishes before retain takes that shard.
-    // An update that sees true drops its shard before taking the graph lock.
-    fn activate(&self, graph: &mut Graph) {
-        if self.observing.swap(true, Ordering::AcqRel) {
+    // Only this lock order is valid: graph, then one shard at a time.
+    // An edit in a pending shard is included when that key moves.
+    // An edit that finds Observed releases the shard and follows under the graph lock.
+    fn activate(&self, graph: &mut Graph, key: DiceKey) {
+        if graph.nodes.contains_key(&key) {
             return;
         }
-        self.pending.retain(|&(key, source), count| {
-            graph
-                .nodes
-                .entry(key)
-                .or_default()
-                .parents
-                .insert(source, *count);
-            if let Source::Parent(parent) = source {
-                graph.nodes.entry(parent).or_default().children.insert(key);
+        let mut pending = vec![key];
+        while let Some(child) = pending.pop() {
+            let previous = std::mem::replace(
+                &mut *self.locations.entry(child).or_default(),
+                Location::Observed,
+            );
+            let Location::Pending(parents) = previous else {
+                continue;
+            };
+            for source in parents.keys() {
+                if let Source::Parent(parent) = *source {
+                    graph
+                        .nodes
+                        .entry(parent)
+                        .or_default()
+                        .children
+                        .insert(child);
+                    pending.push(parent);
+                }
             }
-            false
-        });
+            graph.nodes.entry(child).or_default().parents = parents;
+        }
+    }
+
+    fn remove(&self, graph: &mut Graph, key: DiceKey) {
+        graph.remove(key);
+        self.locations.remove(&key);
     }
 
     pub(crate) fn attach(self: &Arc<Self>, key: DiceKey, parent: ParentKey, id: u128) -> Edge {
@@ -224,14 +225,16 @@ impl Demand {
             target: key,
             source,
         };
-        if !self.observing.load(Ordering::Acquire) {
-            let entry = self.pending.entry((key, source));
-            if !self.observing.load(Ordering::Acquire) {
-                *entry.or_default() += 1;
+        {
+            let mut entry = self.locations.entry(key).or_default();
+            if let Location::Pending(parents) = entry.value_mut() {
+                *parents.entry(source).or_default() += 1;
                 return edge;
             }
         }
         let mut graph = self.graph.lock();
+        // The last old edge may have left between releasing the shard and taking this lock.
+        self.activate(&mut graph, key);
         let before = graph.before_change(key, source, Change::Attach);
         let nodes = &mut graph.nodes;
         let count = nodes
@@ -243,10 +246,13 @@ impl Demand {
         *count += 1;
         if *count == 1 {
             if let Source::Parent(k) = source {
-                nodes.entry(k).or_default().children.insert(key);
-                if nodes[&key].observed {
-                    graph.observe_ancestors(k);
-                }
+                self.activate(&mut graph, k);
+                graph
+                    .nodes
+                    .get_mut(&k)
+                    .expect("active parent")
+                    .children
+                    .insert(key);
             }
             graph.refresh(key, before);
         }
@@ -255,9 +261,7 @@ impl Demand {
 
     pub(crate) fn subscribe(&self, key: DiceKey) -> watch::Receiver<Vec<u128>> {
         let mut graph = self.graph.lock();
-        self.activate(&mut graph);
-        graph.nodes.entry(key).or_default();
-        graph.observe_ancestors(key);
+        self.activate(&mut graph, key);
         let nodes = &mut graph.nodes;
         let roots = reachable(nodes, key);
         let slot = &mut nodes.entry(key).or_default().listener;
@@ -275,14 +279,17 @@ impl Demand {
 
 impl Drop for Edge {
     fn drop(&mut self) {
-        if !self.owner.observing.load(Ordering::Acquire) {
-            let entry = self.owner.pending.entry((self.target, self.source));
-            if !self.owner.observing.load(Ordering::Acquire) {
-                let Entry::Occupied(mut live) = entry else {
-                    unreachable!("live pending edge")
-                };
-                *live.get_mut() -= 1;
-                if *live.get() == 0 {
+        {
+            let Entry::Occupied(mut live) = self.owner.locations.entry(self.target) else {
+                unreachable!("live pending edge")
+            };
+            if let Location::Pending(parents) = live.get_mut() {
+                let n = parents.get_mut(&self.source).expect("pending edge");
+                *n -= 1;
+                if *n == 0 {
+                    parents.remove(&self.source);
+                }
+                if parents.is_empty() {
                     live.remove();
                 }
                 return;
@@ -302,12 +309,12 @@ impl Drop for Edge {
             let parent = nodes.get_mut(&k).expect("live parent");
             parent.children.remove(&self.target);
             if parent.vacant() && k != self.target {
-                graph.remove(k);
+                self.owner.remove(&mut graph, k);
             }
         }
         graph.refresh(self.target, before);
         if graph.nodes[&self.target].vacant() {
-            graph.remove(self.target);
+            self.owner.remove(&mut graph, self.target);
         }
     }
 }
@@ -471,10 +478,13 @@ mod tests {
         let first = graph.attach(key, ParentKey::None, 1);
         let second = graph.attach(key, ParentKey::None, 1);
         drop(gone);
-        assert_eq!(graph.pending.len(), 1);
+        assert_eq!(graph.locations.len(), 1);
         assert!(graph.graph.lock().nodes.is_empty());
         let demand = graph.subscribe(key);
-        assert!(graph.pending.is_empty());
+        assert!(matches!(
+            *graph.locations.get(&key).unwrap(),
+            Location::Observed
+        ));
         assert_eq!(demand.borrow().as_slice(), [1]);
         drop(first);
         assert_eq!(demand.borrow().as_slice(), [1]);
@@ -493,9 +503,98 @@ mod tests {
             drop(first);
             let demand = sub.join().unwrap();
             assert_eq!(demand.borrow().as_slice(), [2]);
-            assert!(graph.pending.is_empty());
+            assert!(matches!(
+                *graph.locations.get(&key).unwrap(),
+                Location::Observed
+            ));
             drop(second);
             assert!(demand.borrow().is_empty());
         });
+    }
+    #[test]
+    fn an_unrelated_branch_stays_sharded_while_an_execution_is_live() {
+        let graph = Arc::new(Demand::default());
+        let key = |index| DiceKey { index };
+        let a = graph.attach(key(1), ParentKey::None, 1);
+        let b = graph.attach(key(2), ParentKey::None, 2);
+        let c = graph.attach(key(3), ParentKey::Some(key(2)), 2);
+        let d = graph.attach(key(4), ParentKey::Some(key(2)), 2);
+        let listener = graph.subscribe(key(1));
+        assert_eq!(graph.graph.lock().nodes.len(), 1);
+        assert!(matches!(
+            *graph.locations.get(&key(3)).unwrap(),
+            Location::Pending(_)
+        ));
+        let join = graph.attach(key(1), ParentKey::Some(key(3)), 2);
+        assert_eq!(listener.borrow().as_slice(), [1, 2]);
+        assert_eq!(graph.graph.lock().nodes.len(), 3);
+        assert!(matches!(
+            *graph.locations.get(&key(4)).unwrap(),
+            Location::Pending(_)
+        ));
+        drop((a, b));
+        assert!(listener.borrow().is_empty());
+        drop((join, c, d));
+        assert!(graph.graph.lock().nodes.is_empty());
+        assert!(graph.locations.is_empty());
+    }
+
+    #[test]
+    fn every_three_key_graph_matches_fresh_reachability_after_each_edit() {
+        // Gray code changes one directed edge at a time across all 512 graphs.
+        const N: usize = 3;
+        let graph = Arc::new(Demand::default());
+        let key = |index: usize| DiceKey {
+            index: index as u32,
+        };
+        let roots: Vec<_> = (0..N)
+            .map(|i| graph.attach(key(i), ParentKey::None, i as u128))
+            .collect();
+        let subscriptions: Vec<_> = (0..N).map(|i| graph.subscribe(key(i))).collect();
+        let mut edges = HashMap::new();
+        let mut last = 0usize;
+        for step in 0usize..(1 << (N * N)) {
+            let mask = step ^ (step >> 1);
+            if step != 0 {
+                let bit = (mask ^ last).trailing_zeros() as usize;
+                if mask & (1 << bit) != 0 {
+                    edges.insert(
+                        bit,
+                        graph.attach(key(bit / N), ParentKey::Some(key(bit % N)), 0),
+                    );
+                } else {
+                    drop(edges.remove(&bit).unwrap());
+                }
+            }
+            last = mask;
+            let mut paths = [[false; N]; N];
+            for (child, row) in paths.iter_mut().enumerate() {
+                for (parent, reachable) in row.iter_mut().enumerate() {
+                    *reachable = child == parent || mask & (1 << (child * N + parent)) != 0;
+                }
+            }
+            for via in 0..N {
+                for child in 0..N {
+                    for parent in 0..N {
+                        if paths[child][via] && paths[via][parent] {
+                            paths[child][parent] = true;
+                        }
+                    }
+                }
+            }
+            for (child, subscription) in subscriptions.iter().enumerate() {
+                let expected: Vec<_> = (0..N)
+                    .filter(|&id| paths[child][id])
+                    .map(|i| i as u128)
+                    .collect();
+                assert_eq!(
+                    *subscription.borrow(),
+                    expected,
+                    "graph {mask}, child {child}"
+                );
+            }
+        }
+        drop((edges, roots));
+        assert!(graph.locations.is_empty());
     }
 }
