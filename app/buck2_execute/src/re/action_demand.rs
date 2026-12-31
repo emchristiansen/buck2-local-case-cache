@@ -15,16 +15,14 @@ use std::path::PathBuf;
 
 use buck2_wrapper_common::invocation_id::TraceId;
 use tokio::sync::oneshot;
+#[cfg(test)]
 use tokio::sync::watch;
 
 tokio::task_local! {
-    static REQUESTS: Option<watch::Receiver<Vec<u128>>>;
+    static REQUESTS: Option<dice::JobDemand>;
 }
 
-pub async fn scope<T>(
-    requests: Option<watch::Receiver<Vec<u128>>>,
-    action: impl Future<Output = T>,
-) -> T {
+pub async fn scope<T>(requests: Option<dice::JobDemand>, action: impl Future<Output = T>) -> T {
     REQUESTS.scope(requests, action).await
 }
 
@@ -36,12 +34,13 @@ pub(crate) struct Attempt {
 
 impl Attempt {
     pub fn start(origin: &TraceId) -> Option<Self> {
-        let mut requests = REQUESTS.try_with(Clone::clone).ok()??;
+        let subscribe = REQUESTS.try_with(Clone::clone).ok()??;
         let marker = std::env::var_os("MUNINN_BUCK2_WHOLE_BUILD")?;
         let id = TraceId::new().to_string();
         let root = std::path::Path::new(&marker).parent()?;
         let path = root.join(format!("demand-v2.{id}.demand"));
         let first = u128::from_be_bytes(*origin.as_bytes());
+        let mut requests = subscribe();
         let (until, mut end) = oneshot::channel();
         tokio::spawn(async move {
             let mut lease = None;
@@ -129,8 +128,8 @@ mod tests {
             u128::from_be_bytes(*second.as_bytes()),
         ];
         let (_sender, rx) = watch::channel(ids.clone());
-        scope(Some(rx), async {
-            let seen = REQUESTS.with(|r| r.as_ref().unwrap().borrow().clone());
+        scope(Some(std::sync::Arc::new(move || rx.clone())), async {
+            let seen = REQUESTS.with(|r| r.as_ref().unwrap()().borrow().clone());
             assert_eq!(seen, ids);
             let lease = publish(&path, seen).await.unwrap();
             assert!(matches!(
@@ -158,5 +157,12 @@ mod tests {
         })
         .await;
         assert!(REQUESTS.try_with(|_| ()).is_err());
+    }
+    #[tokio::test]
+    async fn a_cache_hit_does_not_subscribe() {
+        let subscribe: dice::JobDemand =
+            std::sync::Arc::new(|| panic!("a cached action never opens a remote attempt"));
+        let value = scope(Some(subscribe), async { 42 }).await;
+        assert_eq!(value, 42);
     }
 }

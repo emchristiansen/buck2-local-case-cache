@@ -15,7 +15,11 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -45,7 +49,13 @@ impl Node {
 }
 
 #[derive(Default)]
-pub(crate) struct Demand(Mutex<Graph>);
+pub(crate) struct Demand {
+    // Before the first remote execution only pending edge counts matter.
+    // Keep unrelated keys independent throughout analysis and cache hits.
+    pending: DashMap<(DiceKey, Source), usize>,
+    observing: AtomicBool,
+    graph: Mutex<Graph>,
+}
 
 #[derive(Default)]
 struct Graph {
@@ -116,7 +126,7 @@ impl Graph {
 }
 
 pub(crate) struct Edge {
-    graph: Arc<Demand>,
+    owner: Arc<Demand>,
     target: DiceKey,
     source: Source,
 }
@@ -183,12 +193,45 @@ fn refresh(nodes: &HashMap<DiceKey, Node>, key: DiceKey, changed: &[u128]) {
 }
 
 impl Demand {
+    // Hold the graph lock throughout promotion.
+    // An update that saw false inside its shard finishes before retain takes that shard.
+    // An update that sees true drops its shard before taking the graph lock.
+    fn activate(&self, graph: &mut Graph) {
+        if self.observing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.pending.retain(|&(key, source), count| {
+            graph
+                .nodes
+                .entry(key)
+                .or_default()
+                .parents
+                .insert(source, *count);
+            if let Source::Parent(parent) = source {
+                graph.nodes.entry(parent).or_default().children.insert(key);
+            }
+            false
+        });
+    }
+
     pub(crate) fn attach(self: &Arc<Self>, key: DiceKey, parent: ParentKey, id: u128) -> Edge {
         let source = match parent {
             ParentKey::None => Source::Root(id),
             ParentKey::Some(k) => Source::Parent(k),
         };
-        let mut graph = self.0.lock();
+        let edge = Edge {
+            owner: self.clone(),
+            target: key,
+            source,
+        };
+        if !self.observing.load(Ordering::Acquire) {
+            let entry = self.pending.entry((key, source));
+            if !self.observing.load(Ordering::Acquire) {
+                *entry.or_default() += 1;
+                return edge;
+            }
+        }
+        let mut graph = self.graph.lock();
         let before = graph.before_change(key, source, Change::Attach);
         let nodes = &mut graph.nodes;
         let count = nodes
@@ -207,15 +250,12 @@ impl Demand {
             }
             graph.refresh(key, before);
         }
-        Edge {
-            graph: self.clone(),
-            target: key,
-            source,
-        }
+        edge
     }
 
     pub(crate) fn subscribe(&self, key: DiceKey) -> watch::Receiver<Vec<u128>> {
-        let mut graph = self.0.lock();
+        let mut graph = self.graph.lock();
+        self.activate(&mut graph);
         graph.nodes.entry(key).or_default();
         graph.observe_ancestors(key);
         let nodes = &mut graph.nodes;
@@ -235,7 +275,20 @@ impl Demand {
 
 impl Drop for Edge {
     fn drop(&mut self) {
-        let mut graph = self.graph.0.lock();
+        if !self.owner.observing.load(Ordering::Acquire) {
+            let entry = self.owner.pending.entry((self.target, self.source));
+            if !self.owner.observing.load(Ordering::Acquire) {
+                let Entry::Occupied(mut live) = entry else {
+                    unreachable!("live pending edge")
+                };
+                *live.get_mut() -= 1;
+                if *live.get() == 0 {
+                    live.remove();
+                }
+                return;
+            }
+        }
+        let mut graph = self.owner.graph.lock();
         let before = graph.before_change(self.target, self.source, Change::Detach);
         let nodes = &mut graph.nodes;
         let node = nodes.get_mut(&self.target).expect("live child");
@@ -280,8 +333,8 @@ mod tests {
         drop(second);
         assert!(listener.borrow().is_empty());
         drop(b);
-        assert!(graph.0.lock().nodes.is_empty());
-        assert_eq!(graph.0.lock().listeners, 0);
+        assert!(graph.graph.lock().nodes.is_empty());
+        assert_eq!(graph.graph.lock().listeners, 0);
     }
 
     #[test]
@@ -317,8 +370,8 @@ mod tests {
         drop(root);
         assert!(receivers.iter().all(|rx| rx.borrow().is_empty()));
         drop(leaves);
-        assert!(graph.0.lock().nodes.is_empty());
-        assert_eq!(graph.0.lock().listeners, 0);
+        assert!(graph.graph.lock().nodes.is_empty());
+        assert_eq!(graph.graph.lock().listeners, 0);
     }
 
     #[test]
@@ -361,7 +414,7 @@ mod tests {
         drop(later);
         assert!(receivers.iter().all(|rx| rx.borrow().is_empty()));
         drop((primary, alternate, held, chain, leaves));
-        assert!(graph.0.lock().nodes.is_empty());
+        assert!(graph.graph.lock().nodes.is_empty());
     }
 
     #[test]
@@ -380,7 +433,7 @@ mod tests {
         drop(retry);
         assert!(pending.borrow_and_update().is_empty());
         drop((cycle, parent, child));
-        assert!(graph.0.lock().nodes.is_empty());
+        assert!(graph.graph.lock().nodes.is_empty());
     }
 
     #[test]
@@ -407,6 +460,42 @@ mod tests {
         drop(right);
         assert!(joined.borrow_and_update().is_empty());
         drop((join, via_left, via_right, single));
-        assert!(graph.0.lock().nodes.is_empty());
+        assert!(graph.graph.lock().nodes.is_empty());
+    }
+
+    #[test]
+    fn activation_observes_only_live_edges_and_their_counts() {
+        let graph = Arc::new(Demand::default());
+        let key = DiceKey { index: 1 };
+        let gone = graph.attach(key, ParentKey::None, 77);
+        let first = graph.attach(key, ParentKey::None, 1);
+        let second = graph.attach(key, ParentKey::None, 1);
+        drop(gone);
+        assert_eq!(graph.pending.len(), 1);
+        assert!(graph.graph.lock().nodes.is_empty());
+        let demand = graph.subscribe(key);
+        assert!(graph.pending.is_empty());
+        assert_eq!(demand.borrow().as_slice(), [1]);
+        drop(first);
+        assert_eq!(demand.borrow().as_slice(), [1]);
+        drop(second);
+        assert!(demand.borrow().is_empty());
+    }
+
+    #[test]
+    fn first_listener_races_a_join_and_a_departure() {
+        let graph = Arc::new(Demand::default());
+        let key = DiceKey { index: 2 };
+        let first = graph.attach(key, ParentKey::None, 1);
+        std::thread::scope(|scope| {
+            let sub = scope.spawn(|| graph.subscribe(key));
+            let second = graph.attach(key, ParentKey::None, 2);
+            drop(first);
+            let demand = sub.join().unwrap();
+            assert_eq!(demand.borrow().as_slice(), [2]);
+            assert!(graph.pending.is_empty());
+            drop(second);
+            assert!(demand.borrow().is_empty());
+        });
     }
 }
