@@ -283,7 +283,7 @@ impl REClientBuilder {
                 names: &names,
                 max_decoding_message_size: opts.max_decoding_message_size,
             };
-            let capabilities = server.get_capabilities(engine_address).await?;
+            let capabilities = server.get_capabilities(engine_address, None).await?;
             let servers = server
                 .digest_functions(
                     opts,
@@ -425,7 +425,11 @@ struct ServerOfCapabilities<'a> {
 
 impl ServerOfCapabilities<'_> {
     /// The capabilities of the server at `address`.
-    async fn get_capabilities(&self, address: &str) -> anyhow::Result<ServerCapabilities> {
+    async fn get_capabilities(
+        &self,
+        address: &str,
+        cache_timeout: Option<Duration>,
+    ) -> anyhow::Result<ServerCapabilities> {
         let channel = create_channel(self.channel_config, address)
             .context("Error creating Capabilities channel")?;
         let mut client = CapabilitiesClient::with_interceptor(channel, self.interceptor.dupe());
@@ -433,18 +437,23 @@ impl ServerOfCapabilities<'_> {
             client = client.max_decoding_message_size(max_decoding_message_size);
         }
 
-        let response = client
-            .get_capabilities(self.names.get_capabilities())
-            .await
-            .context("Failed to query capabilities of remote")
-            .map_err(normalize_re_error)?;
-        Ok(response.into_inner())
+        retry(|| async {
+            let mut client = client.clone();
+            let request = client.get_capabilities(self.names.get_capabilities());
+            // Bound a silent cache's reply without cutting short recovery from a refused connection.
+            let response = match cache_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, request).await?,
+                None => request.await,
+            }
+            .context("Failed to query capabilities of remote")?;
+            Ok(response.into_inner())
+        })
+        .await
     }
 
-    /// What the servers of the build say of the digest functions that they have: the engine,
-    /// whose capabilities `engine` are, for the actions that it executes, and the CAS and the
-    /// action cache. A cache that is not the engine is asked for its own capabilities, and has
-    /// `timeout` to give them. One that does not is not known to lack any function.
+    /// Discover the digest functions supported by the engine and each distinct cache.
+    /// Each cache has `timeout` to answer an individual request.
+    /// A missing reply leaves its supported functions unknown.
     async fn digest_functions(
         &self,
         opts: &Buck2OssReConfiguration,
@@ -459,14 +468,10 @@ impl ServerOfCapabilities<'_> {
             if address == engine_address {
                 return ServerFunctions::of_cache(address, engine);
             }
-            match tokio::time::timeout(timeout, self.get_capabilities(address)).await {
-                Ok(Ok(capabilities)) => ServerFunctions::of_cache(address, &capabilities),
-                Ok(Err(e)) => {
+            match self.get_capabilities(address, Some(timeout)).await {
+                Ok(capabilities) => ServerFunctions::of_cache(address, &capabilities),
+                Err(e) => {
                     tracing::debug!("No capabilities from the cache at {address}: {e:#}");
-                    ServerFunctions::default()
-                }
-                Err(_) => {
-                    tracing::debug!("No capabilities from the cache at {address} in {timeout:?}");
                     ServerFunctions::default()
                 }
             }
@@ -650,61 +655,63 @@ impl BatchUploadReqAggregator {
     }
 }
 
-/// Returns true if an `io::Error` indicates a transport-level disruption that
-/// a fresh connection can recover from.
-fn is_transient_io_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::TimedOut
-    )
+/// A transport outage has its own clock.
+/// A transient reply still counts toward the attempt limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    Unreachable,
+    Transient,
+    Permanent,
 }
 
-/// Returns true if an error is a transient connection/transport error worth
-/// retrying. Walks the error chain checking for:
-///   - `tonic::Status` with codes the gRPC retry policy treats as transient
-///     (Unavailable, ResourceExhausted, Aborted, Cancelled)
-///   - `io::Error` of a kind that indicates a transport-level disruption
-///     (BrokenPipe, ConnectionReset/Aborted, UnexpectedEof, TimedOut)
-///   - `h2::Error` wrapping such an `io::Error`. `h2::Error` does not
-///     implement `source()`, so the inner `io::Error` never appears as its
-///     own link in the chain; tonic also maps these errors to
-///     `Code::Unknown`. Body errors on an established connection (for
-///     example a TCP reset during a `BatchReadBlobs` response) take this
-///     path and need the explicit downcast.
-///
-/// `tonic::transport::Error` is not matched directly — its transient subset
-/// surfaces as an `io::Error` somewhere in the chain, which we catch above.
-/// Non-transient transport errors (TLS handshake, invalid URI) do not have
-/// an `io::Error` source, so they correctly do not retry.
-fn is_retryable(err: &anyhow::Error) -> bool {
+fn retry_kind(err: &anyhow::Error) -> RetryKind {
+    let mut kind = RetryKind::Permanent;
     for cause in err.chain() {
-        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+        let io = cause.downcast_ref::<io::Error>();
+        // StreamReader wraps ByteStream statuses in io::Error, whose source()
+        // skips the wrapped status itself.
+        if let Some(status) = cause
+            .downcast_ref::<tonic::Status>()
+            .or_else(|| io?.get_ref()?.downcast_ref::<tonic::Status>())
+        {
             match status.code() {
-                tonic::Code::Unavailable
-                | tonic::Code::ResourceExhausted
-                | tonic::Code::Aborted
-                | tonic::Code::Cancelled => return true,
+                tonic::Code::Unavailable => return RetryKind::Unreachable,
+                tonic::Code::ResourceExhausted | tonic::Code::Aborted | tonic::Code::Cancelled => {
+                    kind = RetryKind::Transient;
+                }
                 _ => {}
             }
         }
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-            if is_transient_io_error(io_err) {
-                return true;
+        if let Some(io) = io {
+            match io.kind() {
+                io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof => return RetryKind::Unreachable,
+                io::ErrorKind::TimedOut => kind = RetryKind::Transient,
+                _ => {}
             }
         }
-        if let Some(h2_err) = cause.downcast_ref::<h2::Error>() {
-            if let Some(io_err) = h2_err.get_io() {
-                if is_transient_io_error(io_err) {
-                    return true;
-                }
-            }
+        // h2 hides its underlying I/O error from source().
+        // A broken response body can surface as Code::Unknown when the connection was lost.
+        if cause
+            .downcast_ref::<h2::Error>()
+            .is_some_and(|e| e.is_io() || e.is_go_away() || e.is_reset())
+            || cause
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(|e| e.is_closed() || e.is_incomplete_message())
+            || cause
+                .downcast_ref::<hyper_util::client::legacy::Error>()
+                .is_some_and(|e| e.is_connect())
+        {
+            return RetryKind::Unreachable;
         }
     }
-    false
+    kind
 }
 
 /// Attaches an RE classification to gRPC errors, preserving the original chain
@@ -746,13 +753,44 @@ fn delay_with_jitter(delay: Duration) -> Duration {
     delay + Duration::from_millis(jitter)
 }
 
-/// Retry an RPC on transient connection errors and classify its final error.
-///
-/// On retryable failure, the closure is called again from scratch — acquiring
-/// a fresh connection from the pool, rebuilding the request, etc. Up to 5
-/// attempts with exponential backoff (100ms, 200ms, 400ms, 800ms — capped at
-/// 5s) plus 0–50ms of jitter to avoid synchronized retry storms across
-/// concurrent in-flight requests.
+/// Maximum continuous loss of contact per RPC.
+/// On 2026-12-30 NativeLink could take 90 seconds to stop and 3.5 minutes to cold-start.
+/// Ten minutes leaves room for both, with bounded backoff and a timeout above Eric's 60-second minimum (2026-12-09).
+/// Re-measure shutdown and cold-start times under load before changing this budget.
+const UNREACHABLE_BUDGET: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct Outage {
+    since: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl Outage {
+    /// Keep the original transport error when the outage outlasts the budget.
+    async fn wait(&mut self, err: anyhow::Error) -> anyhow::Result<()> {
+        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
+        let elapsed = since.elapsed();
+        if elapsed >= UNREACHABLE_BUDGET {
+            return Err(err);
+        }
+        self.delay = (self.delay * 2).clamp(INITIAL_DELAY, MAX_DELAY);
+        let sleep_for = delay_with_jitter(self.delay).min(UNREACHABLE_BUDGET - elapsed);
+        tracing::warn!(
+            "Remote server unreachable for {:?}, waiting {:?}: {:#}",
+            elapsed,
+            sleep_for,
+            err
+        );
+        tokio::time::sleep(sleep_for).await;
+        if since.elapsed() >= UNREACHABLE_BUDGET {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Retry one RPC, rebuilding the request on each attempt.
+/// Loss of contact does not spend the five attempts for transient replies.
 async fn retry<F, Fut, T>(f: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
@@ -760,26 +798,33 @@ where
 {
     const MAX_ATTEMPTS: u32 = 5;
 
+    let mut outage = Outage::default();
     let mut delay = INITIAL_DELAY;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match f().await {
-            Ok(v) => return Ok(v),
-            Err(e) if is_retryable(&e) && attempt < MAX_ATTEMPTS => {
+    let mut attempt = 1;
+    loop {
+        let err = match f().await {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        match retry_kind(&err) {
+            RetryKind::Unreachable => outage.wait(err).await.map_err(normalize_re_error)?,
+            RetryKind::Transient if attempt < MAX_ATTEMPTS => {
+                outage = Outage::default();
                 let sleep_for = delay_with_jitter(delay);
-                tracing::debug!(
+                tracing::warn!(
                     "Transient error (attempt {}/{}), retrying in {:?}: {:#}",
                     attempt,
                     MAX_ATTEMPTS,
                     sleep_for,
-                    e
+                    err
                 );
                 tokio::time::sleep(sleep_for).await;
                 delay = (delay * 2).min(MAX_DELAY);
+                attempt += 1;
             }
-            Err(e) => return Err(normalize_re_error(e)),
+            _ => return Err(normalize_re_error(err)),
         }
     }
-    unreachable!()
 }
 
 /// Retries attempted after a failure on the execution stream or of the execution
@@ -981,6 +1026,7 @@ struct ExecutionStreamState<F> {
     /// Per-action and never replenished, so a long enough action can exhaust it
     /// on unrelated failures it made progress between.
     retries_left: u32,
+    outage: Outage,
     /// Resumes since the last message arrived. `WaitExecution` must respond
     /// immediately with the operation's current status, so a resume that yields
     /// nothing at all means the server is misbehaving, and only those are capped.
@@ -1016,6 +1062,7 @@ where
         open,
         operation: None,
         retries_left: MAX_EXECUTION_RETRIES,
+        outage: Outage::default(),
         empty_resumes: 0,
         delay: INITIAL_DELAY,
         done: false,
@@ -1048,6 +1095,8 @@ where
 
                 match live.try_next().await {
                     Ok(Some(msg)) => {
+                        // The first read can report an outage even if the stream opened.
+                        state.outage = Outage::default();
                         if !msg.name.is_empty() {
                             state.operation = Some(msg.name.clone());
                         }
@@ -1112,9 +1161,7 @@ where
 }
 
 impl<F> ExecutionStreamState<F> {
-    /// Spends one retry and waits out the backoff, or gives the error back to the
-    /// caller if the budget is spent or the failure is not worth another attempt.
-    /// Retrying itself is the caller's job.
+    /// A lost connection spends time, while a failed operation spends a retry.
     async fn wait_to_retry(&mut self, err: anyhow::Error) -> anyhow::Result<()> {
         let code = err
             .chain()
@@ -1134,8 +1181,13 @@ impl<F> ExecutionStreamState<F> {
             self.operation = None;
         }
 
+        let kind = retry_kind(&err);
+        if kind == RetryKind::Unreachable {
+            return self.outage.wait(err).await;
+        }
+        self.outage = Outage::default();
         let retryable = operation_lost
-            || is_retryable(&err)
+            || kind == RetryKind::Transient
             // Only while resuming: starting over re-runs the action, and REAPI
             // defines `DEADLINE_EXCEEDED` there as the action's own timeout.
             || (self.operation.is_some() && code == Some(tonic::Code::DeadlineExceeded));
@@ -3006,8 +3058,8 @@ mod tests {
         assert_eq!(stages(&events), vec![Stage::COMPLETED]);
     }
 
-    /// Every restart runs the action again, so restarts draw on the same budget as
-    /// reconnecting does.
+    /// A completed operation is a reply even when its action failed with UNAVAILABLE.
+    /// Re-running the action still spends a retry.
     #[tokio::test(start_paused = true)]
     async fn execution_stops_restarting_once_the_budget_is_spent() {
         let attempts = (0..=MAX_EXECUTION_RETRIES)
@@ -3076,37 +3128,67 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn execution_gives_up_once_the_budget_is_spent() {
-        let attempts = (0..=MAX_EXECUTION_RETRIES)
-            .map(|_| Ok(vec![Err(tonic::Status::unavailable("connection reset"))]))
-            .collect();
-
-        let (events, calls) = run_scripted(attempts).await;
-
-        assert_eq!(calls.len() as u32, MAX_EXECUTION_RETRIES + 1);
-        let Err(err) = &events[0] else {
-            panic!("expected the last status to be surfaced")
+        let start = tokio::time::Instant::now();
+        let open = |_| async {
+            anyhow::Ok(futures::stream::iter([Err(tonic::Status::unavailable(
+                "connection reset",
+            ))]))
         };
-        assert!(err.chain().any(|c| {
-            c.downcast_ref::<tonic::Status>()
-                .is_some_and(|s| s.code() == tonic::Code::Unavailable)
-        }));
+        let err = execution_progress_stream(open, 0)
+            .try_collect::<Vec<_>>()
+            .await
+            .err()
+            .unwrap();
+        assert!(start.elapsed() >= UNREACHABLE_BUDGET);
+        assert!(start.elapsed() < UNREACHABLE_BUDGET + INITIAL_DELAY);
+        assert_eq!(
+            err.downcast_ref::<tonic::Status>().unwrap().code(),
+            tonic::Code::Unavailable
+        );
     }
 
-    /// Opening is deferred into the stream, so this is the only thing that still
-    /// says a call never got off the ground.
     #[tokio::test(start_paused = true)]
     async fn execution_reports_a_call_that_never_opened() {
-        let attempts = (0..=MAX_EXECUTION_RETRIES)
-            .map(|_| Err(tonic::Status::unavailable("no backends")))
-            .collect();
-
-        let (events, calls) = run_scripted(attempts).await;
-
-        assert_eq!(calls.len() as u32, MAX_EXECUTION_RETRIES + 1);
-        let Err(err) = &events[0] else {
-            panic!("expected the open failure to be surfaced")
+        let start = tokio::time::Instant::now();
+        let open = |_| async {
+            Err::<futures::stream::Empty<ScriptedItem>, _>(
+                tonic::Status::unavailable("no backends").into(),
+            )
         };
+        let err = execution_progress_stream(open, 0)
+            .try_collect::<Vec<_>>()
+            .await
+            .err()
+            .unwrap();
+        assert!(start.elapsed() >= UNREACHABLE_BUDGET);
         assert!(format!("{err:#}").contains("Failed to start remote execution"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_resets_outage_before_a_lost_operation() {
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            attempts.push(Ok(vec![
+                Ok(progress_op(execution_stage::Value::Executing)),
+                Err(tonic::Status::unavailable("disconnected")),
+            ]));
+            attempts.extend((0..70).map(|_| Err(tonic::Status::unavailable("offline"))));
+        }
+        attempts.push(Err(tonic::Status::not_found("lost")));
+        attempts.push(Ok(vec![Ok(done_op())]));
+        let (events, calls) = run_scripted(attempts).await;
+        assert_eq!(
+            stages(&events),
+            [Stage::EXECUTING, Stage::EXECUTING, Stage::COMPLETED]
+        );
+        assert!(start.elapsed() > UNREACHABLE_BUDGET);
+        assert!(
+            calls[1..calls.len() - 1]
+                .iter()
+                .all(|name| name.as_deref() == Some(OP))
+        );
+        assert_eq!(calls.last(), Some(&None));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3166,8 +3248,30 @@ mod tests {
         assert!(format!("{err:#}").contains("FindMissingBlobs failed"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn refused_connection_expires_with_the_transport_error() -> anyhow::Result<()> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        let address = socket.local_addr()?;
+        let start = tokio::time::Instant::now();
+        let err = retry(|| async {
+            tokio::net::TcpStream::connect(address).await?;
+            anyhow::Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert!(start.elapsed() >= UNREACHABLE_BUDGET);
+        assert!(start.elapsed() < UNREACHABLE_BUDGET + INITIAL_DELAY);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_retry_exhausted() {
+        let start = tokio::time::Instant::now();
         let attempts = AtomicU16::new(0);
         let err = retry(|| async {
             attempts.fetch_add(1, Ordering::Relaxed);
@@ -3176,12 +3280,32 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(attempts.load(Ordering::Relaxed), 5);
+        assert!(attempts.load(Ordering::Relaxed) > 5);
+        assert!(start.elapsed() >= UNREACHABLE_BUDGET);
+        assert!(start.elapsed() < UNREACHABLE_BUDGET + INITIAL_DELAY);
         assert_eq!(
             err.downcast_ref::<REClientError>().unwrap().code,
             TCode::UNAVAILABLE
         );
         assert!(err.downcast_ref::<tonic::Status>().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_replies_still_exhaust_five_attempts() {
+        let calls = AtomicU16::new(0);
+        let err = retry(|| async {
+            if calls.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+                return Err(io::Error::other(tonic::Status::unavailable("offline")).into());
+            }
+            Err::<(), _>(tonic::Status::aborted("retry").into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::Relaxed), 10);
+        assert_eq!(
+            err.downcast_ref::<tonic::Status>().unwrap().code(),
+            tonic::Code::Aborted
+        );
     }
 
     #[test]

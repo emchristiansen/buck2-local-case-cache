@@ -620,7 +620,8 @@ async fn execution_and_cas_survive_connection_refusal() -> anyhow::Result<()> {
         capabilities: Some(false),
         ..options(&address, &address, &address)
     };
-    let client = REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function])).await?;
+    let client =
+        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function])).await?;
     let restart = async {
         tokio::time::sleep(Duration::from_secs(120)).await;
         server.serve_on(socket.listen(128)?);
