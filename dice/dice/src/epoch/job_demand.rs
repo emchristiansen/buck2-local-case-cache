@@ -543,58 +543,104 @@ mod tests {
     fn every_three_key_graph_matches_fresh_reachability_after_each_edit() {
         // Gray code changes one directed edge at a time across all 512 graphs.
         const N: usize = 3;
-        let graph = Arc::new(Demand::default());
-        let key = |index: usize| DiceKey {
-            index: index as u32,
-        };
-        let roots: Vec<_> = (0..N)
-            .map(|i| graph.attach(key(i), ParentKey::None, i as u128))
-            .collect();
-        let subscriptions: Vec<_> = (0..N).map(|i| graph.subscribe(key(i))).collect();
-        let mut edges = HashMap::new();
-        let mut last = 0usize;
-        for step in 0usize..(1 << (N * N)) {
-            let mask = step ^ (step >> 1);
-            if step != 0 {
-                let bit = (mask ^ last).trailing_zeros() as usize;
-                if mask & (1 << bit) != 0 {
-                    edges.insert(
-                        bit,
-                        graph.attach(key(bit / N), ParentKey::Some(key(bit % N)), 0),
-                    );
-                } else {
-                    drop(edges.remove(&bit).unwrap());
+        const GRAPHS: usize = 1 << (N * N);
+        let now = Some(0);
+        let midway = Some(GRAPHS / 2);
+        for start in [
+            [now, now, now],
+            [now, None, None],
+            [None, None, midway],
+            [now, None, midway],
+        ] {
+            let graph = Arc::new(Demand::default());
+            let key = |index: usize| DiceKey {
+                index: index as u32,
+            };
+            let roots: Vec<_> = (0..N)
+                .map(|i| graph.attach(key(i), ParentKey::None, i as u128))
+                .collect();
+            let mut subscriptions = HashMap::new();
+            let mut edges = HashMap::new();
+            let mut last = 0usize;
+            for step in 0usize..GRAPHS {
+                let mask = step ^ (step >> 1);
+                if step != 0 {
+                    let bit = (mask ^ last).trailing_zeros() as usize;
+                    if mask & (1 << bit) != 0 {
+                        edges.insert(
+                            bit,
+                            graph.attach(key(bit / N), ParentKey::Some(key(bit % N)), 0),
+                        );
+                    } else {
+                        drop(edges.remove(&bit).unwrap());
+                    }
                 }
-            }
-            last = mask;
-            let mut paths = [[false; N]; N];
-            for (child, row) in paths.iter_mut().enumerate() {
-                for (parent, reachable) in row.iter_mut().enumerate() {
-                    *reachable = child == parent || mask & (1 << (child * N + parent)) != 0;
+                last = mask;
+                for (child, first) in start.iter().enumerate() {
+                    if *first == Some(step) {
+                        if subscriptions.is_empty() {
+                            assert!(graph.graph.lock().nodes.is_empty());
+                        }
+                        subscriptions.insert(child, graph.subscribe(key(child)));
+                    }
                 }
-            }
-            for via in 0..N {
-                for child in 0..N {
-                    for parent in 0..N {
-                        if paths[child][via] && paths[via][parent] {
-                            paths[child][parent] = true;
+                let mut paths = [[false; N]; N];
+                for (child, row) in paths.iter_mut().enumerate() {
+                    for (parent, reachable) in row.iter_mut().enumerate() {
+                        *reachable = child == parent || mask & (1 << (child * N + parent)) != 0;
+                    }
+                }
+                for via in 0..N {
+                    for child in 0..N {
+                        for parent in 0..N {
+                            if paths[child][via] && paths[via][parent] {
+                                paths[child][parent] = true;
+                            }
                         }
                     }
                 }
+                for (&child, subscription) in &subscriptions {
+                    let expected: Vec<_> = (0..N)
+                        .filter(|&id| paths[child][id])
+                        .map(|i| i as u128)
+                        .collect();
+                    assert_eq!(
+                        *subscription.borrow(),
+                        expected,
+                        "start {start:?}, graph {mask}, child {child}"
+                    );
+                }
             }
-            for (child, subscription) in subscriptions.iter().enumerate() {
-                let expected: Vec<_> = (0..N)
-                    .filter(|&id| paths[child][id])
-                    .map(|i| i as u128)
-                    .collect();
-                assert_eq!(
-                    *subscription.borrow(),
-                    expected,
-                    "graph {mask}, child {child}"
-                );
-            }
+            drop((edges, roots));
+            assert!(subscriptions.values().all(|rx| rx.borrow().is_empty()));
+            assert!(graph.locations.is_empty());
         }
-        drop((edges, roots));
+    }
+
+    #[test]
+    fn a_pending_sibling_promotes_a_recreated_parent_with_its_current_roots() {
+        let graph = Arc::new(Demand::default());
+        let key = |index| DiceKey { index };
+        let old = graph.attach(key(1), ParentKey::None, 7);
+        let live = graph.attach(key(2), ParentKey::Some(key(1)), 7);
+        let pending = graph.attach(key(3), ParentKey::Some(key(1)), 7);
+        let first = graph.subscribe(key(2));
+        assert_eq!(first.borrow().as_slice(), [7]);
+        drop(old);
+        drop(live);
+        assert!(first.borrow().is_empty());
+        assert!(!graph.locations.contains_key(&key(1)));
+        assert!(matches!(
+            *graph.locations.get(&key(3)).unwrap(),
+            Location::Pending(_)
+        ));
+        let later = graph.attach(key(1), ParentKey::None, 8);
+        let fresh = graph.subscribe(key(3));
+        assert_eq!(fresh.borrow().as_slice(), [8]);
+        assert!(first.borrow().is_empty());
+        drop(later);
+        assert!(fresh.borrow().is_empty());
+        drop(pending);
         assert!(graph.locations.is_empty());
     }
 }
