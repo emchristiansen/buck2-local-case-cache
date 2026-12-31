@@ -503,6 +503,21 @@ impl<'d> TrackedComputations<'d> {
         }
     }
 
+    pub(crate) fn job_demand(&self) -> Option<tokio::sync::watch::Receiver<Vec<u128>>> {
+        let c = self.ctx_data();
+        c.transaction_data.user_data.invocation?;
+        let ParentKey::Some(k) = c.parent_key else {
+            return None;
+        };
+        Some(
+            c.transaction_data
+                .version_state
+                .cache()
+                .demand()
+                .subscribe(k),
+        )
+    }
+
     pub(super) fn ctx_data(&self) -> &'d ComputeCtx {
         match self {
             TrackedComputations::Normal {

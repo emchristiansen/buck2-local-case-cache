@@ -13,6 +13,7 @@ pub(crate) mod cache;
 pub(crate) mod ctx;
 pub(crate) mod cycles;
 pub(crate) mod evaluator;
+pub(crate) mod job_demand;
 pub(crate) mod task;
 #[cfg(test)]
 mod tests;

@@ -32,6 +32,12 @@ pub(crate) struct DicePromise<'d, T = MaybeResidentComputedValue>(
     #[pin] pub(super) DicePromiseInternal<'d, T>,
 );
 
+#[pin_project]
+pub(super) struct Observed<'d, T> {
+    #[pin]
+    future: DiceTaskDependentFuture<'d, T>,
+    _edge: crate::epoch::job_demand::Edge,
+}
 #[pin_project(project = DicePromiseInternalProj)]
 pub(super) enum DicePromiseInternal<'d, T = MaybeResidentComputedValue> {
     Ready {
@@ -41,10 +47,24 @@ pub(super) enum DicePromiseInternal<'d, T = MaybeResidentComputedValue> {
         #[pin]
         future: DiceTaskDependentFuture<'d, T>,
     },
+    Observed {
+        future: Pin<Box<Observed<'d, T>>>,
+    },
     Done,
 }
 
 impl<'d, T> DicePromise<'d, T> {
+    pub(crate) fn observe(self, edge: crate::epoch::job_demand::Edge) -> Self {
+        match self.0 {
+            DicePromiseInternal::Pending { future } => Self(DicePromiseInternal::Observed {
+                future: Box::pin(Observed {
+                    future,
+                    _edge: edge,
+                }),
+            }),
+            _ => self,
+        }
+    }
     pub(crate) fn ready(result: &'d T) -> Self {
         Self(DicePromiseInternal::Ready { result })
     }
@@ -61,6 +81,9 @@ impl<'d, T> Future for DicePromise<'d, T> {
         let res = match self.as_mut().project().0.project() {
             DicePromiseInternalProj::Ready { result } => Poll::Ready(Ok(*result)),
             DicePromiseInternalProj::Pending { future } => future.poll(cx),
+            DicePromiseInternalProj::Observed { future, .. } => {
+                future.as_mut().project().future.poll(cx)
+            }
             DicePromiseInternalProj::Done => panic!("poll after ready"),
         };
 

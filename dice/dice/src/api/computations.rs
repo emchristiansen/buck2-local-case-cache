@@ -430,6 +430,11 @@ impl<'d> DiceComputations<'d> {
 
     /// Returns a handle to the DICE data that provides access to global and per-transaction
     /// data without the ability to request new keys.
+    /// Changes to the set of invocations currently waiting for this computation.
+    pub fn job_demand(&self) -> Option<tokio::sync::watch::Receiver<Vec<u128>>> {
+        self.0.job_demand()
+    }
+
     pub fn data(&self) -> DiceComputationsData {
         self.0.data()
     }
