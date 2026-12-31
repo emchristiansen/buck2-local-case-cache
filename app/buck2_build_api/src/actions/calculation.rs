@@ -169,6 +169,7 @@ async fn build_action_no_redirect(
 
     let target_rule_type_name = rule_type.map(|rule_type| rule_type.name().to_owned());
 
+    let demand = ctx.job_demand();
     let fut = build_action_inner(
         ctx,
         cancellation,
@@ -190,6 +191,7 @@ async fn build_action_no_redirect(
         }),
     };
 
+    let fut = buck2_execute::re::action_demand::scope(demand, fut);
     let (action_execution_data, spans) = async_record_root_spans(span_async(start_event, fut))
         // boxed() the future so that we don't need to allocate space for it while waiting on input dependencies.
         .boxed()

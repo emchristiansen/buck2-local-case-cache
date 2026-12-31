@@ -192,5 +192,13 @@ mod retry_tests {
         assert!(RetryRegistration::publish_at(&marker, &original, &second).is_err());
         drop(registration);
         assert!(!path.exists());
+        let next = TraceId::new();
+        let another = RetryRegistration::publish_at(&marker, &original, &next).unwrap();
+        let path = root
+            .path()
+            .join(format!("funnel-retry-v1.{original}.{next}.retry"));
+        assert!(path.exists());
+        drop(another);
+        assert!(!path.exists());
     }
 }

@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+pub mod action_demand;
 pub mod action_identity;
 pub mod client;
 pub mod convert;

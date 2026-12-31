@@ -2395,7 +2395,10 @@ fn with_re_metadata<T>(
                 // TODO(#503): Pull the BuckVersion::get_unique_id() from BuckDaemon
                 tool_version: "0.1.0".to_owned(),
             }),
-            action_id: "".to_owned(),
+            action_id: metadata
+                .buck_info
+                .as_ref()
+                .map_or(String::new(), |info| info.action_id.clone()),
             tool_invocation_id: metadata
                 .buck_info
                 .as_ref()

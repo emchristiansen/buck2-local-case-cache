@@ -1225,6 +1225,8 @@ impl DiceCommandUpdater<'_, '_> {
             self.build_signals.activation_tracker.dupe()
         };
         let mut data = UserComputationData {
+            invocation: std::env::var_os("MUNINN_BUCK2_WHOLE_BUILD")
+                .map(|_| u128::from_be_bytes(*self.cmd_ctx.events().trace_id().as_bytes())),
             data,
             tracker: Arc::new(BuckDiceTracker::new(
                 self.cmd_ctx.events().dupe(),

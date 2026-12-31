@@ -22,6 +22,7 @@ pub struct ActionHistoryInfo {
 
 #[derive(Clone, Default)]
 pub struct BuckInfo {
+    pub action_id: String,
     pub build_id: String,
     pub version: String,
     pub _dot_dot: (),

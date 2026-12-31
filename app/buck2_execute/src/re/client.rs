@@ -1821,6 +1821,7 @@ impl RemoteExecutionClientImpl {
             .and_then(|misses| misses.get(&action_digest))
             .filter(|executed| !executed.load(std::sync::atomic::Ordering::Relaxed));
 
+        let demand = crate::re::action_demand::Attempt::start(&identity.trace_id);
         let mut metadata = RemoteExecutionMetadata {
             platform: Some(re_platform(platform)),
             do_not_cache: skip_cache_write,
@@ -1829,6 +1830,8 @@ impl RemoteExecutionClientImpl {
                     .map(|s| s.to_owned())
                     .unwrap_or_default(),
                 build_id: identity.trace_id.to_string(),
+                #[cfg(not(fbcode_build))]
+                action_id: demand.as_ref().map(|d| d.id.clone()).unwrap_or_default(),
                 ..Default::default()
             }),
             respect_file_symlinks: Some(self.respect_file_symlinks),
