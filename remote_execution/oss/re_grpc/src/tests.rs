@@ -603,3 +603,36 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
     );
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn execution_and_cas_survive_connection_refusal() -> anyhow::Result<()> {
+    let function = DigestFunction::Sha256;
+    let server = FakeServer::new(&[function]);
+    let action = digest_of(function, b"action");
+    let seed = connect(&server, [function]).await?;
+    upload(&seed, &[(b"action", &action)]).await?;
+
+    // Reserve the port without listening so the kernel refuses connections.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    let address = format!("grpc://{}", socket.local_addr()?);
+    let opts = Buck2OssReConfiguration {
+        capabilities: Some(false),
+        ..options(&address, &address, &address)
+    };
+    let client = REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function])).await?;
+    let restart = async {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        server.serve_on(socket.listen(128)?);
+        anyhow::Ok(())
+    };
+    let digests = [&action];
+    let (_, (), blobs, _) = tokio::try_join!(
+        restart,
+        execute(&client, &action),
+        download(&client, &digests),
+        connect_to(&address, &address, &address, [function]),
+    )?;
+    assert_eq!(blobs, [b"action".to_vec()]);
+    Ok(())
+}

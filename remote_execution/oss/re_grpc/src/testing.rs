@@ -263,6 +263,11 @@ impl FakeServer {
     pub(crate) async fn serve(&self) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("grpc://{}", listener.local_addr().unwrap());
+        self.serve_on(listener);
+        address
+    }
+
+    pub(crate) fn serve_on(&self, listener: tokio::net::TcpListener) {
         tokio::spawn(
             Server::builder()
                 .add_service(CapabilitiesServer::new(self.clone()))
@@ -272,7 +277,6 @@ impl FakeServer {
                 .add_service(ByteStreamServer::new(self.clone()))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        address
     }
 
     /// The blob that the server keeps under `function` and the hash of `digest`.
