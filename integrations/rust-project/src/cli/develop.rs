@@ -26,13 +26,14 @@ use crate::buck::select_mode;
 use crate::buck::to_project_json;
 use crate::path::safe_canonicalize;
 use crate::project_json::ProjectJson;
+use crate::project_json::Runnable;
+use crate::project_json::RunnableKind;
 use crate::project_json::Sysroot;
 use crate::sysroot::RequestedWorkspaceTargets;
 use crate::sysroot::SysrootConfig;
 use crate::sysroot::SysrootSource;
 use crate::sysroot::resolve_buckconfig_sysroot;
 use crate::sysroot::resolve_rustup_sysroot;
-use crate::sysroot::standard_library_sysroot;
 use crate::target::AliasedTargetInfo;
 use crate::target::Target;
 
@@ -353,7 +354,7 @@ impl Develop {
         #[cfg(fbcode_build)]
         let global_extra_cfgs = &["fbcode_build".to_owned()];
 
-        develop_with_sysroot(
+        let mut project = develop_with_sysroot(
             buck,
             project_targets,
             sysroot,
@@ -363,7 +364,13 @@ impl Develop {
             global_extra_cfgs,
             first_party_extra_cfgs,
             rustc_target.as_ref(),
-        )
+        )?;
+        if cfg!(fbcode_build) {
+            project
+                .runnables
+                .push(arc_flycheck_runnable(buck.resolve_project_root()?));
+        }
+        Ok(project)
     }
 
     /// For every Rust file, return the relevant buck targets that should be used to configure rust-analyzer.
@@ -378,6 +385,19 @@ impl Develop {
 
         // We always want the targets that directly own these Rust files.
         self.buck.query_owners(input, max_extra_targets)
+    }
+}
+
+fn arc_flycheck_runnable(project_root: PathBuf) -> Runnable {
+    Runnable {
+        program: "arc".to_owned(),
+        args: vec![
+            "rust-project".to_owned(),
+            "check".to_owned(),
+            "{saved_file}".to_owned(),
+        ],
+        cwd: project_root,
+        kind: RunnableKind::Flycheck,
     }
 }
 
@@ -422,20 +442,7 @@ pub(crate) fn develop_with_sysroot(
         None => buck.query_aliased_libraries(&expanded_and_resolved.expanded_targets, &targets)?,
     };
 
-    let toolchain_root = expanded_and_resolved.sysroot.root.clone();
-    let sysroot = match sysroot {
-        SysrootSource::Configured(sysroot) => sysroot,
-        SysrootSource::BuckConfig(sysroot) => Sysroot {
-            sysroot: toolchain_root.unwrap_or(sysroot.sysroot),
-            ..sysroot
-        },
-        SysrootSource::Deps(sysroot) => standard_library_sysroot(
-            buck,
-            toolchain_root.unwrap_or(sysroot),
-            &expanded_and_resolved,
-            &aliased_libraries,
-        )?,
-    };
+    let sysroot = sysroot.resolve(buck, &expanded_and_resolved, &aliased_libraries)?;
 
     info!(kind = "progress", "generating rust-project.json");
     let rust_project = to_project_json(

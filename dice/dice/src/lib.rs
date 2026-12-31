@@ -227,6 +227,7 @@ pub use crate::api::activation_tracker::ActivationTracker;
 pub use crate::api::activation_tracker::PageInPhase;
 pub use crate::api::computations::DiceComputations;
 pub use crate::api::computations::DiceComputationsData;
+pub use crate::api::computations::JobDemand;
 pub use crate::api::computations::LinearRecomputeDiceComputations;
 pub use crate::api::cycles::DetectCycles;
 pub use crate::api::data::DiceData;

@@ -26,6 +26,8 @@ use crate::api::events::DiceEventListener;
 #[derive(Allocative)]
 #[repr(align(128))]
 pub struct UserComputationData {
+    /// The initiating invocation, independent of key identity.
+    pub invocation: Option<u128>,
     /// The DiceData provides a spot for users to attach whatever extra things they want.
     ///
     /// This can contain arbitrary data from users that will not be part of the dice graph.
@@ -54,6 +56,7 @@ impl UserComputationData {
 impl Default for UserComputationData {
     fn default() -> Self {
         Self {
+            invocation: None,
             data: DiceData::new(),
             tracker: Arc::new(NoOpTracker),
             spawner: Arc::new(TokioSpawner),

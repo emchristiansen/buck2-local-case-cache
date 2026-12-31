@@ -428,8 +428,12 @@ impl<'d> DiceComputations<'d> {
         closure
     }
 
-    /// Returns a handle to the DICE data that provides access to global and per-transaction
-    /// data without the ability to request new keys.
+    /// Subscribe only if execution is needed after checking the action cache.
+    pub fn job_demand(&self) -> Option<JobDemand> {
+        self.0.job_demand()
+    }
+
+    /// Global and per-transaction data without the ability to request new keys.
     pub fn data(&self) -> DiceComputationsData {
         self.0.data()
     }
@@ -610,3 +614,7 @@ fn _assert_dice_compute_future_sizes() {
         28
     );
 }
+
+/// A deferred subscription to the invocations currently waiting for this computation.
+pub type JobDemand =
+    std::sync::Arc<dyn Fn() -> tokio::sync::watch::Receiver<Vec<u128>> + Send + Sync>;

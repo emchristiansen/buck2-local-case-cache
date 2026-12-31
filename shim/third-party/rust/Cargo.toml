@@ -31,17 +31,17 @@ anymap3 = "1.1.0"
 arc-swap = { version = "1.9.5", features = ["weak"] }
 argfile = "1.0.0"
 assert_matches = "1.5"
-async-compression = { version = "0.4.54", features = ["brotli", "bzip2", "deflate", "futures-io", "gzip", "tokio", "zlib", "zstd", "zstdmt"] }
+async-compression = { version = "0.4.56", features = ["brotli", "bzip2", "deflate", "futures-io", "gzip", "tokio", "zlib", "zstd", "zstdmt"] }
 async-condvar-fair = { version = "1.0.1", features = ["parking_lot_0_12", "tokio"] }
 async-recursion = "1.2.0"
 async-scoped = { version = "0.9", features = ["use-tokio"] }
 async-stream = "0.3"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 backtrace = "0.3.77"
 base64 = { version = "0.23.1", features = ["alloc"] }
 bincode = { version = "2", features = ["serde"] }
 bit-set = "0.11.1"
-bitflags = { version = "2.13.2", features = ["serde", "std"], default-features = false }
+bitflags = { version = "2.13.3", features = ["serde", "std"], default-features = false }
 blake3 = { version = "1.8", features = ["mmap", "rayon", "traits-preview"] }
 bstr = { version = "1.14.0", features = ["serde", "std", "unicode"] }
 buck-resources = "1"
@@ -78,7 +78,7 @@ erased-serde = "0.4.12"
 faccess = "0.2.4"
 fancy-regex = "0.22.0"
 fbinit = "0.2"
-flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
+flate2 = { version = "1.2.0", features = ["rust_backend"], default-features = false }
 fnv = "1.0"
 form_urlencoded = "1.2.1"
 futures = { version = "0.3.34", features = ["async-await", "compat"] }
@@ -110,7 +110,7 @@ indoc = "2.0.9"
 inferno = { version = "0.12.8", default-features = false }
 internment = { version = "0.8.6", features = ["arc", "serde"] }
 inventory = "0.3.29"
-ipnetwork = { version = "0.21.1", features = ["serde"] }
+ipnetwork = { version = "0.22.0", features = ["serde"] }
 is_proc_translated = "0.1.1"
 itertools = "0.16.0"
 jemallocator = { package = "tikv-jemallocator", version = "0.8.0" }
@@ -120,7 +120,7 @@ libfuzzer-sys = "0.4.13"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }
 linkme = "0.3.40"
 logos = "0.16.2"
-lru = { version = "0.19.2", default-features = false }
+lru = { version = "0.19.3", default-features = false }
 lsp-server = "0.10.0"
 lsp-types = "0.97"
 maplit = "1.0"
@@ -136,7 +136,7 @@ notify = "9.0.1"
 num-bigint = { version = "0.5.1", features = ["rand_0_10", "serde"] }
 num-traits = { version = "0.2.19", default-features = false }
 num_cpus = "1.16"
-num_enum = "0.7.6"
+num_enum = "0.7.7"
 object = { version = "0.41.1", features = ["read", "write"] }
 once_cell = "1.21.4"
 os_str_bytes = { version = "7.2.1", features = ["conversions"] }
@@ -145,14 +145,14 @@ paste = "1.0.14"
 pathdiff = "0.2"
 perf-event = "0.4"
 pin-project = "1.2.0"
-plist = "1.11.0"
+plist = "1.11.1"
 postcard = { version = "1.2.0", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
-proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+proc-macro2 = { version = "1.0.113", features = ["span-locations"] }
 prost = { version = "0.14.6", default-features = false }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"
-psutil = "5.4.0"
+psutil = "5.4.1"
 ptyprocess = "0.5.0"
 quick-xml = { version = "0.43.0", features = ["overlapped-lists", "serialize"] }
 quickcheck = "1.1"
@@ -175,7 +175,7 @@ ruff_text_size = "0.0.25"
 rusqlite = { version = "0.40.0", features = ["backup", "blob", "bundled", "column_decltype", "fallible_uint", "functions", "limits", "modern_sqlite", "serde_json", "session", "vtab"] }
 rustc-hash = "2.1.5"
 rustls = { version = "0.23.49", features = ["ring"] }
-rustls-native-certs = "0.8.3"
+rustls-native-certs = "0.8.5"
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustyline = { version = "19.0.0", features = ["derive"] }
 scopeguard = "1.2.0"
@@ -197,7 +197,7 @@ stacker = "0.1.25"
 static_assertions = "1.1.0"
 strsim = "0.11.1"
 strum = { version = "0.28.0", features = ["derive"] }
-syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn = { version = "3.0.12", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = "1.0.3"
 synstructure = "0.14.0"
 sys-info = "0.9.1"
@@ -211,9 +211,9 @@ termios = "0.3"
 termwiz = { git = "https://github.com/wezterm/wezterm.git", rev = "05343b387085842b434d267f91b6b0ec157e4331", features = ["use_serde", "widgets"], default-features = false }
 test-case = "3.4.1"
 textwrap = { version = "0.16.3", features = ["terminal_size"] }
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 threadpool = "1.8.1"
-tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.1", features = ["full", "test-util", "tracing"] }
 tokio-retry = "0.3.2"
 tokio-rustls = { version = "0.26.6", features = ["logging", "ring", "tls12"], default-features = false }
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }

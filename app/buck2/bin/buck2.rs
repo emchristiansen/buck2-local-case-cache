@@ -325,8 +325,17 @@ fn main() -> ! {
             return initial_result;
         }
 
+        let retry_id = TraceId::new();
+        let _alias = buck2_wrapper_common::invocation_id::RetryRegistration::publish(
+            &first_trace_id,
+            &retry_id,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Cannot register Buck2 restart with the job scheduler");
+            None
+        });
         let (_, res, _) = exec_with_logging(
-            TraceId::new(),
+            retry_id,
             restart_start_time,
             Some(first_trace_id),
             RestartState::Restarted(restart_request),

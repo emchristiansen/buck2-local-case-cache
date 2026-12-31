@@ -127,3 +127,92 @@ mod tests {
         assert_eq!(a, b);
     }
 }
+
+/// A restarted client gets a fresh trace ID but keeps its original place in the job schedule.
+pub struct RetryRegistration {
+    path: std::path::PathBuf,
+    _lease: std::fs::File,
+}
+
+impl RetryRegistration {
+    const MARKER: &str = "MUNINN_BUCK2_WHOLE_BUILD";
+    const PREFIX: &str = "funnel-retry-v2";
+    const EXTENSION: &str = "retry";
+
+    pub fn publish(original: &TraceId, retry: &TraceId) -> std::io::Result<Option<Self>> {
+        let Some(marker) = env::var_os(Self::MARKER) else {
+            return Ok(None);
+        };
+        if env::var_os(BUCK_WRAPPER_UUID_ENV_VAR).as_deref()
+            != Some(std::ffi::OsStr::new(&original.to_string()))
+        {
+            return Ok(None);
+        }
+        Self::publish_at(std::path::Path::new(&marker), original, retry).map(Some)
+    }
+
+    fn publish_at(
+        marker: &std::path::Path,
+        original: &TraceId,
+        retry: &TraceId,
+    ) -> std::io::Result<Self> {
+        // The link name is the entire record, so creation is atomic and never replaces a file.
+        let path = marker.with_file_name(format!(
+            "{}.{}.{}.{}",
+            Self::PREFIX,
+            original,
+            retry,
+            Self::EXTENSION
+        ));
+        let pending = tempfile::NamedTempFile::new_in(
+            path.parent().ok_or(std::io::ErrorKind::InvalidInput)?,
+        )?;
+        pending.as_file().try_lock()?;
+        let lease = pending.persist_noclobber(&path)?;
+        Ok(Self {
+            path,
+            _lease: lease,
+        })
+    }
+}
+
+impl Drop for RetryRegistration {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path) {
+            eprintln!("Cannot retire Buck2 restart registration: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn alias_lifetime_is_the_new_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("8.command");
+        let original = TraceId::new();
+        let second = TraceId::new();
+        let registration = RetryRegistration::publish_at(&marker, &original, &second).unwrap();
+        let path = root
+            .path()
+            .join(format!("funnel-retry-v2.{original}.{second}.retry"));
+        assert!(path.is_file());
+        assert!(matches!(
+            std::fs::File::open(&path).unwrap().try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(RetryRegistration::publish_at(&marker, &original, &second).is_err());
+        drop(registration);
+        assert!(!path.exists());
+        let next = TraceId::new();
+        let another = RetryRegistration::publish_at(&marker, &original, &next).unwrap();
+        let path = root
+            .path()
+            .join(format!("funnel-retry-v2.{original}.{next}.retry"));
+        assert!(path.exists());
+        drop(another);
+        assert!(!path.exists());
+    }
+}

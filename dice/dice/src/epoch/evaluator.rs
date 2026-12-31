@@ -215,16 +215,25 @@ impl TransactionData {
     ///
     /// Fails if `key` turns out to be in a dependency cycle with `parent_key`, and only then.
     pub(crate) fn bring_up_to_date(&self, key: DiceKey, parent_key: ParentKey) -> DicePromise<'_> {
-        match self.version_state.lookup_entry(key, parent_key) {
+        let mut promise = match self.version_state.lookup_entry(key, parent_key) {
             LookupResult::Finished(value) => match value.recovery() {
                 Some(recovery) => self.follow_recovery(recovery, ValueDemand { key, parent_key }),
-                None => DicePromise::ready(value),
+                None => return DicePromise::ready(value),
             },
             LookupResult::Pending(promise) => promise,
             LookupResult::NeedsRestart(prepared, previous) => {
                 DiceTaskWorker::new(key, self.dupe()).spawn(prepared, previous)
             }
+        };
+        if let Some(id) = self.user_data.invocation {
+            promise = promise.observe(
+                self.version_state
+                    .cache()
+                    .demand()
+                    .attach(key, parent_key, id),
+            );
         }
+        promise
     }
 
     pub(crate) fn storage_type(&self, key: DiceKey) -> StorageType {

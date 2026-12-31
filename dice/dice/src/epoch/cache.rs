@@ -47,6 +47,8 @@ pub(crate) type ProjectionValidationCell = StdArc<tokio::sync::OnceCell<Projecti
 
 #[derive(Allocative)]
 struct Data {
+    #[allocative(skip)]
+    demand: std::sync::OnceLock<StdArc<crate::epoch::job_demand::Demand>>,
     storage: ShardedLockFreeRawTable<Arc<DiceTaskInternal>, 64>,
     projection_storage: ShardedLockFreeRawTable<Arc<ProjectionTask>, 64>,
     /// Shares one validation of each projection among the dependency checks at this version.
@@ -208,6 +210,7 @@ impl SharedCache {
     pub(crate) fn new() -> Self {
         SharedCache {
             data: StdArc::new(Data {
+                demand: std::sync::OnceLock::new(),
                 storage: ShardedLockFreeRawTable::new(),
                 projection_storage: ShardedLockFreeRawTable::new(),
                 projection_validations: DashMap::new(),
@@ -215,6 +218,10 @@ impl SharedCache {
                 cycle_detector_claimed: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub(crate) fn demand(&self) -> &StdArc<crate::epoch::job_demand::Demand> {
+        self.data.demand.get_or_init(StdArc::default)
     }
 
     pub(crate) fn note_task_completed(&self) {

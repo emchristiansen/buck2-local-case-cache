@@ -62,3 +62,57 @@ fn test_optional_fields_are_documented_as_optional() {
     });
     assert_eq!("None | WorkerInfo", field_type(worker_run, "worker"));
 }
+
+#[test]
+fn pinned_jvm_prelude_may_pass_remote_worker_none() {
+    use starlark::environment::Globals;
+    use starlark::environment::Module;
+    use starlark::eval::Evaluator;
+    use starlark::syntax::AstModule;
+    use starlark::syntax::Dialect;
+    Module::with_temp_heap(|module| {
+        module.set(
+            "WorkerRunInfo",
+            module.heap().alloc(WorkerRunInfoCallable::new()).to_value(),
+        );
+        let source = "WorkerRunInfo(worker = None, remote_worker = None, exe = [])\nWorkerRunInfo(worker = None, exe = [])";
+        let program =
+            AstModule::parse("pinned.bzl", source.to_owned(), &Dialect::Standard).unwrap();
+        Evaluator::new(&module)
+            .eval_module(program, &Globals::standard())
+            .unwrap();
+    });
+}
+
+#[test]
+fn reject_a_real_remote_worker_instead_of_silently_using_the_fallback() {
+    use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_info::WorkerInfoCallable;
+    use starlark::environment::Globals;
+    use starlark::environment::Module;
+    use starlark::eval::Evaluator;
+    use starlark::syntax::AstModule;
+    use starlark::syntax::Dialect;
+    Module::with_temp_heap(|module| {
+        module.set(
+            "WorkerRunInfo",
+            module.heap().alloc(WorkerRunInfoCallable::new()).to_value(),
+        );
+        module.set(
+            "WorkerInfo",
+            module.heap().alloc(WorkerInfoCallable::new()).to_value(),
+        );
+        let source =
+            r#"WorkerRunInfo(remote_worker = WorkerInfo(exe = ["worker"]), exe = ["fallback"])"#;
+        let program =
+            AstModule::parse("pinned.bzl", source.to_owned(), &Dialect::Standard).unwrap();
+        let error = Evaluator::new(&module)
+            .eval_module(program, &Globals::standard())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Remote persistent workers are unsupported"),
+            "{error}"
+        );
+    });
+}
