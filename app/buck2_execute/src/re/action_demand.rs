@@ -40,26 +40,33 @@ impl Attempt {
         let marker = std::env::var_os("MUNINN_BUCK2_WHOLE_BUILD")?;
         let id = TraceId::new().to_string();
         let root = std::path::Path::new(&marker).parent()?;
-        let path = root.join(format!("demand-v1.{id}.demand"));
+        let path = root.join(format!("demand-v2.{id}.demand"));
         let first = u128::from_be_bytes(*origin.as_bytes());
         let (until, mut end) = oneshot::channel();
         tokio::spawn(async move {
-            let mut published = false;
+            let mut lease = None;
             loop {
                 let ids = requests.borrow_and_update().clone();
-                if published || ids.iter().any(|id| *id != first) {
-                    if let Err(e) = publish(&path, ids).await {
-                        tracing::warn!(%e,"Cannot publish remote action subscribers");
-                    } else {
-                        published = true;
+                if lease.is_some() || ids.as_slice() != [first] {
+                    match publish(&path, ids).await {
+                        Ok(file) => lease = Some(file),
+                        Err(e) => tracing::warn!(%e,"Cannot publish remote action subscribers"),
                     }
                 }
                 tokio::select! {
                     _=&mut end=>break,
-                    changed=requests.changed()=>if changed.is_err(){break;},
+                    changed=requests.changed()=>if changed.is_err(){
+                        // The last pending edge left while the RPC may still be visible.
+                        // Hold its empty override until the attempt retires.
+                        let _ = end.await;
+                        break;
+                    },
                 }
             }
-            if published && let Err(e) = tokio::fs::remove_file(path).await {
+            if lease.is_some()
+                && let Err(e) = tokio::fs::remove_file(path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
                 tracing::warn!(%e,"Cannot retire remote action subscribers");
             }
         });
@@ -67,8 +74,8 @@ impl Attempt {
     }
 }
 
-async fn publish(path: &std::path::Path, ids: Vec<u128>) -> std::io::Result<()> {
-    let pending: PathBuf = path.with_extension("pending");
+async fn publish(path: &std::path::Path, ids: Vec<u128>) -> std::io::Result<std::fs::File> {
+    let path: PathBuf = path.to_owned();
     let mut text = String::new();
     for id in ids {
         use std::fmt::Write;
@@ -84,6 +91,61 @@ async fn publish(path: &std::path::Path, ids: Vec<u128>) -> std::io::Result<()> 
         )
         .expect("format in memory");
     }
-    tokio::fs::write(&pending, text).await?;
-    tokio::fs::rename(pending, path).await
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut pending = tempfile::NamedTempFile::new_in(
+            path.parent().ok_or(std::io::ErrorKind::InvalidInput)?,
+        )?;
+        pending.write_all(text.as_bytes())?;
+        pending.as_file().try_lock()?;
+        Ok(pending.persist(path)?)
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn execution_demand_carries_the_same_ids_as_buck_and_clears_on_departure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("demand-v2.test.demand");
+        let first = TraceId::new();
+        let second = TraceId::new();
+        let ids = vec![
+            u128::from_be_bytes(*first.as_bytes()),
+            u128::from_be_bytes(*second.as_bytes()),
+        ];
+        let (_sender, rx) = watch::channel(ids.clone());
+        scope(Some(rx), async {
+            let seen = REQUESTS.with(|r| r.as_ref().unwrap().borrow().clone());
+            assert_eq!(seen, ids);
+            let lease = publish(&path, seen).await.unwrap();
+            assert!(matches!(
+                std::fs::File::open(&path).unwrap().try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{first}\n{second}\n")
+            );
+            let replacement = publish(&path, vec![ids[1]]).await.unwrap();
+            drop(lease);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{second}\n")
+            );
+            let empty = publish(&path, vec![]).await.unwrap();
+            drop(replacement);
+            assert_eq!(std::fs::read(&path).unwrap(), Vec::<u8>::new());
+            drop(empty);
+            std::fs::File::open(&path)
+                .unwrap()
+                .try_lock_shared()
+                .unwrap();
+        })
+        .await;
+        assert!(REQUESTS.try_with(|_| ()).is_err());
+    }
 }

@@ -129,11 +129,14 @@ mod tests {
 }
 
 /// A restarted client gets a fresh trace ID but keeps its original place in the job schedule.
-pub struct RetryRegistration(std::path::PathBuf);
+pub struct RetryRegistration {
+    path: std::path::PathBuf,
+    _lease: std::fs::File,
+}
 
 impl RetryRegistration {
     const MARKER: &str = "MUNINN_BUCK2_WHOLE_BUILD";
-    const PREFIX: &str = "funnel-retry-v1";
+    const PREFIX: &str = "funnel-retry-v2";
     const EXTENSION: &str = "retry";
 
     pub fn publish(original: &TraceId, retry: &TraceId) -> std::io::Result<Option<Self>> {
@@ -161,14 +164,21 @@ impl RetryRegistration {
             retry,
             Self::EXTENSION
         ));
-        std::fs::File::create_new(&path)?;
-        Ok(Self(path))
+        let pending = tempfile::NamedTempFile::new_in(
+            path.parent().ok_or(std::io::ErrorKind::InvalidInput)?,
+        )?;
+        pending.as_file().try_lock()?;
+        let lease = pending.persist_noclobber(&path)?;
+        Ok(Self {
+            path,
+            _lease: lease,
+        })
     }
 }
 
 impl Drop for RetryRegistration {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.0) {
+        if let Err(e) = std::fs::remove_file(&self.path) {
             eprintln!("Cannot retire Buck2 restart registration: {e}");
         }
     }
@@ -187,8 +197,12 @@ mod retry_tests {
         let registration = RetryRegistration::publish_at(&marker, &original, &second).unwrap();
         let path = root
             .path()
-            .join(format!("funnel-retry-v1.{original}.{second}.retry"));
+            .join(format!("funnel-retry-v2.{original}.{second}.retry"));
         assert!(path.is_file());
+        assert!(matches!(
+            std::fs::File::open(&path).unwrap().try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         assert!(RetryRegistration::publish_at(&marker, &original, &second).is_err());
         drop(registration);
         assert!(!path.exists());
@@ -196,7 +210,7 @@ mod retry_tests {
         let another = RetryRegistration::publish_at(&marker, &original, &next).unwrap();
         let path = root
             .path()
-            .join(format!("funnel-retry-v1.{original}.{next}.retry"));
+            .join(format!("funnel-retry-v2.{original}.{next}.retry"));
         assert!(path.exists());
         drop(another);
         assert!(!path.exists());

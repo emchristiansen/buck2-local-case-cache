@@ -42,7 +42,30 @@ impl Node {
 }
 
 #[derive(Default)]
-pub(crate) struct Demand(Mutex<HashMap<DiceKey, Node>>);
+pub(crate) struct Demand(Mutex<Graph>);
+
+#[derive(Default)]
+struct Graph {
+    nodes: HashMap<DiceKey, Node>,
+    listeners: usize,
+}
+impl Graph {
+    fn remove(&mut self, key: DiceKey) {
+        if self
+            .nodes
+            .remove(&key)
+            .is_some_and(|node| node.listener.is_some())
+        {
+            self.listeners -= 1;
+        }
+    }
+    fn refresh(&self, key: DiceKey) {
+        // During analysis there are no actions to notify yet.
+        if self.listeners != 0 {
+            refresh(&self.nodes, key);
+        }
+    }
+}
 
 pub(crate) struct Edge {
     graph: Arc<Demand>,
@@ -109,7 +132,8 @@ impl Demand {
             ParentKey::None => Source::Root(id),
             ParentKey::Some(k) => Source::Parent(k),
         };
-        let mut nodes = self.0.lock();
+        let mut graph = self.0.lock();
+        let nodes = &mut graph.nodes;
         let count = nodes
             .entry(key)
             .or_default()
@@ -121,7 +145,7 @@ impl Demand {
             if let Source::Parent(k) = source {
                 nodes.entry(k).or_default().children.insert(key);
             }
-            refresh(&nodes, key);
+            graph.refresh(key);
         }
         Edge {
             graph: self.clone(),
@@ -131,8 +155,9 @@ impl Demand {
     }
 
     pub(crate) fn subscribe(&self, key: DiceKey) -> watch::Receiver<Vec<u128>> {
-        let mut nodes = self.0.lock();
-        let roots = reachable(&nodes, key);
+        let mut graph = self.0.lock();
+        let nodes = &mut graph.nodes;
+        let roots = reachable(nodes, key);
         let slot = &mut nodes.entry(key).or_default().listener;
         if let Some(sender) = slot {
             sender.send_replace(roots);
@@ -140,6 +165,7 @@ impl Demand {
         } else {
             let (sender, receiver) = watch::channel(roots);
             *slot = Some(sender);
+            graph.listeners += 1;
             receiver
         }
     }
@@ -147,7 +173,8 @@ impl Demand {
 
 impl Drop for Edge {
     fn drop(&mut self) {
-        let mut nodes = self.graph.0.lock();
+        let mut graph = self.graph.0.lock();
+        let nodes = &mut graph.nodes;
         let node = nodes.get_mut(&self.target).expect("live child");
         let n = node.parents.get_mut(&self.source).expect("live edge");
         *n -= 1;
@@ -159,12 +186,12 @@ impl Drop for Edge {
             let parent = nodes.get_mut(&k).expect("live parent");
             parent.children.remove(&self.target);
             if parent.vacant() && k != self.target {
-                nodes.remove(&k);
+                graph.remove(k);
             }
         }
-        refresh(&nodes, self.target);
-        if nodes[&self.target].vacant() {
-            nodes.remove(&self.target);
+        graph.refresh(self.target);
+        if graph.nodes[&self.target].vacant() {
+            graph.remove(self.target);
         }
     }
 }
@@ -190,6 +217,44 @@ mod tests {
         drop(second);
         assert!(listener.borrow().is_empty());
         drop(b);
-        assert!(graph.0.lock().is_empty());
+        assert!(graph.0.lock().nodes.is_empty());
+        assert_eq!(graph.0.lock().listeners, 0);
+    }
+
+    #[test]
+    fn inactive_analysis_and_a_shared_subgraph() {
+        // Sized to the 58 requests in the publisher's replay.
+        const REQUESTS: u32 = 58;
+        let graph = Arc::new(Demand::default());
+        let target = DiceKey { index: 0 };
+        let root = graph.attach(target, ParentKey::None, 1);
+        let leaves: Vec<_> = (1..=REQUESTS)
+            .map(|index| graph.attach(DiceKey { index }, ParentKey::Some(target), 1))
+            .collect();
+        let join = || {
+            for i in 2..=REQUESTS {
+                let edge = graph.attach(target, ParentKey::None, i.into());
+                std::hint::black_box(&edge);
+            }
+        };
+        let start = std::time::Instant::now();
+        join();
+        let analysis = start.elapsed();
+        let receivers: Vec<_> = leaves
+            .iter()
+            .map(|leaf| graph.subscribe(leaf.target))
+            .collect();
+        let start = std::time::Instant::now();
+        join();
+        let shared = start.elapsed();
+        eprintln!(
+            "58 children and 57 joins and departures, no listeners {analysis:?}, all listening {shared:?}"
+        );
+        assert!(receivers.iter().all(|rx| *rx.borrow() == [1]));
+        drop(root);
+        assert!(receivers.iter().all(|rx| rx.borrow().is_empty()));
+        drop(leaves);
+        assert!(graph.0.lock().nodes.is_empty());
+        assert_eq!(graph.0.lock().listeners, 0);
     }
 }
