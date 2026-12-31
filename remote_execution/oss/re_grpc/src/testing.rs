@@ -28,6 +28,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::CacheCapabilities;
 use re_grpc_proto::build::bazel::remote::execution::v2::Digest;
+use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteOperationMetadata;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecutedActionMetadata;
@@ -42,6 +43,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::RegisterChunkMappingRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::RegisterChunkMappingResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use re_grpc_proto::build::bazel::remote::execution::v2::ServerCapabilities;
 use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobResponse;
@@ -60,6 +62,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_stor
 use re_grpc_proto::build::bazel::remote::execution::v2::digest_function;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_server::Execution;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_server::ExecutionServer;
+use re_grpc_proto::build::bazel::remote::execution::v2::execution_stage;
 use re_grpc_proto::build::bazel::semver::SemVer;
 use re_grpc_proto::google::bytestream::QueryWriteStatusRequest;
 use re_grpc_proto::google::bytestream::QueryWriteStatusResponse;
@@ -109,6 +112,7 @@ fn hex_len(function: DigestFunction) -> usize {
 
 #[derive(Default)]
 struct State {
+    recovery: Option<Vec<(&'static str, RequestMetadata)>>,
     blobs: HashMap<(DigestFunction, String), Vec<u8>>,
     action_results: HashMap<(DigestFunction, String), ActionResult>,
     /// The messages of the requests so far, encoded, with the name of their call.
@@ -124,6 +128,27 @@ pub(crate) struct FakeServer {
 }
 
 impl FakeServer {
+    pub(crate) fn lose_first_operation(&self) {
+        self.state.lock().unwrap().recovery = Some(Vec::new());
+    }
+
+    pub(crate) fn recovery_calls(&self) -> Vec<(&'static str, RequestMetadata)> {
+        self.state.lock().unwrap().recovery.clone().unwrap()
+    }
+
+    fn record_recovery<T>(&self, method: &'static str, request: &Request<T>) -> Option<usize> {
+        let mut state = self.state.lock().unwrap();
+        let calls = state.recovery.as_mut()?;
+        let bytes = request
+            .metadata()
+            .get_bin("build.bazel.remote.execution.v2.requestmetadata-bin")
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        calls.push((method, RequestMetadata::decode(bytes).unwrap()));
+        Some(calls.len())
+    }
+
     /// A server of version 2.11 of the API that says it has these digest functions.
     pub(crate) fn new(functions: &[DigestFunction]) -> Self {
         let digest_functions: Vec<i32> = functions
@@ -263,6 +288,11 @@ impl FakeServer {
     pub(crate) async fn serve(&self) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("grpc://{}", listener.local_addr().unwrap());
+        self.serve_on(listener);
+        address
+    }
+
+    pub(crate) fn serve_on(&self, listener: tokio::net::TcpListener) {
         tokio::spawn(
             Server::builder()
                 .add_service(CapabilitiesServer::new(self.clone()))
@@ -272,7 +302,6 @@ impl FakeServer {
                 .add_service(ByteStreamServer::new(self.clone()))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        address
     }
 
     /// The blob that the server keeps under `function` and the hash of `digest`.
@@ -572,6 +601,7 @@ impl Execution for FakeServer {
         &self,
         request: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, tonic::Status> {
+        let first = self.record_recovery("Execute", &request) == Some(1);
         let request = self.unary("Execute", request);
         let digest = request.action_digest.unwrap_or_default();
         let function = self.function_of(request.digest_function, &digest.hash)?;
@@ -579,6 +609,21 @@ impl Execution for FakeServer {
             return Err(tonic::Status::failed_precondition(
                 "The action is not in the CAS",
             ));
+        }
+        if first {
+            let queued = Operation {
+                name: "operations/1".to_owned(),
+                metadata: Some(prost_types::Any {
+                    type_url: String::new(),
+                    value: ExecuteOperationMetadata {
+                        stage: execution_stage::Value::Queued as i32,
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                }),
+                ..Default::default()
+            };
+            return Ok(Response::new(futures::stream::iter([Ok(queued)]).boxed()));
         }
         let response = ExecuteResponse {
             result: Some(empty_action_result()),
@@ -598,8 +643,12 @@ impl Execution for FakeServer {
 
     async fn wait_execution(
         &self,
-        _request: Request<WaitExecutionRequest>,
+        request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::WaitExecutionStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("WaitExecution"))
+        match self.record_recovery("WaitExecution", &request) {
+            Some(2) => Err(tonic::Status::unavailable("connection reset")),
+            Some(_) => Err(tonic::Status::not_found("operation lost")),
+            None => Err(tonic::Status::unimplemented("WaitExecution")),
+        }
     }
 }
